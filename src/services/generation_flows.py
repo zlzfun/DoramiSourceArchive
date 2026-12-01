@@ -1,6 +1,6 @@
-"""生成流程的登记表与外壳(issue #72)。
+"""生成流程的登记表与外壳(issue #72 / #356)。
 
-**流程**:平台自己定时把站内已有的内容加工成一份新内容——公共日报、GitHub Trending 精读。
+**流程**:平台自己定时生成一份新内容——公共日报(聚合近期站内归档)、GitHub 本周精选(每周直接抓 GitHub Trending 周榜并补读说明)。
 一个流程是一段登记在代码里的 Python,产出写进一个系统源(``system.toml`` 的 ``[[system]]``)。
 
 这里只统一外面那一层:登记、开关、定时、手动触发、进度、上次结果、往期。**内部各写各的**
@@ -81,7 +81,9 @@ class Flow:
     period_summary: Callable[[Dict[str, Any]], Tuple[str, str]]  # 一期的扩展字段 → (一句概况, 往期行上的文字)
     # 「配置」里「取材」那一行:{"type": "source_scope", "field": …}(全部来源 / 自定名单)
     # 或 {"type": "source_link", "source_id": …, "text": …}(固定取自一个源,给个去源管理的入口)
+    # 或 {"type": "external_link", "url": …, "text": …}(流程自行实时抓取外部公开榜单)
     input_field: Dict[str, Any]
+    cadence: str = "daily"          # 产出节奏:daily(近 7 日圆点)/ weekly(近 7 周圆点)
     # 旋钮之后的行(日报的增量游标:{"type": "cursor", "field": "cursor", …})
     extra_fields: Tuple[Dict[str, Any], ...] = ()
     scope_note: str = ""            # 「取材与去重口径」:收着的一段说明,没有就不出现
@@ -294,7 +296,7 @@ DAILY_BRIEF = Flow(
 )
 
 
-# ── GitHub Trending 精读 ──────────────────────────────────────────────────────
+# ── GitHub 本周精选 ──────────────────────────────────────────────────────────
 
 
 def _picks_update(session: Session, *, enabled: Optional[bool] = None, cron: Optional[str] = None,
@@ -310,17 +312,11 @@ def _picks_update(session: Session, *, enabled: Optional[bool] = None, cron: Opt
         trending_picks.write_config(session, cleaned_config)
 
 
-def _picks_input_summary(session: Session, *, today: Optional[dt.date] = None) -> Dict[str, str]:
-    ranking = trending_picks.latest_ranking(session)
-    stamp = (ranking.fetched_date or "") if ranking is not None else ""
-    # 最新一条日榜的入库时刻(MM-DD HH:MM);一条都没有时留空
+def _picks_input_summary(session: Session) -> Dict[str, str]:
+    stamp = trending_picks.last_fetched_at(session)
+    # 最近一次周榜抓取时刻(MM-DD HH:MM);从未抓取时留空
     sub = f"{stamp[5:10]} {stamp[11:16]}" if len(stamp) >= 16 else ""
-    warn = ""
-    if ranking is not None:
-        report_date = today.isoformat() if today is not None else None
-        if trending_picks.is_ranking_stale(ranking, report_date=report_date):
-            warn = f"{sub} · 已过期" if sub else "日榜已过期"
-    return {"label": trending_picks.INPUT_SOURCE_NAME, "sub": sub, "warn": warn}
+    return {"label": trending_picks.INPUT_SOURCE_NAME, "sub": sub, "warn": ""}
 
 
 def _picks_progress() -> Dict[str, Any]:
@@ -375,9 +371,10 @@ TRENDING_PICKS = Flow(
     last_run=_picks_last_run,
     period_summary=_picks_period_summary,
     input_field={
-        "type": "source_link", "label": "取材",
-        "source_id": trending_picks.INPUT_SOURCE_ID, "text": trending_picks.INPUT_SOURCE_NAME,
+        "type": "external_link", "label": "取材",
+        "url": trending_picks.WEEKLY_TRENDING_URL, "text": trending_picks.INPUT_SOURCE_NAME,
     },
+    cadence="weekly",
 )
 
 
@@ -448,13 +445,27 @@ def _form(flow: Flow, config: Dict[str, Any]) -> List[Dict[str, Any]]:
     ]
 
 
-def describe(session: Session, flow: Flow, *, next_run_at: Optional[str] = None,
-             today: Optional[dt.date] = None) -> Dict[str, Any]:
-    """泳道上一行要的全部:取材的一句话、阶段与进度、今天 / 最近一期、近 7 日、定时、旋钮与取值。"""
-    today = today or dt.datetime.now().date()
-    config = flow.read_config(session)
-    last = flow.last_run(session)
-    progress = flow.progress()
+def _recent_buckets(session: Session, flow: Flow, today: dt.date) -> List[Dict[str, Any]]:
+    """按流程节奏生成 7 个状态圆点:日更看近 7 日,周更看近 7 个自然周(周一至周日)。"""
+    if flow.cadence == "weekly":
+        current_monday = today - dt.timedelta(days=today.weekday())
+        earliest = (current_monday - dt.timedelta(days=(RECENT_DAYS - 1) * 7)).isoformat()
+        dated = session.exec(
+            select(func.substr(ArticleRecord.publish_date, 1, 10))
+            .where(ArticleRecord.source_id == flow.source_id, func.substr(ArticleRecord.publish_date, 1, 10) >= earliest)
+        ).all()
+        produced_days = [value for value in dated if value]
+        buckets: List[Dict[str, Any]] = []
+        for offset in range(RECENT_DAYS - 1, -1, -1):
+            monday = current_monday - dt.timedelta(days=offset * 7)
+            monday_iso = monday.isoformat()
+            sunday_iso = (monday + dt.timedelta(days=6)).isoformat()
+            buckets.append({
+                "date": monday_iso,
+                "current": offset == 0,
+                "produced": any(monday_iso <= day <= sunday_iso for day in produced_days),
+            })
+        return buckets
 
     start = (today - dt.timedelta(days=RECENT_DAYS - 1)).isoformat()
     dated = session.exec(
@@ -462,19 +473,31 @@ def describe(session: Session, flow: Flow, *, next_run_at: Optional[str] = None,
         .where(ArticleRecord.source_id == flow.source_id, func.substr(ArticleRecord.publish_date, 1, 10) >= start)
     ).all()
     produced = {value for value in dated if value}
-    recent_days: List[Dict[str, Any]] = []
-    for offset in range(RECENT_DAYS - 1, -1, -1):
-        day = (today - dt.timedelta(days=offset)).isoformat()
-        recent_days.append({"date": day, "produced": day in produced})
+    return [
+        {
+            "date": (today - dt.timedelta(days=offset)).isoformat(),
+            "current": offset == 0,
+            "produced": (today - dt.timedelta(days=offset)).isoformat() in produced,
+        }
+        for offset in range(RECENT_DAYS - 1, -1, -1)
+    ]
+
+
+def describe(session: Session, flow: Flow, *, next_run_at: Optional[str] = None,
+             today: Optional[dt.date] = None) -> Dict[str, Any]:
+    """泳道上一行要的全部:取材的一句话、阶段与进度、今天 / 最近一期、近 7 日(或近 7 周)、定时、旋钮与取值。"""
+    today = today or dt.datetime.now().date()
+    config = flow.read_config(session)
+    last = flow.last_run(session)
+    progress = flow.progress()
+
+    recent_days = _recent_buckets(session, flow, today)
 
     listing = list_periods(session, flow, page=1, page_size=1)
     latest = listing["items"][0] if listing["items"] else None
 
-    if flow is TRENDING_PICKS:
-        summary = dict(_picks_input_summary(session, today=today))
-    else:
-        summary = dict(flow.input_summary(session))
-    # 上一次是跳过的(没有可取的素材):「取材」一格把原因提出来;否则保留取材自带的过期提示
+    summary = dict(flow.input_summary(session))
+    # 上一次是跳过的(没有可取的素材):「取材」一格把原因提出来;否则保留取材自带的提示
     summary["warn"] = (
         last["reason"]
         if last and last["status"] == STATUS_SKIPPED
@@ -485,6 +508,7 @@ def describe(session: Session, flow: Flow, *, next_run_at: Optional[str] = None,
         "id": flow.id,
         "name": flow.name,
         "source_id": flow.source_id,
+        "cadence": flow.cadence,
         "phases": list(flow.phases),
         "input": summary,
         "enabled": flow.is_enabled(session),

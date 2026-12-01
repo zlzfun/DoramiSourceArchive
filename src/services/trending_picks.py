@@ -1,14 +1,15 @@
-"""GitHub Trending 精读:第一个不是公共日报的生成流程(issue #72,体验与口径打磨见 issue #356)。
+"""GitHub 本周精选:第一个不是公共日报的生成流程(issue #72,体验与口径重构见 issue #356)。
 
 取材 → 加工 → 产出:
 
-- **取材**:最新一条 GitHub Trending 日榜记录(``github_trending_daily``,一天一条,``items_json`` 是结构化榜单)。
-  不触发榜单抓取。日榜记录的 id 与日期按 **UTC** 记(北京时间早上采到的是前一天那条),所以这里不按日期对,
-  认的是「最新一条有没有被写过精读」,并做 36 小时新鲜度守卫(防止断采多日后拿旧榜冒充新刊);
-  读榜阶段并发补抓候选仓库首屏 README 摘录(限流限长,任何异常静默回退为空串)。
-- **加工**:辅助模型一次调用,结合自述与 README 摘录挑出值得看的仓库,各写一句定位说明与一句推荐理由。模型只返回结构化条目。
+- **取材**:运行流程时直接实时抓取 GitHub Trending 周榜(``https://github.com/trending?since=weekly``),
+  自给自足,不依赖另配采集任务;随后并发补抓候选仓库首屏 README 摘录(流式限长、域名白名单、单仓超时守卫,
+  单仓异常静默回退为空串)。
+- **加工**:辅助模型一次调用,结合仓库自述与 README 摘录拟定当期焦点标题、挑出值得了解的项目,并为每个项目写
+  一段连贯平实的简体中文技术说明(不设生硬小标题,严禁复读星数/语言与 AI 套话)。
 - **产出**:系统源 ``dorami_trending_picks`` 下的一条 ``trending_picks`` 条目,正文由代码按条目确定性渲染
-  (与公共日报同一个思路:条目是枢纽,Markdown 是渲染)。一天一期,按北京时间的日期幂等。
+  (与公共日报同一个思路:条目是枢纽,Markdown 是渲染)。一周一期,按北京时间的 ISO 周次(``YYYY-Www``)幂等:
+  定时运行遇到本周已有记录即跳过,手动运行就地覆盖本周记录(上游同步副本除外)。
 
 不回流:这个源的条目不送入库分析(目录条目 ``analysis = false``),也不进公共日报候选、个人早报、榜单
 (系统源名单排除,见 ``services.source_catalog.system_source_ids``)。
@@ -30,6 +31,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
+from sqlalchemy import func
 from sqlmodel import Session, select
 
 import config
@@ -50,14 +52,13 @@ from services.generated_content import is_upstream_copy, persist_generated_artic
 logger = logging.getLogger("dorami.trending_picks")
 
 FLOW_ID = "trending_picks"
-FLOW_NAME = "GitHub Trending 精读"
+FLOW_NAME = "GitHub 本周精选"
 SOURCE_ID = "dorami_trending_picks"
 CONTENT_TYPE = TrendingPicksContent.content_type
-INPUT_SOURCE_ID = "github_trending_daily"
-INPUT_SOURCE_NAME = "GitHub Trending 日榜"
-DEFAULT_TRENDING_URL = "https://github.com/trending?since=daily"
+INPUT_SOURCE_NAME = "GitHub Trending 周榜"
+WEEKLY_TRENDING_URL = "https://github.com/trending?since=weekly"
 
-DEFAULT_CRON = "30 9 * * *"     # 排在 08:30 的公共日报之后;日榜要另有采集任务每天在采
+DEFAULT_CRON = "30 9 * * 1"     # 每周一早上 09:30,排在 08:30 的公共日报之后
 PHASES: Tuple[str, ...] = ("读榜", "挑选", "成稿")
 PHASE_INDEX = {"reading": 0, "picking": 1, "writing": 2}
 
@@ -65,35 +66,35 @@ KEY_ENABLED = f"flow:{FLOW_ID}:enabled"
 KEY_CRON = f"flow:{FLOW_ID}:cron"
 KEY_CONFIG = f"flow:{FLOW_ID}:config"
 KEY_LAST_RUN = f"flow:{FLOW_ID}:last_run"
+KEY_LAST_FETCHED_AT = f"flow:{FLOW_ID}:last_fetched_at"
 
 PICK_COUNT_DEFAULT = 6
 PICK_COUNT_MIN = 1
 PICK_COUNT_MAX = 10
 AI_ONLY_DEFAULT = True
-MAX_RANKING_AGE_HOURS = 36
+TRENDING_LIMIT_DEFAULT = 25
 
 USAGE_PURPOSE = "trending_picks"
 USAGE_SYSTEM = "system"
-_MODEL_TEXT_LIMIT = 160     # 模型写的每一句的上限(提示词要的是 55 / 65 字,这里只挡跑飞的输出)
-_TEXT_LIMIT = _MODEL_TEXT_LIMIT
-_DESCRIPTION_LIMIT = 500    # 落库扩展字段里保留的仓库原自述上限(按词边界收尾,避免 160 字半词硬截)
+_TITLE_TEXT_LIMIT = 60
+_NOTE_TEXT_LIMIT = 240      # 提示词要求 80–110 字(不超 130 字),这里挡跑飞的输出并按词边界收尾
+_DESCRIPTION_LIMIT = 500    # 落库扩展字段里保留的仓库原自述上限(按词边界收尾,避免半词硬截)
 _REST_BLURB_LIMIT = 90      # 「榜单其余」单行速览的原自述长度上限
 _README_EXCERPT_LIMIT = 650
 _README_MAX_BYTES = 24 * 1024
 _README_HTML_MAX_BYTES = 256 * 1024
+_TRENDING_HTML_MAX_BYTES = 2 * 1024 * 1024
 _README_CONCURRENCY = 6
 _README_TIMEOUT_SECONDS = 6.0
-_USED_LOOKBACK = 60         # 查「这条日榜写没写过」时回看多少期
+_TRENDING_TIMEOUT_SECONDS = 15.0
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ALLOWED_README_HOSTS = frozenset({"raw.githubusercontent.com", "github.com"})
 _MD_INLINE_ESCAPE_RE = re.compile(r"([\\`*_\[\]<>~$])")
 
-SKIP_NO_TRENDING = "还没有采到 GitHub Trending 日榜"
-SKIP_NO_NEW_TRENDING = "没有新榜单"
-SKIP_STALE_TRENDING = "最新日榜已过期，请先运行日榜采集"
+SKIP_WEEK_EXISTS = "本周已生成过一期"
 SKIP_NO_AI_REPOS = "榜单里没有 AI 相关的仓库"
-SKIP_UPSTREAM_PERIOD = "今天这一期由上游同步而来"
+SKIP_UPSTREAM_PERIOD = "本期由上游同步而来"
 
 
 # ── 进度(内存,只供前端轮询;单进程有效,不持久化)────────────────────────────────
@@ -110,7 +111,7 @@ def get_progress() -> Dict[str, Any]:
     return dict(_PROGRESS)
 
 
-# ── 配置 ──────────────────────────────────────────────────────────────────────
+# ── 配置与状态 ────────────────────────────────────────────────────────────────
 
 
 def is_enabled(session: Session) -> bool:
@@ -166,34 +167,20 @@ def last_run(session: Session) -> Optional[Dict[str, Any]]:
     return value if isinstance(value, dict) else None
 
 
-# ── 取材:最新一条日榜与时效守卫 ───────────────────────────────────────────────
+def last_fetched_at(session: Session) -> str:
+    """最近一次成功抓到 GitHub Trending 周榜的时刻(ISO 字符串;从未抓取时为空串)。"""
+    stamp = kv.get_setting(session, KEY_LAST_FETCHED_AT, "").strip()
+    if stamp:
+        return stamp
+    run = last_run(session)
+    return str((run or {}).get("fetched_at") or "").strip()
 
 
-def latest_ranking(session: Session) -> Optional[ArticleRecord]:
-    return session.exec(
-        select(ArticleRecord)
-        .where(ArticleRecord.source_id == INPUT_SOURCE_ID)
-        .order_by(ArticleRecord.publish_date.desc(), ArticleRecord.fetched_date.desc())
-        .limit(1)
-    ).first()
+# ── 日期与 ISO 周次幂等 ────────────────────────────────────────────────────────
 
 
-def _extensions(record: ArticleRecord) -> Dict[str, Any]:
-    try:
-        value = json.loads(record.extensions_json or "{}")
-    except (TypeError, json.JSONDecodeError):
-        return {}
-    return value if isinstance(value, dict) else {}
-
-
-def ranking_items(record: ArticleRecord) -> List[Dict[str, Any]]:
-    """日榜记录里的结构化榜单;读不出来返回空表。"""
-    raw = _extensions(record).get("items_json")
-    try:
-        items = json.loads(raw) if isinstance(raw, str) else raw
-    except (TypeError, json.JSONDecodeError):
-        return []
-    return [item for item in (items or []) if isinstance(item, dict) and str(item.get("repo") or "").strip()]
+def _today() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
 
 
 def _parse_local_datetime(raw: Optional[str]) -> Optional[datetime]:
@@ -209,61 +196,24 @@ def _parse_local_datetime(raw: Optional[str]) -> Optional[datetime]:
     return parsed
 
 
-def ranking_timestamp(record: ArticleRecord) -> Optional[datetime]:
-    """日榜的采集时刻(优先本地 ``fetched_date``,缺失时回退 ``publish_date``)。"""
-    return _parse_local_datetime(record.fetched_date) or _parse_local_datetime(record.publish_date)
+def week_bounds_of(report_date: str) -> Tuple[str, str, str]:
+    """给定 ``YYYY-MM-DD``,返回 ``(week_id, monday_iso, sunday_iso)``,如 ``("2026-W49", "2026-11-30", "2026-12-06")``。"""
+    day = datetime.strptime(report_date[:10], "%Y-%m-%d").date()
+    iso_year, iso_week, _ = day.isocalendar()
+    monday = day - timedelta(days=day.weekday())
+    sunday = monday + timedelta(days=6)
+    return f"{iso_year}-W{iso_week:02d}", monday.isoformat(), sunday.isoformat()
 
 
-def _today() -> str:
-    return datetime.now().strftime("%Y-%m-%d")
+def week_id_of(report_date: str) -> str:
+    return week_bounds_of(report_date)[0]
 
 
-def _reference_now(report_date: Optional[str] = None) -> datetime:
-    real_now = datetime.now()
-    target = report_date or _today()
-    if real_now.strftime("%Y-%m-%d") == target:
-        return real_now
-    return _parse_local_datetime(f"{target}T12:00:00") or real_now
+def period_article_id(report_date: str) -> str:
+    return f"{FLOW_ID}_{week_id_of(report_date)}"
 
 
-def is_ranking_stale(
-    record: ArticleRecord, *, now: Optional[datetime] = None, report_date: Optional[str] = None
-) -> bool:
-    """日榜距今是否已超出新鲜度窗口(36 小时)。无有效时间戳时不误判过期。"""
-    stamp = ranking_timestamp(record)
-    if stamp is None:
-        return False
-    ref = now or _reference_now(report_date)
-    if ref.tzinfo is not None:
-        ref = ref.astimezone().replace(tzinfo=None)
-    return (ref - stamp) > timedelta(hours=MAX_RANKING_AGE_HOURS)
-
-
-def period_using(session: Session, ranking_id: str) -> Optional[ArticleRecord]:
-    """已经用这条日榜写过的那一期(没有返回 None)。只回看最近若干期:一条日榜不会隔很久才被再用。"""
-    rows = session.exec(
-        select(ArticleRecord)
-        .where(ArticleRecord.source_id == SOURCE_ID)
-        .order_by(ArticleRecord.publish_date.desc())
-        .limit(_USED_LOOKBACK)
-    ).all()
-    for row in rows:
-        if _extensions(row).get("trending_article_id") == ranking_id:
-            return row
-    return None
-
-
-def has_new_ranking(session: Session, *, now: Optional[datetime] = None) -> bool:
-    """有没有一条既未写过精读、又在新鲜度窗口内的日榜。"""
-    ranking = latest_ranking(session)
-    return (
-        ranking is not None
-        and period_using(session, ranking.id) is None
-        and not is_ranking_stale(ranking, now=now)
-    )
-
-
-# ── 首屏 README 轻量补抓(最佳努力,异常静默回退)──────────────────────────────
+# ── 取材:实时周榜抓取 + 首屏 README 轻量补抓 ───────────────────────────────────
 
 
 def _is_safe_repo(repo: str) -> bool:
@@ -271,6 +221,11 @@ def _is_safe_repo(repo: str) -> bool:
     if not _REPO_RE.fullmatch(cleaned):
         return False
     return not any(part in {".", ".."} for part in cleaned.split("/"))
+
+
+def _int_of(text: str) -> int:
+    digits = re.sub(r"[^\d]", "", text or "")
+    return int(digits) if digits else 0
 
 
 def _is_nav_line(line: str) -> bool:
@@ -293,6 +248,126 @@ def _truncate_cleanly(text: str, limit: int, *, ellipsis: bool = False) -> str:
             cut = cut[:space]
     cut = cut.rstrip(" ,;:/·—-")
     return (cut + "…") if ellipsis else cut
+
+
+async def _read_bounded_bytes(response: httpx.Response, max_bytes: int) -> bytes:
+    """严格按字节上限流式读取响应体(含单大块切片与 gzip/deflate 解压上限保护,Codex R1 P2-1 / R2)。"""
+    if max_bytes <= 0:
+        return b""
+    chunk_hint = min(8192, max_bytes)
+    chunks: List[bytes] = []
+    size = 0
+    encoding = (response.headers.get("content-encoding") or "").strip().lower()
+
+    if not hasattr(response, "_content") and encoding in ("gzip", "x-gzip", "deflate"):
+        is_deflate = encoding == "deflate"
+        decoder = zlib.decompressobj(zlib.MAX_WBITS if is_deflate else (zlib.MAX_WBITS | 16))
+        first_chunk = True
+        async for raw_chunk in response.aiter_raw(chunk_size=chunk_hint):
+            if not raw_chunk:
+                continue
+            remaining = max_bytes - size
+            if remaining <= 0:
+                break
+            try:
+                piece = decoder.decompress(raw_chunk, max_length=remaining)
+            except zlib.error:
+                if is_deflate and first_chunk:
+                    decoder = zlib.decompressobj(-zlib.MAX_WBITS)
+                    piece = decoder.decompress(raw_chunk, max_length=remaining)
+                else:
+                    raise
+            first_chunk = False
+            if piece:
+                chunks.append(piece)
+                size += len(piece)
+            if size >= max_bytes:
+                break
+        if size < max_bytes and not decoder.unconsumed_tail:
+            tail = decoder.flush(max_bytes - size)
+            if tail:
+                chunks.append(tail[: max_bytes - size])
+        return b"".join(chunks)
+
+    iterator = (
+        response.aiter_raw(chunk_size=chunk_hint)
+        if not hasattr(response, "_content") and encoding in ("", "identity")
+        else response.aiter_bytes(chunk_size=chunk_hint)
+    )
+    async for chunk in iterator:
+        remaining = max_bytes - size
+        if remaining <= 0:
+            break
+        piece = chunk[:remaining]
+        if piece:
+            chunks.append(piece)
+            size += len(piece)
+        if size >= max_bytes:
+            break
+    return b"".join(chunks)
+
+
+def parse_trending_html(raw_html: str, *, limit: int = TRENDING_LIMIT_DEFAULT) -> List[Dict[str, Any]]:
+    """解析 GitHub Trending SSR 页面中的 ``article.Box-row`` 仓库卡片。"""
+    if not raw_html or limit <= 0:
+        return []
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(raw_html, "html.parser")
+    parsed: List[Dict[str, Any]] = []
+    for row in soup.select("article.Box-row"):
+        anchor = row.select_one("h2 a")
+        if anchor is None:
+            continue
+        full_name = "".join(anchor.get_text().split())
+        if not _is_safe_repo(full_name):
+            continue
+        desc_el = row.select_one("p")
+        lang_el = row.select_one('[itemprop="programmingLanguage"]')
+        stars_el = row.select_one('a[href$="/stargazers"]')
+        delta_el = row.select_one("span.d-inline-block.float-sm-right")
+        parsed.append({
+            "rank": len(parsed) + 1,
+            "repo": full_name,
+            "url": f"https://github.com/{full_name}",
+            "description": desc_el.get_text(" ", strip=True) if desc_el else "",
+            "language": lang_el.get_text(strip=True) if lang_el else "",
+            "stars": _int_of(stars_el.get_text(strip=True) if stars_el else ""),
+            "stars_today": delta_el.get_text(" ", strip=True) if delta_el else "",
+        })
+        if len(parsed) >= limit:
+            break
+    return parsed
+
+
+async def fetch_weekly_trending(*, limit: int = TRENDING_LIMIT_DEFAULT) -> Tuple[List[Dict[str, Any]], str]:
+    """实时抓取 GitHub Trending 周榜(流式限长 + 域名白名单 + 总超时守卫),返回 ``(items, fetched_at_iso)``。"""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; DoramiSourceArchive/3.70)",
+        "Accept-Encoding": "identity",
+    }
+    try:
+        async with httpx.AsyncClient(
+            timeout=_TRENDING_TIMEOUT_SECONDS, follow_redirects=True, headers=headers
+        ) as client:
+            async with asyncio.timeout(_TRENDING_TIMEOUT_SECONDS):
+                async with client.stream("GET", WEEKLY_TRENDING_URL) as resp:
+                    if resp.status_code != 200:
+                        raise RuntimeError(f"GitHub Trending 周榜请求失败（HTTP {resp.status_code}）")
+                    if (resp.url.host or "").lower() not in _ALLOWED_README_HOSTS:
+                        raise RuntimeError("GitHub Trending 周榜重定向到了非预期域名")
+                    raw_html = (await _read_bounded_bytes(resp, _TRENDING_HTML_MAX_BYTES)).decode(
+                        "utf-8", errors="replace"
+                    )
+    except RuntimeError:
+        raise
+    except Exception as exc:  # noqa: BLE001 网络超时或连接异常统一包装成可读错误
+        raise RuntimeError(f"GitHub Trending 周榜拉取失败：{exc}") from exc
+
+    items = parse_trending_html(raw_html, limit=limit)
+    if not items:
+        raise RuntimeError("GitHub Trending 周榜页面解析为空（页面结构可能变更）")
+    return items, datetime.now().isoformat()
 
 
 def clean_readme_excerpt(raw_md: str, *, limit: int = _README_EXCERPT_LIMIT) -> str:
@@ -352,63 +427,6 @@ def _extract_github_html_readme(raw_html: str, *, limit: int = _README_EXCERPT_L
         if total_len >= limit + 40:
             break
     return _truncate_cleanly(" / ".join(lines), limit)
-
-
-async def _read_bounded_bytes(response: httpx.Response, max_bytes: int) -> bytes:
-    """严格按字节上限流式读取响应体(含单大块切片与 gzip/deflate 解压上限保护,Codex R1 P2-1)。"""
-    if max_bytes <= 0:
-        return b""
-    chunk_hint = min(8192, max_bytes)
-    chunks: List[bytes] = []
-    size = 0
-    encoding = (response.headers.get("content-encoding") or "").strip().lower()
-
-    if not hasattr(response, "_content") and encoding in ("gzip", "x-gzip", "deflate"):
-        is_deflate = encoding == "deflate"
-        decoder = zlib.decompressobj(zlib.MAX_WBITS if is_deflate else (zlib.MAX_WBITS | 16))
-        first_chunk = True
-        async for raw_chunk in response.aiter_raw(chunk_size=chunk_hint):
-            if not raw_chunk:
-                continue
-            remaining = max_bytes - size
-            if remaining <= 0:
-                break
-            try:
-                piece = decoder.decompress(raw_chunk, max_length=remaining)
-            except zlib.error:
-                if is_deflate and first_chunk:
-                    decoder = zlib.decompressobj(-zlib.MAX_WBITS)
-                    piece = decoder.decompress(raw_chunk, max_length=remaining)
-                else:
-                    raise
-            first_chunk = False
-            if piece:
-                chunks.append(piece)
-                size += len(piece)
-            if size >= max_bytes:
-                break
-        if size < max_bytes and not decoder.unconsumed_tail:
-            tail = decoder.flush(max_bytes - size)
-            if tail:
-                chunks.append(tail[: max_bytes - size])
-        return b"".join(chunks)
-
-    iterator = (
-        response.aiter_raw(chunk_size=chunk_hint)
-        if not hasattr(response, "_content") and encoding in ("", "identity")
-        else response.aiter_bytes(chunk_size=chunk_hint)
-    )
-    async for chunk in iterator:
-        remaining = max_bytes - size
-        if remaining <= 0:
-            break
-        piece = chunk[:remaining]
-        if piece:
-            chunks.append(piece)
-            size += len(piece)
-        if size >= max_bytes:
-            break
-    return b"".join(chunks)
 
 
 async def _fetch_one_readme(client: httpx.AsyncClient, repo: str) -> str:
@@ -485,16 +503,50 @@ async def fetch_readme_excerpts(
     return out
 
 
-# ── 加工:挑选 ────────────────────────────────────────────────────────────────
+# ── 加工:拟标题与挑选 ──────────────────────────────────────────────────────────
 
 
-def _clean_text(value: Any, *, limit: int = _MODEL_TEXT_LIMIT) -> str:
-    return re.sub(r"\s+", " ", str(value or "")).strip()[:limit]
+def _clean_note(value: Any, *, limit: int = _NOTE_TEXT_LIMIT) -> str:
+    normalized = re.sub(r"\s+", " ", str(value or "")).strip()
+    normalized = re.sub(r"^\*{0,2}(?:为什么值得看|推荐理由)\*{0,2}\s*[：:]\s*", "", normalized)
+    normalized = re.sub(r"\s+\*{0,2}(?:为什么值得看|推荐理由)\*{0,2}\s*[：:]\s*", " ", normalized)
+    return _truncate_cleanly(normalized, limit)
 
 
 def _clean_description(value: Any, *, limit: int = _DESCRIPTION_LIMIT) -> str:
     normalized = re.sub(r"\s+", " ", str(value or "")).strip()
     return _truncate_cleanly(normalized, limit, ellipsis=True)
+
+
+def default_issue_title(picks: List[Dict[str, Any]]) -> str:
+    """模型未返回合规标题时的确定性兜底标题(提取头牌仓库短名)。"""
+    names = [str(p.get("repo") or "").split("/")[-1].strip() for p in picks if str(p.get("repo") or "").strip()]
+    names = [n for n in names if n]
+    if not names:
+        return FLOW_NAME
+    if len(names) == 1:
+        return f"{names[0]} 开源项目精选"
+    if len(names) == 2:
+        return f"{names[0]} 与 {names[1]}"
+    return f"{names[0]}、{names[1]} 等 {len(picks)} 个开源项目"
+
+
+def resolve_issue_title(raw_title: Any, picks: List[Dict[str, Any]]) -> str:
+    """清洗当期动态标题(剥去可能误带的栏目名/引号/感叹号);缺失或过短时回退到确定性标题。"""
+    if not isinstance(raw_title, str):
+        return default_issue_title(picks)
+    text = re.sub(r"\s+", " ", raw_title).strip()
+    text = re.sub(r"^[#>*`\s「『\"']+|[\s」』\"'`!！。]+$", "", text)
+    text = re.sub(
+        r"^(?:GitHub\s*)?(?:本周精选|Trending\s*(?:周榜|精选|精读)|周榜精选)\s*[：:·—\-|]+\s*",
+        "",
+        text,
+        flags=re.I,
+    )
+    text = _truncate_cleanly(text, _TITLE_TEXT_LIMIT)
+    if len(text) < 4:
+        return default_issue_title(picks)
+    return text
 
 
 def validate_picks(
@@ -518,8 +570,8 @@ def validate_picks(
             continue
         key = str(entry.get("repo") or "").strip().lower()
         item = by_repo.get(key)
-        summary = _clean_text(entry.get("summary"))
-        if item is None or key in seen or not summary:
+        note = _clean_note(entry.get("note") or entry.get("summary"))
+        if item is None or key in seen or not note:
             continue
         usable += 1
         if len(picks) >= pick_count:
@@ -537,8 +589,8 @@ def validate_picks(
             "stars": item.get("stars") or 0,
             "stars_today": str(item.get("stars_today") or ""),
             "group": group,
-            "summary": summary,
-            "why": _clean_text(entry.get("why")),
+            "note": note,
+            "summary": note,
         })
     if raw and not usable:
         raise LLMError("模型挑的仓库都不在榜单里,或者没有写说明")
@@ -553,8 +605,8 @@ async def pick_repositories(
     llm_config: config.LLMConfig,
     triggered_by: Optional[str],
     readmes: Optional[Dict[str, str]] = None,
-) -> List[Dict[str, Any]]:
-    """一次辅助档调用。``chat_completion`` 永不打印 api_key;测试经 monkeypatch 本模块的 ``chat_completion`` 打桩。"""
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """一次辅助档调用,返回 ``(issue_title, picks)``。``chat_completion`` 永不打印 api_key。"""
     system = prompts.TRENDING_PICKS_SYSTEM_PROMPT.format(
         pick_count=pick_count,
         scope_rule=prompts.TRENDING_PICKS_SCOPE_AI_ONLY if ai_only else prompts.TRENDING_PICKS_SCOPE_ANY,
@@ -581,7 +633,10 @@ async def pick_repositories(
     )
     if not (text or "").strip():
         raise LLMError("模型返回为空")
-    return validate_picks(parse_json_object(text), items, pick_count=pick_count, ai_only=ai_only)
+    parsed = parse_json_object(text)
+    picks = validate_picks(parsed, items, pick_count=pick_count, ai_only=ai_only)
+    title = resolve_issue_title(parsed.get("title") if isinstance(parsed, dict) else None, picks) if picks else ""
+    return title, picks
 
 
 # ── 产出:确定性渲染 ───────────────────────────────────────────────────────────
@@ -591,6 +646,19 @@ _GROUP_TITLES = (("ai", "AI 相关"), ("tool", "开发工具与项目"))
 
 def _today_digits(raw: Any) -> str:
     return re.sub(r"[^\d,]", "", str(raw or ""))
+
+
+def _stars_delta_label(raw: Any) -> str:
+    text = str(raw or "").strip()
+    digits = _today_digits(text)
+    if not digits:
+        return ""
+    lowered = text.lower()
+    if "week" in lowered:
+        return f"+{digits} this week"
+    if "month" in lowered:
+        return f"+{digits} this month"
+    return f"+{digits} today"
 
 
 def _escape_markdown_inline(text: str) -> str:
@@ -606,13 +674,13 @@ def _safe_http_url(raw: Any, fallback: str = "") -> str:
 
 
 def _heat(item: Dict[str, Any]) -> str:
-    today = _today_digits(item.get("stars_today"))
+    delta = _stars_delta_label(item.get("stars_today"))
     try:
         stars = f"{int(item.get('stars') or 0):,}"
     except (TypeError, ValueError):
         stars = str(item.get("stars") or "")
     lang = _escape_markdown_inline(str(item.get("language") or "").strip())
-    parts = [f"⭐ {stars}" + (f"（+{today} today）" if today else ""), lang]
+    parts = [f"⭐ {stars}" + (f"（{delta}）" if delta else ""), lang]
     return " · ".join(part for part in parts if part)
 
 
@@ -635,9 +703,9 @@ def _format_rest_line(item: Dict[str, Any]) -> str:
     safe_repo = _escape_markdown_inline(repo)
     fallback_url = f"https://github.com/{repo}" if _is_safe_repo(repo) else ""
     url = _safe_http_url(item.get("url"), fallback=fallback_url)
-    today = _today_digits(item.get("stars_today"))
+    delta = _stars_delta_label(item.get("stars_today"))
     lang = _escape_markdown_inline(str(item.get("language") or "").strip())
-    meta_parts = [f"+{today} today" if today else "", lang]
+    meta_parts = [delta, lang]
     meta = " · ".join(part for part in meta_parts if part)
     repo_part = f"**[{safe_repo}]({url})**" if url else f"**{safe_repo}**"
     head = f"- {repo_part}" + (f"（{meta}）" if meta else "")
@@ -649,11 +717,11 @@ def render_markdown(
     picks: List[Dict[str, Any]],
     items: List[Dict[str, Any]],
     *,
-    ranking_title: str,
+    ranking_title: str = INPUT_SOURCE_NAME,
     ranking_url: str = "",
     fetched_at: str = "",
 ) -> str:
-    """条目 → 正文。分两组(AI 相关 / 开发工具与项目),组内带序号卡片;榜单其余单行速览。"""
+    """条目 → 正文。分两组(AI 相关 / 开发工具与项目),组内带序号卡片 + 单段平实说明;榜单其余单行速览。"""
     blocks: List[str] = [
         _format_citation(
             ranking_title=ranking_title,
@@ -672,13 +740,8 @@ def render_markdown(
             fallback_url = f"https://github.com/{pick['repo']}" if _is_safe_repo(pick["repo"]) else ""
             pick_url = _safe_http_url(pick.get("url"), fallback=fallback_url)
             title_link = f"[{safe_repo}]({pick_url})" if pick_url else safe_repo
-            lines = [
-                f"#### {idx}. {title_link}\n{_heat(pick)}",
-                pick["summary"],
-            ]
-            if pick["why"]:
-                lines.append(f"**为什么值得看**：{pick['why']}")
-            blocks.append("\n\n".join(lines))
+            paragraph = (pick.get("note") or pick.get("summary") or "").strip()
+            blocks.append(f"#### {idx}. {title_link}\n{_heat(pick)}\n\n{paragraph}")
     picked = {pick["repo"] for pick in picks}
     rest = [item for item in items if item["repo"] not in picked]
     if rest:
@@ -696,15 +759,20 @@ def _record(session: Session, payload: Dict[str, Any]) -> None:
     kv.set_json_setting(session, KEY_LAST_RUN, payload)
 
 
-def _skip(engine, *, started_at: str, report_date: str, trigger: str, reason: str) -> Dict[str, Any]:
-    logger.info("精读[%s]：跳过（%s）", report_date, reason)
+def _skip(
+    engine, *, started_at: str, report_date: str, trigger: str, reason: str, fetched_at: str = ""
+) -> Dict[str, Any]:
+    logger.info("周选[%s]：跳过（%s）", report_date, reason)
     set_progress("skipped", reason)
     with Session(engine) as session:
-        _record(session, {
+        payload: Dict[str, Any] = {
             "status": "skipped", "reason": reason, "started_at": started_at,
             "ended_at": datetime.now().isoformat(), "report_date": report_date,
             "article_id": None, "error_message": None,
-        })
+        }
+        if fetched_at:
+            payload["fetched_at"] = fetched_at
+        _record(session, payload)
     return {"status": "skipped", "reason": reason, "report_date": report_date, "trigger": trigger}
 
 
@@ -717,7 +785,7 @@ async def generate(
 ) -> Dict[str, Any]:
     """跑一次。成功 / 跳过都记进「上次结果」并返回;失败记下原因再把异常抛给调用方。"""
     if not _LOCK.acquire(blocking=False):
-        raise RuntimeError("精读正在生成，请等待当前任务结束")
+        raise RuntimeError("周选正在生成，请等待当前任务结束")
     started_at = datetime.now().isoformat()
     report_date = _today()
     try:
@@ -735,7 +803,7 @@ async def generate(
                     "report_date": report_date, "article_id": None, "error_message": message,
                 })
         except Exception:  # noqa: BLE001 记不下来不该盖住原来的错误
-            logger.warning("精读[%s]：失败原因没能记下", report_date, exc_info=True)
+            logger.warning("周选[%s]：失败原因没能记下", report_date, exc_info=True)
         raise
     finally:
         _LOCK.release()
@@ -746,48 +814,40 @@ async def _generate(
     started_at: str, report_date: str,
 ) -> Dict[str, Any]:
     engine = storage.engine
-    article_id = f"{FLOW_ID}_{report_date}"
-    logger.info("精读[%s]：开始生成（trigger=%s）", report_date, trigger)
-    set_progress("reading", "读取最新一期日榜")
+    week_id, monday_iso, sunday_iso = week_bounds_of(report_date)
+    article_id = f"{FLOW_ID}_{week_id}"
+    logger.info("周选[%s / %s]：开始生成（trigger=%s）", report_date, week_id, trigger)
 
     with Session(engine) as session:
         cfg = llm_config or kv.resolve_llm_config(session)
         settings = read_config(session)
-        today_period = session.get(ArticleRecord, article_id)
-        from_upstream = today_period is not None and is_upstream_copy(today_period)
-        ranking = latest_ranking(session)
-        if ranking is None:
-            ranking_id = ranking_title = ranking_url = ranking_fetched = ""
-            items: List[Dict[str, Any]] = []
-            used_by = None
-            stale = False
-        else:
-            ranking_id = ranking.id
-            ranking_title = ranking.title or INPUT_SOURCE_NAME
-            ranking_url = ranking.source_url or DEFAULT_TRENDING_URL
-            ranking_fetched = ranking.fetched_date or ranking.publish_date or ""
-            items = ranking_items(ranking)
-            used = period_using(session, ranking.id)
-            used_by = used.id if used is not None else None
-            stale = is_ranking_stale(ranking, report_date=report_date)
+        existing = session.get(ArticleRecord, article_id)
+        week_rows = session.exec(
+            select(ArticleRecord).where(
+                ArticleRecord.source_id == SOURCE_ID,
+                func.substr(ArticleRecord.publish_date, 1, 10) >= monday_iso,
+                func.substr(ArticleRecord.publish_date, 1, 10) <= sunday_iso,
+            )
+        ).all()
+        seen_rows = list({row.id: row for row in ([existing] if existing else []) + list(week_rows)}.values())
+        from_upstream = any(is_upstream_copy(row) for row in seen_rows)
+        already_produced = bool(seen_rows)
 
-    # 接了上游的节点上,今天这一期可能是同步来的:本机不重写它(改了正文却还带着上游的版本印记,
-    # 下游收不到这次改动,上游重放又会盖回去)。定时、手动都一样。
+    # 接了上游的节点上,本周这一期若是同步来的:本机不重写(同步行带上游印记,本机改动不推进修订号,上游重放还会盖回)
     if from_upstream:
         return _skip(engine, started_at=started_at, report_date=report_date, trigger=trigger, reason=SKIP_UPSTREAM_PERIOD)
-    if not ranking_id:
-        return _skip(engine, started_at=started_at, report_date=report_date, trigger=trigger, reason=SKIP_NO_TRENDING)
-    # 这条日榜写过了:定时一律跳过;手动只在「写的就是今天这一期」时重写(改了旋钮想重出一版),
-    # 否则同一条榜单会落成两期。
-    if used_by is not None and (trigger != "manual" or used_by != article_id):
-        return _skip(engine, started_at=started_at, report_date=report_date, trigger=trigger, reason=SKIP_NO_NEW_TRENDING)
-    # 未写过或准备重写的日榜超出 36 小时新鲜度窗口:拒绝把陈旧旧榜冠以今天日期发出。
-    if stale:
-        return _skip(engine, started_at=started_at, report_date=report_date, trigger=trigger, reason=SKIP_STALE_TRENDING)
-    if not items:
-        raise RuntimeError("日榜记录里没有可用的条目")
+    # 同一 ISO 周内定时只跑一期;手动触发允许重跑并就地覆盖本周记录(改了旋钮或想刷新当周榜单)
+    if already_produced and trigger != "manual":
+        return _skip(engine, started_at=started_at, report_date=report_date, trigger=trigger, reason=SKIP_WEEK_EXISTS)
     if not cfg.configured:
         raise LLMNotConfigured("LLM 未配置（需在设置中填写 base_url / api_key / model）")
+
+    set_progress("reading", "抓取 GitHub Trending 周榜")
+    items, fetched_at = await fetch_weekly_trending()
+    if not items:
+        raise RuntimeError("周榜里没有可用的条目")
+    with Session(engine) as session:
+        kv.set_setting(session, KEY_LAST_FETCHED_AT, fetched_at)
 
     set_progress("reading", f"读取仓库说明 0/{len(items)}", done=0, total=len(items))
     readmes = await fetch_readme_excerpts(
@@ -798,7 +858,7 @@ async def _generate(
     )
 
     set_progress("picking", f"从 {len(items)} 个仓库里挑 {settings['pick_count']} 个")
-    picks = await pick_repositories(
+    issue_title, picks = await pick_repositories(
         items,
         pick_count=settings["pick_count"],
         ai_only=settings["ai_only"],
@@ -808,43 +868,49 @@ async def _generate(
     )
     if not picks:
         if settings["ai_only"]:
-            return _skip(engine, started_at=started_at, report_date=report_date, trigger=trigger, reason=SKIP_NO_AI_REPOS)
+            return _skip(
+                engine, started_at=started_at, report_date=report_date,
+                trigger=trigger, reason=SKIP_NO_AI_REPOS, fetched_at=fetched_at,
+            )
         raise LLMError("模型没有挑出任何仓库")
 
     set_progress("writing", "写入")
     generated_at = datetime.now().isoformat()
+    trending_tag = f"weekly_{week_id}"
     content_obj = TrendingPicksContent(
         id=article_id,
-        title=f"{FLOW_NAME} · {report_date}",
+        title=issue_title,
         source_url="",
         publish_date=report_date,
         content=render_markdown(
             picks,
             items,
-            ranking_title=ranking_title,
-            ranking_url=ranking_url,
-            fetched_at=ranking_fetched,
+            ranking_title=INPUT_SOURCE_NAME,
+            ranking_url=WEEKLY_TRENDING_URL,
+            fetched_at=fetched_at,
         ),
         has_content=True,
         report_date=report_date,
         items=picks,
         picks_count=len(picks),
         repo_count=len(items),
-        trending_article_id=ranking_id,
+        trending_article_id=trending_tag,
         llm_model=cfg.for_aux().model,
         generated_at=generated_at,
     )
     content_obj.source_id = SOURCE_ID
     with Session(engine) as session:
         persist_generated_article(session, content_obj)
+        kv._stage_setting(session, KEY_LAST_FETCHED_AT, fetched_at)
         kv._stage_setting(session, KEY_LAST_RUN, json.dumps({
             "status": "success", "started_at": started_at, "ended_at": datetime.now().isoformat(),
             "report_date": report_date, "article_id": article_id, "error_message": None,
-            "picks_count": len(picks), "repo_count": len(items), "trending_article_id": ranking_id,
+            "picks_count": len(picks), "repo_count": len(items), "trending_article_id": trending_tag,
+            "fetched_at": fetched_at,
         }, ensure_ascii=False))
         session.commit()
 
-    logger.info("精读[%s]：生成完成，选 %d 个 / 榜单 %d 个", report_date, len(picks), len(items))
+    logger.info("周选[%s / %s]：生成完成，选 %d 个 / 榜单 %d 个", report_date, week_id, len(picks), len(items))
     set_progress("done", f"完成 · 选 {len(picks)} 个")
     return {
         "status": "success", "report_date": report_date, "article_id": article_id,

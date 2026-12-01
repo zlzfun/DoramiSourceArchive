@@ -271,6 +271,23 @@ export default function GenerationFlowDrawer({
         </div>
       );
     }
+    if (row.type === 'external_link') {
+      const safeUrl = /^https?:\/\//i.test(String(row.url || '')) ? row.url : '#';
+      return (
+        <div key={key} className="inspector-param">
+          <span className="inspector-param-label">{row.label}</span>
+          <a
+            href={safeUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inspector-metabtn"
+            title="打开外部榜单页面"
+          >
+            {row.text}
+          </a>
+        </div>
+      );
+    }
     if (row.type === 'cron') {
       return (
         <div key={key} className="inspector-param">

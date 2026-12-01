@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  LAST_MARK_LABEL, clockOf, countdown, draftOf, isDirty, lastMark, localDate, outputLine, pageWindow, payloadOf,
+  LAST_MARK_LABEL, clockOf, countdown, dotClass, dotsTitle, draftOf, isDirty, lastMark, localDate, outputLine, pageWindow, payloadOf,
   phaseClass, progressNote, rebaseDraft,
 } from '../src/utils/generationFlows.js';
 
@@ -55,6 +55,22 @@ test('行首的结果记号', () => {
   assert.deepEqual(Object.keys(LAST_MARK_LABEL).sort(), ['', 'bad', 'ok', 'run', 'warn']);
 });
 
+test('近 7 日与近 7 周圆点按流程节奏自适应', () => {
+  assert.equal(dotsTitle(flow()), '近 7 日结果');
+  assert.equal(dotsTitle(flow({ cadence: 'daily' })), '近 7 日结果');
+  assert.equal(dotsTitle(flow({ cadence: 'weekly' })), '近 7 周结果');
+
+  // 周更流程在周五(TODAY='2026-11-27',当周桶 date='2026-11-23', current=true):
+  // 当周已有产出时保持绿点;未产出且今天失败时标红;往周未产出即使今天失败也不误标红
+  assert.equal(dotClass({ date: '2026-11-23', current: true, produced: true }, { failedToday: false, today: TODAY }), 'ok');
+  assert.equal(dotClass({ date: '2026-11-23', current: true, produced: true }, { failedToday: true, today: TODAY }), 'ok');
+  assert.equal(dotClass({ date: '2026-11-23', current: true, produced: false }, { failedToday: true, today: TODAY }), 'bad');
+  assert.equal(dotClass({ date: '2026-11-16', current: false, produced: false }, { failedToday: true, today: TODAY }), '');
+  // 兼容不含 current 字段的日更桶
+  assert.equal(dotClass({ date: TODAY, produced: false }, { failedToday: true, today: TODAY }), 'bad');
+  assert.equal(dotClass({ date: '2026-11-26', produced: false }, { failedToday: true, today: TODAY }), '');
+});
+
 test('距下次', () => {
   const now = Date.parse('2026-11-27T16:11:41+08:00');
   assert.equal(countdown('2026-11-28T08:30:00+08:00', now), '16:18:19');
@@ -92,7 +108,7 @@ const BRIEF_FORM = [
   { type: 'cursor', field: 'cursor', label: '增量游标', value: '2026-06-06T21:51:37' },
 ];
 const PICKS_FORM = [
-  { type: 'source_link', label: '取材', source_id: 'github_trending_daily', text: 'GitHub Trending 日榜' },
+  { type: 'external_link', label: '取材', url: 'https://github.com/trending?since=weekly', text: 'GitHub Trending 周榜' },
   { type: 'cron', label: '定时' },
   { type: 'number', field: 'pick_count', label: '挑选个数', min: 1, max: 10, step: 1, value: 6, default: 6 },
   { type: 'toggle', field: 'ai_only', label: '只看 AI 相关', value: true, default: true },

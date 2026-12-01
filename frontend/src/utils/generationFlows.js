@@ -47,6 +47,17 @@ export function lastMark(flow) {
 
 export const LAST_MARK_LABEL = { ok: '成功', bad: '失败', warn: '跳过', run: '生成中', '': '还没有运行过' };
 
+// 「产出」格下方的 7 枚圆点:日更看近 7 日,周更看近 7 周;当期桶未产出且今天失败时标红
+export function dotsTitle(flow) {
+  return flow?.cadence === 'weekly' ? '近 7 周结果' : '近 7 日结果';
+}
+
+export function dotClass(day, { failedToday = false, today = '' } = {}) {
+  if (day?.produced) return 'ok';
+  const isCurrent = day?.current ?? day?.date === today;
+  return failedToday && isCurrent ? 'bad' : '';
+}
+
 // 「距下次 HH:MM:SS」;超过一天写「N 天 HH:MM」。没有下一次(关着)返回空串。
 export function countdown(nextRunAt, now = Date.now()) {
   if (!nextRunAt) return '';
@@ -92,7 +103,7 @@ export function pageWindow(page, totalPages) {
 }
 
 // ── 配置表单(抽屉里的「配置」框)──────────────────────────────────────────────
-// 表单的行由后端声明(flow.form):source_scope / source_link / cron / number / toggle / cursor。
+// 表单的行由后端声明(flow.form):source_scope / source_link / external_link / cron / number / toggle / cursor。
 // draft = { cron, values: { 字段: 取值 }, scopeMode: 'all' | 'custom', scopeIds: [源 id] }
 
 export function draftOf(flow) {
