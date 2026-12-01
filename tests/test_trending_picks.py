@@ -69,14 +69,16 @@ def _ranking(engine, day="2026-11-26", *, items=ITEMS, fetched=None, extensions=
 
 @pytest.fixture
 def llm(monkeypatch):
-    """打桩模型调用:``llm.reply`` 是下一次要回的东西(dict → JSON;str 原样;异常就抛),``llm.calls`` 记每次的参数。"""
+    """打桩模型与 README 出网调用:``llm.reply`` 是下一次模型回答,``llm.readmes`` 是模拟的首屏摘录。"""
 
     class Stub:
         reply = GOOD
         calls = []
+        readmes = {}
 
     stub = Stub()
     stub.calls = []
+    stub.readmes = {}
 
     async def fake_chat_completion(**kwargs):
         stub.calls.append(kwargs)
@@ -84,7 +86,15 @@ def llm(monkeypatch):
             raise stub.reply
         return stub.reply if isinstance(stub.reply, str) else json.dumps(stub.reply, ensure_ascii=False)
 
+    async def fake_fetch_readme_excerpts(items, *, progress_cb=None):
+        total = len(items)
+        for idx, _ in enumerate(items, start=1):
+            if progress_cb is not None:
+                progress_cb(idx, total)
+        return {k.lower(): v for k, v in stub.readmes.items()}
+
     monkeypatch.setattr(tp, "chat_completion", fake_chat_completion)
+    monkeypatch.setattr(tp, "fetch_readme_excerpts", fake_fetch_readme_excerpts)
     return stub
 
 
@@ -167,14 +177,29 @@ def test_the_body_is_rendered_by_code_from_the_items():
     picks = tp.validate_picks(GOOD, ITEMS, pick_count=6, ai_only=False)
     body = tp.render_markdown(picks, ITEMS, ranking_title="GitHub Trending 日榜 · 2026-11-26")
     assert body == "\n\n".join([
-        "> 选自 GitHub Trending 日榜 · 2026-11-26(共 4 个仓库)",
+        "> 取材自 GitHub Trending 日榜 · 2026-11-26（共 4 个仓库）",
         "### AI 相关",
-        "**[acme/agent-kit](https://github.com/acme/agent-kit)** — ⭐ 12,345(+678 today) · Python\n\n搭智能体的工具包\n\n**为什么值得看**:今天涨得最快",
+        "#### 1. [acme/agent-kit](https://github.com/acme/agent-kit)\n⭐ 12,345（+678 today） · Python\n\n搭智能体的工具包\n\n**为什么值得看**：今天涨得最快",
         "### 开发工具与项目",
-        "**[tools/fastgrep](https://github.com/tools/fastgrep)** — ⭐ 4,000(+55 today) · Go\n\n更快的 grep\n\n**为什么值得看**:命令行常用",
+        "#### 1. [tools/fastgrep](https://github.com/tools/fastgrep)\n⭐ 4,000（+55 today） · Go\n\n更快的 grep\n\n**为什么值得看**：命令行常用",
         "### 榜单其余",
-        "[acme/tiny-llm](https://github.com/acme/tiny-llm) · [tools/dotfiles](https://github.com/tools/dotfiles)",
+        "\n".join([
+            "- **[acme/tiny-llm](https://github.com/acme/tiny-llm)**（+120 today · Rust） — A small language model",
+            "- **[tools/dotfiles](https://github.com/tools/dotfiles)**",
+        ]),
     ])
+
+    # 带采集时刻与原链时,首行标本地采集时刻消除 UTC 跨日错位感
+    dated_body = tp.render_markdown(
+        picks,
+        ITEMS,
+        ranking_title="GitHub Trending 日榜 · 2026-11-26",
+        ranking_url="https://github.com/trending?since=daily",
+        fetched_at="2026-11-27T07:10:05",
+    )
+    assert dated_body.splitlines()[0] == (
+        "> 取材自 [GitHub Trending 日榜](https://github.com/trending?since=daily)（2026-11-27 07:10 采集，共 4 个仓库）"
+    )
 
 
 # ── 模型的回答对到榜单上 ───────────────────────────────────────────────────────
@@ -609,3 +634,146 @@ def test_has_new_ranking(tmp_path, llm):
     _ranking(sink.engine)
     with Session(sink.engine) as session:
         assert tp.has_new_ranking(session) is True
+
+
+# ── issue #356:时效守卫、README 首屏补抓与长描述保真 ───────────────────────────
+
+
+@pytest.mark.parametrize("trigger", ["scheduled", "manual"])
+def test_a_stale_ranking_is_skipped_and_never_published_as_today(tmp_path, llm, monkeypatch, trigger):
+    from datetime import datetime, timedelta
+
+    real_now = datetime.now().replace(microsecond=0)
+    monkeypatch.setattr(tp, "_today", lambda: real_now.strftime("%Y-%m-%d"))
+    stale_time = (real_now - timedelta(hours=tp.MAX_RANKING_AGE_HOURS + 2)).isoformat()
+
+    sink = _sink(tmp_path)
+    _ranking(sink.engine, "2026-07-23", fetched=stale_time)
+    with Session(sink.engine) as session:
+        assert tp.has_new_ranking(session, now=real_now) is False
+
+    result = _run(sink, trigger=trigger, triggered_by="admin")
+    assert (result["status"], result["reason"]) == ("skipped", tp.SKIP_STALE_TRENDING)
+    assert llm.calls == [] and _periods(sink.engine) == []
+    assert _last_run(sink.engine)["reason"] == tp.SKIP_STALE_TRENDING
+
+
+def test_a_ranking_within_freshness_window_is_accepted(tmp_path, llm, monkeypatch):
+    from datetime import datetime, timedelta
+
+    real_now = datetime.now().replace(microsecond=0)
+    monkeypatch.setattr(tp, "_today", lambda: real_now.strftime("%Y-%m-%d"))
+    fresh_time = (real_now - timedelta(hours=tp.MAX_RANKING_AGE_HOURS - 2)).isoformat()
+
+    sink = _sink(tmp_path)
+    _ranking(sink.engine, real_now.strftime("%Y-%m-%d"), fetched=fresh_time)
+    with Session(sink.engine) as session:
+        assert tp.has_new_ranking(session, now=real_now) is True
+    assert _run(sink)["status"] == "success"
+
+
+def test_long_original_description_is_not_chopped_at_160_chars():
+    long_desc = (
+        "A Claude Code skill bundle for bug hunting and external red-team work - 85 skills, "
+        "16 slash commands, 681 disclosed-report patterns curated across 24 core vulnerability classes, "
+        "plus enterprise identity and infrastructure attack matrices."
+    )
+    assert len(long_desc) > 220
+    items = [{**ITEMS[0], "description": long_desc}]
+    picks = tp.validate_picks(GOOD, items, pick_count=6, ai_only=True)
+    assert picks[0]["description"] == long_desc
+
+    # 超过 500 字的超长原述按英文词边界收尾并附省略号,不切出半截单词
+    huge = ("word " * 130).strip()
+    picks_huge = tp.validate_picks(GOOD, [{**ITEMS[0], "description": huge}], pick_count=6, ai_only=True)
+    assert len(picks_huge[0]["description"]) <= tp._DESCRIPTION_LIMIT + 1
+    assert picks_huge[0]["description"].endswith("word…")
+
+
+def test_readme_excerpts_flow_into_prompt_when_available(tmp_path, llm):
+    sink = _sink(tmp_path)
+    _ranking(sink.engine)
+    llm.readmes = {"acme/agent-kit": "原生支持 MCP 工具编排与本地沙箱执行"}
+    _run(sink)
+    board = json.loads(llm.calls[0]["messages"][1].content)
+    by_repo = {row["repo"]: row for row in board}
+    assert by_repo["acme/agent-kit"]["readme"] == "原生支持 MCP 工具编排与本地沙箱执行"
+    assert "readme" not in by_repo["acme/tiny-llm"]
+    system = llm.calls[0]["messages"][0].content
+    assert "严禁重复抄写星数与语言" in system
+
+
+def test_clean_readme_excerpt_strips_badges_code_nav_and_entities():
+    raw = """
+    <!-- banner -->
+    <div align="center"><img src="logo.png" /></div>
+    [![CI](https://img.shields.io/badge/ci-passing-green)](https://example.com)
+    English | 简体中文 | Discord | Docs
+    # Agent Kit
+    &nbsp; Build **production** agents with [MCP tools](https://modelcontextprotocol.io).
+    ```bash
+    pip install agent-kit
+    ```
+    Supports local sandboxes and deterministic replay.
+    """
+    cleaned = tp.clean_readme_excerpt(raw)
+    assert "shields.io" not in cleaned and "pip install" not in cleaned and "&nbsp;" not in cleaned
+    assert "简体中文 | Discord" not in cleaned
+    assert "Build production agents with MCP tools." in cleaned
+    assert "Supports local sandboxes and deterministic replay." in cleaned
+
+
+def test_fetch_readme_excerpts_falls_back_and_fails_open(monkeypatch):
+    import httpx
+
+    seen_urls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        seen_urls.append(url)
+        if url == "https://raw.githubusercontent.com/acme/agent-kit/HEAD/README.md":
+            return httpx.Response(200, text="# Agent Kit\nFast agent framework for CLI workflows.")
+        if url == "https://raw.githubusercontent.com/acme/lower-readme/HEAD/README.md":
+            return httpx.Response(404)
+        if url == "https://raw.githubusercontent.com/acme/lower-readme/HEAD/readme.md":
+            return httpx.Response(200, text="Lowercase readme content for testing.")
+        if url.startswith("https://raw.githubusercontent.com/acme/rst-repo/"):
+            return httpx.Response(404)
+        if url == "https://github.com/acme/rst-repo":
+            return httpx.Response(
+                200,
+                text='<html><body><article class="markdown-body"><p>Rendered from HTML fallback.</p></article></body></html>',
+            )
+        if "broken/net" in url:
+            raise httpx.ConnectError("network down", request=request)
+        return httpx.Response(500)
+
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        tp.httpx,
+        "AsyncClient",
+        lambda **kw: real_async_client(transport=httpx.MockTransport(handler), **{k: v for k, v in kw.items() if k != "transport"}),
+    )
+
+    progress_steps = []
+    board_items = [
+        {"repo": "acme/agent-kit"},
+        {"repo": "acme/lower-readme"},
+        {"repo": "acme/rst-repo"},
+        {"repo": "broken/net"},
+        {"repo": "acme/.."},
+        {"repo": "./acme"},
+        {"repo": "bad/../traversal"},
+        {"repo": "not-a-repo"},
+    ]
+    out = asyncio.run(
+        tp.fetch_readme_excerpts(board_items, progress_cb=lambda d, t: progress_steps.append((d, t)))
+    )
+    assert "Agent Kit" in out["acme/agent-kit"]
+    assert "Lowercase readme content" in out["acme/lower-readme"]
+    assert out["acme/rst-repo"] == "Rendered from HTML fallback."
+    assert out["broken/net"] == ""
+    assert not any(
+        bad in u for u in seen_urls for bad in ("acme/..", "/./acme", "traversal", "not-a-repo")
+    )
+    assert len(progress_steps) == 4 and progress_steps[-1] == (4, 4)

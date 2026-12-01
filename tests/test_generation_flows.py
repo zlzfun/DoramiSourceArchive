@@ -223,7 +223,22 @@ def test_input_summary_follows_the_source_scope_and_the_latest_ranking(tmp_path)
             fetched_date="2026-11-27T07:10:05", has_content=True, content="x", extensions_json="{}",
         ))
         session.commit()
-        assert gf.describe(session, PICKS, today=TODAY)["input"]["sub"] == "11-27 07:10"
+        assert gf.describe(session, PICKS, today=TODAY)["input"] == {
+            "label": "GitHub Trending 日榜", "sub": "11-27 07:10", "warn": "",
+        }
+        # 几天没采日榜:泳道「取材」一格主动提示已过期;若上次运行自己留下了跳过原因则以上次原因为准
+        later = TODAY + dt.timedelta(days=4)
+        assert gf.describe(session, PICKS, today=later)["input"] == {
+            "label": "GitHub Trending 日榜", "sub": "11-27 07:10", "warn": "11-27 07:10 · 已过期",
+        }
+        daily_brief.set_json_setting(session, trending_picks.KEY_LAST_RUN, {
+            "status": "skipped", "reason": trending_picks.SKIP_STALE_TRENDING,
+        })
+        assert gf.describe(session, PICKS, today=later)["input"]["warn"] == trending_picks.SKIP_STALE_TRENDING
+        daily_brief.set_json_setting(session, trending_picks.KEY_LAST_RUN, {
+            "status": "failed", "error_message": "LLM 超时",
+        })
+        assert gf.describe(session, PICKS, today=later)["input"]["warn"] == "11-27 07:10 · 已过期"
 
 
 def test_progress_is_normalised_to_a_phase_index(monkeypatch):

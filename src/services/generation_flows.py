@@ -310,12 +310,17 @@ def _picks_update(session: Session, *, enabled: Optional[bool] = None, cron: Opt
         trending_picks.write_config(session, cleaned_config)
 
 
-def _picks_input_summary(session: Session) -> Dict[str, str]:
+def _picks_input_summary(session: Session, *, today: Optional[dt.date] = None) -> Dict[str, str]:
     ranking = trending_picks.latest_ranking(session)
     stamp = (ranking.fetched_date or "") if ranking is not None else ""
     # 最新一条日榜的入库时刻(MM-DD HH:MM);一条都没有时留空
     sub = f"{stamp[5:10]} {stamp[11:16]}" if len(stamp) >= 16 else ""
-    return {"label": trending_picks.INPUT_SOURCE_NAME, "sub": sub}
+    warn = ""
+    if ranking is not None:
+        report_date = today.isoformat() if today is not None else None
+        if trending_picks.is_ranking_stale(ranking, report_date=report_date):
+            warn = f"{sub} · 已过期" if sub else "日榜已过期"
+    return {"label": trending_picks.INPUT_SOURCE_NAME, "sub": sub, "warn": warn}
 
 
 def _picks_progress() -> Dict[str, Any]:
@@ -465,9 +470,16 @@ def describe(session: Session, flow: Flow, *, next_run_at: Optional[str] = None,
     listing = list_periods(session, flow, page=1, page_size=1)
     latest = listing["items"][0] if listing["items"] else None
 
-    summary = dict(flow.input_summary(session))
-    # 上一次是跳过的(没有可取的素材):「取材」一格把原因提出来
-    summary["warn"] = last["reason"] if last and last["status"] == STATUS_SKIPPED else ""
+    if flow is TRENDING_PICKS:
+        summary = dict(_picks_input_summary(session, today=today))
+    else:
+        summary = dict(flow.input_summary(session))
+    # 上一次是跳过的(没有可取的素材):「取材」一格把原因提出来;否则保留取材自带的过期提示
+    summary["warn"] = (
+        last["reason"]
+        if last and last["status"] == STATUS_SKIPPED
+        else summary.get("warn", "")
+    )
 
     return {
         "id": flow.id,

@@ -1,11 +1,12 @@
-"""GitHub Trending 精读:第一个不是公共日报的生成流程(issue #72)。
+"""GitHub Trending 精读:第一个不是公共日报的生成流程(issue #72,体验与口径打磨见 issue #356)。
 
 取材 → 加工 → 产出:
 
 - **取材**:最新一条 GitHub Trending 日榜记录(``github_trending_daily``,一天一条,``items_json`` 是结构化榜单)。
-  不触发抓取。日榜记录的 id 与日期按 **UTC** 记(北京时间早上采到的是前一天那条),所以这里不按日期对,
-  认的是「最新一条有没有被写过精读」。
-- **加工**:辅助模型一次调用,从榜单里挑几个仓库,各写一句说明与一句「为什么值得看」。模型只返回结构化条目。
+  不触发榜单抓取。日榜记录的 id 与日期按 **UTC** 记(北京时间早上采到的是前一天那条),所以这里不按日期对,
+  认的是「最新一条有没有被写过精读」,并做 36 小时新鲜度守卫(防止断采多日后拿旧榜冒充新刊);
+  读榜阶段并发补抓候选仓库首屏 README 摘录(限流限长,任何异常静默回退为空串)。
+- **加工**:辅助模型一次调用,结合自述与 README 摘录挑出值得看的仓库,各写一句定位说明与一句推荐理由。模型只返回结构化条目。
 - **产出**:系统源 ``dorami_trending_picks`` 下的一条 ``trending_picks`` 条目,正文由代码按条目确定性渲染
   (与公共日报同一个思路:条目是枢纽,Markdown 是渲染)。一天一期,按北京时间的日期幂等。
 
@@ -17,14 +18,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import html
 import json
 import logging
 import re
 import threading
 import time
-from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from datetime import datetime, timedelta
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import httpx
 from sqlmodel import Session, select
 
 import config
@@ -50,6 +54,7 @@ SOURCE_ID = "dorami_trending_picks"
 CONTENT_TYPE = TrendingPicksContent.content_type
 INPUT_SOURCE_ID = "github_trending_daily"
 INPUT_SOURCE_NAME = "GitHub Trending 日榜"
+DEFAULT_TRENDING_URL = "https://github.com/trending?since=daily"
 
 DEFAULT_CRON = "30 9 * * *"     # 排在 08:30 的公共日报之后;日榜要另有采集任务每天在采
 PHASES: Tuple[str, ...] = ("读榜", "挑选", "成稿")
@@ -64,14 +69,26 @@ PICK_COUNT_DEFAULT = 6
 PICK_COUNT_MIN = 1
 PICK_COUNT_MAX = 10
 AI_ONLY_DEFAULT = True
+MAX_RANKING_AGE_HOURS = 36
 
 USAGE_PURPOSE = "trending_picks"
 USAGE_SYSTEM = "system"
-_TEXT_LIMIT = 160           # 模型写的每一句的上限(提示词要的是 40 / 50 字,这里只挡跑飞的输出)
+_MODEL_TEXT_LIMIT = 160     # 模型写的每一句的上限(提示词要的是 55 / 65 字,这里只挡跑飞的输出)
+_TEXT_LIMIT = _MODEL_TEXT_LIMIT
+_DESCRIPTION_LIMIT = 500    # 落库扩展字段里保留的仓库原自述上限(按词边界收尾,避免 160 字半词硬截)
+_REST_BLURB_LIMIT = 90      # 「榜单其余」单行速览的原自述长度上限
+_README_EXCERPT_LIMIT = 650
+_README_MAX_BYTES = 24 * 1024
+_README_HTML_MAX_BYTES = 256 * 1024
+_README_CONCURRENCY = 6
+_README_TIMEOUT_SECONDS = 6.0
 _USED_LOOKBACK = 60         # 查「这条日榜写没写过」时回看多少期
+
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 SKIP_NO_TRENDING = "还没有采到 GitHub Trending 日榜"
 SKIP_NO_NEW_TRENDING = "没有新榜单"
+SKIP_STALE_TRENDING = "最新日榜已过期，请先运行日榜采集"
 SKIP_NO_AI_REPOS = "榜单里没有 AI 相关的仓库"
 SKIP_UPSTREAM_PERIOD = "今天这一期由上游同步而来"
 
@@ -146,7 +163,7 @@ def last_run(session: Session) -> Optional[Dict[str, Any]]:
     return value if isinstance(value, dict) else None
 
 
-# ── 取材:最新一条日榜 ─────────────────────────────────────────────────────────
+# ── 取材:最新一条日榜与时效守卫 ───────────────────────────────────────────────
 
 
 def latest_ranking(session: Session) -> Optional[ArticleRecord]:
@@ -176,6 +193,49 @@ def ranking_items(record: ArticleRecord) -> List[Dict[str, Any]]:
     return [item for item in (items or []) if isinstance(item, dict) and str(item.get("repo") or "").strip()]
 
 
+def _parse_local_datetime(raw: Optional[str]) -> Optional[datetime]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        return parsed.astimezone().replace(tzinfo=None)
+    return parsed
+
+
+def ranking_timestamp(record: ArticleRecord) -> Optional[datetime]:
+    """日榜的采集时刻(优先本地 ``fetched_date``,缺失时回退 ``publish_date``)。"""
+    return _parse_local_datetime(record.fetched_date) or _parse_local_datetime(record.publish_date)
+
+
+def _today() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def _reference_now(report_date: Optional[str] = None) -> datetime:
+    real_now = datetime.now()
+    target = report_date or _today()
+    if real_now.strftime("%Y-%m-%d") == target:
+        return real_now
+    return _parse_local_datetime(f"{target}T12:00:00") or real_now
+
+
+def is_ranking_stale(
+    record: ArticleRecord, *, now: Optional[datetime] = None, report_date: Optional[str] = None
+) -> bool:
+    """日榜距今是否已超出新鲜度窗口(36 小时)。无有效时间戳时不误判过期。"""
+    stamp = ranking_timestamp(record)
+    if stamp is None:
+        return False
+    ref = now or _reference_now(report_date)
+    if ref.tzinfo is not None:
+        ref = ref.astimezone().replace(tzinfo=None)
+    return (ref - stamp) > timedelta(hours=MAX_RANKING_AGE_HOURS)
+
+
 def period_using(session: Session, ranking_id: str) -> Optional[ArticleRecord]:
     """已经用这条日榜写过的那一期(没有返回 None)。只回看最近若干期:一条日榜不会隔很久才被再用。"""
     rows = session.exec(
@@ -190,17 +250,194 @@ def period_using(session: Session, ranking_id: str) -> Optional[ArticleRecord]:
     return None
 
 
-def has_new_ranking(session: Session) -> bool:
-    """有没有一条还没写过精读的日榜(泳道「取材」一格据此提示)。"""
+def has_new_ranking(session: Session, *, now: Optional[datetime] = None) -> bool:
+    """有没有一条既未写过精读、又在新鲜度窗口内的日榜。"""
     ranking = latest_ranking(session)
-    return ranking is not None and period_using(session, ranking.id) is None
+    return (
+        ranking is not None
+        and period_using(session, ranking.id) is None
+        and not is_ranking_stale(ranking, now=now)
+    )
+
+
+# ── 首屏 README 轻量补抓(最佳努力,异常静默回退)──────────────────────────────
+
+
+def _is_safe_repo(repo: str) -> bool:
+    cleaned = str(repo or "").strip()
+    if not _REPO_RE.fullmatch(cleaned):
+        return False
+    return not any(part in {".", ".."} for part in cleaned.split("/"))
+
+
+def _is_nav_line(line: str) -> bool:
+    for sep in ("|", "•", "·"):
+        if line.count(sep) >= 2 and len(line) < 140:
+            parts = [seg.strip() for seg in line.split(sep) if seg.strip()]
+            if len(parts) >= 3 and all(len(seg) < 28 for seg in parts):
+                return True
+    return False
+
+
+def _truncate_cleanly(text: str, limit: int, *, ellipsis: bool = False) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    # 若末尾落在英文单词中间,回退到最近一个空白处,避免半词截断
+    if text[limit : limit + 1].isascii() and text[limit : limit + 1].isalnum():
+        space = cut.rfind(" ")
+        if space >= max(0, limit - 32):
+            cut = cut[:space]
+    cut = cut.rstrip(" ,;:/·—-")
+    return (cut + "…") if ellipsis else cut
+
+
+def clean_readme_excerpt(raw_md: str, *, limit: int = _README_EXCERPT_LIMIT) -> str:
+    """把仓库首屏 Markdown 清洗成高信息密度的纯文本摘录(去徽章、代码块、导航条与 HTML 标签)。"""
+    if not raw_md:
+        return ""
+    text = html.unescape(raw_md)
+    text = re.sub(r"<!--.*?-->", " ", text, flags=re.S)
+    text = re.sub(r"```.*?```", " ", text, flags=re.S)
+    text = re.sub(r"~~~.*?~~~", " ", text, flags=re.S)
+    text = re.sub(r"\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)", " ", text)
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
+    text = re.sub(r"<(script|style|svg|picture)\b[^>]*>.*?</\1>", " ", text, flags=re.I | re.S)
+    text = re.sub(r"</?[a-zA-Z0-9]+\b[^>]*>", " ", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+
+    lines: List[str] = []
+    total_len = 0
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or re.fullmatch(r"[\s|:\-*=_~`]+", line):
+            continue
+        line = re.sub(r"^(?:#{1,6}|>+|\*|-|\d+\.)\s+", "", line)
+        line = re.sub(r"\*\*([^*]+)\*\*", r"\1", line)
+        line = re.sub(r"\s+", " ", line).strip()
+        if len(line) < 4 or _is_nav_line(line):
+            continue
+        if lines and line.lower() == lines[-1].lower():
+            continue
+        lines.append(line)
+        total_len += len(line) + 3
+        if total_len >= limit + 40:
+            break
+    return _truncate_cleanly(" / ".join(lines), limit)
+
+
+def _extract_github_html_readme(raw_html: str, *, limit: int = _README_EXCERPT_LIMIT) -> str:
+    if not raw_html:
+        return ""
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(raw_html, "html.parser")
+    article = soup.select_one("article.markdown-body")
+    if article is None:
+        return ""
+    for tag in article.select("pre, table.highlight, svg, img, picture, script, style"):
+        tag.decompose()
+    lines: List[str] = []
+    total_len = 0
+    for el in article.find_all(["p", "li", "h1", "h2", "h3"]):
+        txt = re.sub(r"\s+", " ", html.unescape(el.get_text(" ", strip=True))).strip()
+        if len(txt) < 6 or _is_nav_line(txt):
+            continue
+        if txt not in lines:
+            lines.append(txt)
+            total_len += len(txt) + 3
+        if total_len >= limit + 40:
+            break
+    return _truncate_cleanly(" / ".join(lines), limit)
+
+
+async def _read_bounded_bytes(response: httpx.Response, max_bytes: int) -> bytes:
+    chunks: List[bytes] = []
+    size = 0
+    async for chunk in response.aiter_bytes():
+        chunks.append(chunk)
+        size += len(chunk)
+        if size >= max_bytes:
+            break
+    return b"".join(chunks)
+
+
+async def _fetch_one_readme(client: httpx.AsyncClient, repo: str) -> str:
+    if not _is_safe_repo(repo):
+        return ""
+    for filename in ("README.md", "readme.md"):
+        url = f"https://raw.githubusercontent.com/{repo}/HEAD/{filename}"
+        try:
+            async with client.stream("GET", url) as resp:
+                if resp.status_code == 200:
+                    raw = (await _read_bounded_bytes(resp, _README_MAX_BYTES)).decode("utf-8", errors="replace")
+                    cleaned = clean_readme_excerpt(raw)
+                    if cleaned:
+                        return cleaned
+        except Exception:  # noqa: BLE001 最佳努力,网络或单仓失败绝不阻断主流程
+            break
+
+    try:
+        async with client.stream("GET", f"https://github.com/{repo}") as resp:
+            if resp.status_code == 200:
+                raw_html = (await _read_bounded_bytes(resp, _README_HTML_MAX_BYTES)).decode("utf-8", errors="replace")
+                return _extract_github_html_readme(raw_html)
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
+
+
+async def fetch_readme_excerpts(
+    items: List[Dict[str, Any]],
+    *,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+) -> Dict[str, str]:
+    """并发获取候选仓库的首屏 README 摘录,返回 ``{repo_lower: excerpt}``。"""
+    repos: List[str] = []
+    seen = set()
+    for item in items:
+        repo = str(item.get("repo") or "").strip()
+        key = repo.lower()
+        if repo and key not in seen and _is_safe_repo(repo):
+            seen.add(key)
+            repos.append(repo)
+    if not repos:
+        return {}
+
+    total = len(repos)
+    done = 0
+    sem = asyncio.Semaphore(_README_CONCURRENCY)
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; DoramiSourceArchive/3.70)"}
+    out: Dict[str, str] = {}
+
+    async with httpx.AsyncClient(
+        timeout=_README_TIMEOUT_SECONDS, follow_redirects=True, headers=headers
+    ) as client:
+
+        async def _worker(repo_name: str) -> None:
+            nonlocal done
+            async with sem:
+                excerpt = await _fetch_one_readme(client, repo_name)
+            out[repo_name.lower()] = excerpt
+            done += 1
+            if progress_cb is not None:
+                progress_cb(done, total)
+
+        await asyncio.gather(*(_worker(repo_name) for repo_name in repos))
+
+    return out
 
 
 # ── 加工:挑选 ────────────────────────────────────────────────────────────────
 
 
-def _clean_text(value: Any) -> str:
-    return re.sub(r"\s+", " ", str(value or "")).strip()[:_TEXT_LIMIT]
+def _clean_text(value: Any, *, limit: int = _MODEL_TEXT_LIMIT) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()[:limit]
+
+
+def _clean_description(value: Any, *, limit: int = _DESCRIPTION_LIMIT) -> str:
+    normalized = re.sub(r"\s+", " ", str(value or "")).strip()
+    return _truncate_cleanly(normalized, limit, ellipsis=True)
 
 
 def validate_picks(
@@ -238,7 +475,7 @@ def validate_picks(
             "rank": item.get("rank"),
             "repo": item["repo"],
             "url": item.get("url") or f"https://github.com/{item['repo']}",
-            "description": _clean_text(item.get("description")),
+            "description": _clean_description(item.get("description")),
             "language": str(item.get("language") or ""),
             "stars": item.get("stars") or 0,
             "stars_today": str(item.get("stars_today") or ""),
@@ -252,18 +489,28 @@ def validate_picks(
 
 
 async def pick_repositories(
-    items: List[Dict[str, Any]], *, pick_count: int, ai_only: bool,
-    llm_config: config.LLMConfig, triggered_by: Optional[str],
+    items: List[Dict[str, Any]],
+    *,
+    pick_count: int,
+    ai_only: bool,
+    llm_config: config.LLMConfig,
+    triggered_by: Optional[str],
+    readmes: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     """一次辅助档调用。``chat_completion`` 永不打印 api_key;测试经 monkeypatch 本模块的 ``chat_completion`` 打桩。"""
     system = prompts.TRENDING_PICKS_SYSTEM_PROMPT.format(
         pick_count=pick_count,
         scope_rule=prompts.TRENDING_PICKS_SCOPE_AI_ONLY if ai_only else prompts.TRENDING_PICKS_SCOPE_ANY,
     )
-    board = [
-        {key: item.get(key) for key in ("rank", "repo", "description", "language", "stars", "stars_today")}
-        for item in items
-    ]
+    readme_map = readmes or {}
+    board = []
+    for item in items:
+        row = {key: item.get(key) for key in ("rank", "repo", "description", "language", "stars", "stars_today")}
+        excerpt = readme_map.get(str(item.get("repo") or "").strip().lower(), "")
+        if excerpt:
+            row["readme"] = excerpt
+        board.append(row)
+
     text = await chat_completion(
         messages=[
             ChatMessage(role="system", content=system),
@@ -271,7 +518,7 @@ async def pick_repositories(
         ],
         config=llm_config.for_aux(),
         temperature=0.2,
-        max_tokens=2000,
+        max_tokens=2400,
         response_json=True,
         usage_meta=UsageMeta(purpose=USAGE_PURPOSE, username=(triggered_by or USAGE_SYSTEM)),
     )
@@ -285,46 +532,85 @@ async def pick_repositories(
 _GROUP_TITLES = (("ai", "AI 相关"), ("tool", "开发工具与项目"))
 
 
+def _today_digits(raw: Any) -> str:
+    return re.sub(r"[^\d,]", "", str(raw or ""))
+
+
 def _heat(item: Dict[str, Any]) -> str:
-    today = re.sub(r"[^\d,]", "", str(item.get("stars_today") or ""))
+    today = _today_digits(item.get("stars_today"))
     try:
         stars = f"{int(item.get('stars') or 0):,}"
     except (TypeError, ValueError):
         stars = str(item.get("stars") or "")
-    parts = [f"⭐ {stars}" + (f"(+{today} today)" if today else ""), str(item.get("language") or "")]
+    parts = [f"⭐ {stars}" + (f"（+{today} today）" if today else ""), str(item.get("language") or "").strip()]
     return " · ".join(part for part in parts if part)
 
 
-def render_markdown(picks: List[Dict[str, Any]], items: List[Dict[str, Any]], *, ranking_title: str) -> str:
-    """条目 → 正文。分两组(AI 相关 / 开发工具与项目),各组内保持模型给的顺序;榜单其余的一行带过。"""
-    blocks: List[str] = [f"> 选自 {ranking_title}(共 {len(items)} 个仓库)"]
+def _format_citation(
+    *, ranking_title: str, item_count: int, ranking_url: str = "", fetched_at: str = ""
+) -> str:
+    stamp_dt = _parse_local_datetime(fetched_at)
+    stamp = stamp_dt.strftime("%Y-%m-%d %H:%M") if stamp_dt is not None else ""
+    if stamp:
+        label = f"[{INPUT_SOURCE_NAME}]({ranking_url})" if ranking_url else INPUT_SOURCE_NAME
+        return f"> 取材自 {label}（{stamp} 采集，共 {item_count} 个仓库）"
+    label = f"[{ranking_title}]({ranking_url})" if ranking_url else ranking_title
+    return f"> 取材自 {label}（共 {item_count} 个仓库）"
+
+
+def _format_rest_line(item: Dict[str, Any]) -> str:
+    repo = str(item["repo"])
+    url = item.get("url") or f"https://github.com/{repo}"
+    today = _today_digits(item.get("stars_today"))
+    lang = str(item.get("language") or "").strip()
+    meta_parts = [f"+{today} today" if today else "", lang]
+    meta = " · ".join(part for part in meta_parts if part)
+    head = f"- **[{repo}]({url})**" + (f"（{meta}）" if meta else "")
+    blurb = _clean_description(item.get("description"), limit=_REST_BLURB_LIMIT)
+    return f"{head} — {blurb}" if blurb else head
+
+
+def render_markdown(
+    picks: List[Dict[str, Any]],
+    items: List[Dict[str, Any]],
+    *,
+    ranking_title: str,
+    ranking_url: str = "",
+    fetched_at: str = "",
+) -> str:
+    """条目 → 正文。分两组(AI 相关 / 开发工具与项目),组内带序号卡片;榜单其余单行速览。"""
+    blocks: List[str] = [
+        _format_citation(
+            ranking_title=ranking_title,
+            item_count=len(items),
+            ranking_url=ranking_url,
+            fetched_at=fetched_at,
+        )
+    ]
     for group, title in _GROUP_TITLES:
         chosen = [pick for pick in picks if pick["group"] == group]
         if not chosen:
             continue
         blocks.append(f"### {title}")
-        for pick in chosen:
-            lines = [f"**[{pick['repo']}]({pick['url']})** — {_heat(pick)}", pick["summary"]]
+        for idx, pick in enumerate(chosen, start=1):
+            lines = [
+                f"#### {idx}. [{pick['repo']}]({pick['url']})\n{_heat(pick)}",
+                pick["summary"],
+            ]
             if pick["why"]:
-                lines.append(f"**为什么值得看**:{pick['why']}")
+                lines.append(f"**为什么值得看**：{pick['why']}")
             blocks.append("\n\n".join(lines))
     picked = {pick["repo"] for pick in picks}
     rest = [item for item in items if item["repo"] not in picked]
     if rest:
         blocks.append("### 榜单其余")
-        blocks.append(" · ".join(
-            f"[{item['repo']}]({item.get('url') or 'https://github.com/' + str(item['repo'])})" for item in rest
-        ))
+        blocks.append("\n".join(_format_rest_line(item) for item in rest))
     return "\n\n".join(blocks)
 
 
 # ── 生成 ──────────────────────────────────────────────────────────────────────
 
 _LOCK = threading.Lock()
-
-
-def _today() -> str:
-    return datetime.now().strftime("%Y-%m-%d")
 
 
 def _record(session: Session, payload: Dict[str, Any]) -> None:
@@ -392,14 +678,19 @@ async def _generate(
         from_upstream = today_period is not None and is_upstream_copy(today_period)
         ranking = latest_ranking(session)
         if ranking is None:
-            ranking_id = ranking_title = ""
+            ranking_id = ranking_title = ranking_url = ranking_fetched = ""
             items: List[Dict[str, Any]] = []
             used_by = None
+            stale = False
         else:
-            ranking_id, ranking_title = ranking.id, ranking.title or INPUT_SOURCE_NAME
+            ranking_id = ranking.id
+            ranking_title = ranking.title or INPUT_SOURCE_NAME
+            ranking_url = ranking.source_url or DEFAULT_TRENDING_URL
+            ranking_fetched = ranking.fetched_date or ranking.publish_date or ""
             items = ranking_items(ranking)
             used = period_using(session, ranking.id)
             used_by = used.id if used is not None else None
+            stale = is_ranking_stale(ranking, report_date=report_date)
 
     # 接了上游的节点上,今天这一期可能是同步来的:本机不重写它(改了正文却还带着上游的版本印记,
     # 下游收不到这次改动,上游重放又会盖回去)。定时、手动都一样。
@@ -411,15 +702,30 @@ async def _generate(
     # 否则同一条榜单会落成两期。
     if used_by is not None and (trigger != "manual" or used_by != article_id):
         return _skip(engine, started_at=started_at, report_date=report_date, trigger=trigger, reason=SKIP_NO_NEW_TRENDING)
+    # 未写过或准备重写的日榜超出 36 小时新鲜度窗口:拒绝把陈旧旧榜冠以今天日期发出。
+    if stale:
+        return _skip(engine, started_at=started_at, report_date=report_date, trigger=trigger, reason=SKIP_STALE_TRENDING)
     if not items:
         raise RuntimeError("日榜记录里没有可用的条目")
     if not cfg.configured:
         raise LLMNotConfigured("LLM 未配置（需在设置中填写 base_url / api_key / model）")
 
+    set_progress("reading", f"读取仓库说明 0/{len(items)}", done=0, total=len(items))
+    readmes = await fetch_readme_excerpts(
+        items,
+        progress_cb=lambda done, total: set_progress(
+            "reading", f"读取仓库说明 {done}/{total}", done=done, total=total
+        ),
+    )
+
     set_progress("picking", f"从 {len(items)} 个仓库里挑 {settings['pick_count']} 个")
     picks = await pick_repositories(
-        items, pick_count=settings["pick_count"], ai_only=settings["ai_only"],
-        llm_config=cfg, triggered_by=triggered_by,
+        items,
+        pick_count=settings["pick_count"],
+        ai_only=settings["ai_only"],
+        llm_config=cfg,
+        triggered_by=triggered_by,
+        readmes=readmes,
     )
     if not picks:
         if settings["ai_only"]:
@@ -433,7 +739,13 @@ async def _generate(
         title=f"{FLOW_NAME} · {report_date}",
         source_url="",
         publish_date=report_date,
-        content=render_markdown(picks, items, ranking_title=ranking_title),
+        content=render_markdown(
+            picks,
+            items,
+            ranking_title=ranking_title,
+            ranking_url=ranking_url,
+            fetched_at=ranking_fetched,
+        ),
         has_content=True,
         report_date=report_date,
         items=picks,
