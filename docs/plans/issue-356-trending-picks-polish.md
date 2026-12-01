@@ -1,7 +1,7 @@
 # GitHub Trending 精读体验与口径打磨(issue #356)
 
-> 状态:进行中(2026-12-01 立项并实现;真实日榜与真实模型对照验证见 §6)
-> 实现方:Antigravity(Gemini 4 Carbon);检视方:待检视(Codex)。分支:`feat/issue-356-trending-picks-polish`。
+> 状态:进行中(2026-12-01 立项并实现;真实日榜与真实模型对照验证见 §5;Codex R1 检视返修见 §6)
+> 实现方:Antigravity(Gemini 4 Carbon);检视方:Codex(`gpt-6-astra`,只读)。分支:`feat/issue-356-trending-picks-polish`。
 > 关联:[issue #356](https://github.com/zlzfun/DoramiSourceArchive/issues/356);前序基线 [issue #72 归档方案](../archive/issue-72-generation-flows.md)、架构说明 [`analysis-and-briefs.md`](../architecture/analysis-and-briefs.md)。
 
 ## 1. 背景与实测问题
@@ -67,4 +67,17 @@
 | 今日实时榜(`6 条 / 只看 AI`) | `deepseek-v4-pro` | `success` · 11.20s(LLM 8.58s;5,062 tokens) | 改造前 6/6 条机械以 `今日新增 XXX 星` 起句且漏选 #1;改造后 0/6 复读星数,将 #1 `Claude-BugHunter` 排在首位并准确提炼 24 类漏洞与攻击矩阵 |
 | 含空/短描述榜样本(`6 条 / 只看 AI`) | `deepseek-flash` | `success` · 7.51s(LLM 4.68s;4,246 tokens) | 原描述仅 `"Bonsai Demo"` 的 `PrismML-Eng/Bonsai-demo` 经 README 补抓准确写出 `Bonsai 2.5 27B GGUF/MLX` 本地工具调用演示;README 注明已停更的 `anthropics/cwc-workshops` 未被误选;`turbovec` 写出 2/4 比特量化与位平面检索细节 |
 | 存量过期旧榜(`2026-07-23` 原时间戳) | `deepseek-flash` | `skipped` · 0.01s(0 LLM 调用) | 运行前泳道「取材」格即显示 `07-24 07:00 · 已过期`;手动触发立即返回 `最新日榜已过期，请先运行日榜采集`,不再把旧榜冠以今日日期发出 |
+
+## 6. 交叉检视(实现方 Gemini 4 Carbon;检视方 Codex `gpt-6-astra`)
+
+### 首轮(2026-12-01)
+
+结论:0 条 P1、2 条 P2、1 条 P3。逐条核实代码后**全部接受**并成批修复:
+
+| # | 严重度 | 意见 | 表态与修复 |
+|---|---|---|---|
+| 1 | P2 | `_read_bounded_bytes` 先整块追加再判长度,单大块或 gzip 解压流可突破 24 KiB / 256 KiB 上限(离线复现 1 MiB 原样带出) | **接受**。请求头显式声明 `Accept-Encoding: identity`;内存/原始流按 `chunk_size=min(8192, max_bytes)` 读取并以 `chunk[:remaining]` 精确切片;若服务端仍返回 `gzip`/`deflate`,经 `zlib.decompressobj` 传 `max_length=remaining` 在 C 层限制解压输出字节;顺带校验响应终态主机名在 `{raw.githubusercontent.com, github.com}` 白名单内。补单大块、跨界多块与 2 MiB gzip 流用例及反向变异 |
+| 2 | P2 | `httpx` 的 6s timeout 只限制单次网络等待,多次回退或慢速滴流响应会突破「单仓超时 6s」承诺并拖住生成锁 | **接受**。在取得并发信号量后用 `asyncio.timeout(_README_TIMEOUT_SECONDS)` 包裹整仓 `_fetch_one_readme`,超时静默回退为空串。补慢速滴流取消确定性用例与反向变异 |
+| 3 | P3 | 「榜单其余」直接插入原始 `description`,若含 `<T>`、`*`、反引号、`[link]`、`![img]` 或成对 `$`,会被阅读器解释为 HTML(静默丢失)、强调、图片或公式 | **接受**。`extensions.items[].description` 仍保留原始纯文本;在渲染边界新增 `_escape_markdown_inline` 转义行内 Markdown / HTML / KaTeX 元字符并校验 `http(s)` 链接形状。补特殊字符渲染与扩展字段保真用例及反向变异 |
+
 

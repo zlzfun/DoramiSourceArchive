@@ -25,6 +25,7 @@ import logging
 import re
 import threading
 import time
+import zlib
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -85,6 +86,8 @@ _README_TIMEOUT_SECONDS = 6.0
 _USED_LOOKBACK = 60         # 查「这条日榜写没写过」时回看多少期
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_ALLOWED_README_HOSTS = frozenset({"raw.githubusercontent.com", "github.com"})
+_MD_INLINE_ESCAPE_RE = re.compile(r"([\\`*_\[\]<>~$])")
 
 SKIP_NO_TRENDING = "还没有采到 GitHub Trending 日榜"
 SKIP_NO_NEW_TRENDING = "没有新榜单"
@@ -352,11 +355,46 @@ def _extract_github_html_readme(raw_html: str, *, limit: int = _README_EXCERPT_L
 
 
 async def _read_bounded_bytes(response: httpx.Response, max_bytes: int) -> bytes:
+    """严格按字节上限流式读取响应体(含单大块切片与 gzip/deflate 解压上限保护,Codex R1 P2-1)。"""
+    if max_bytes <= 0:
+        return b""
+    chunk_hint = min(8192, max_bytes)
     chunks: List[bytes] = []
     size = 0
-    async for chunk in response.aiter_bytes():
-        chunks.append(chunk)
-        size += len(chunk)
+    encoding = (response.headers.get("content-encoding") or "").strip().lower()
+
+    if not hasattr(response, "_content") and encoding in ("gzip", "x-gzip", "deflate"):
+        wbits = (zlib.MAX_WBITS | 32) if "gzip" in encoding else -zlib.MAX_WBITS
+        decoder = zlib.decompressobj(wbits)
+        async for raw_chunk in response.aiter_raw(chunk_size=chunk_hint):
+            remaining = max_bytes - size
+            if remaining <= 0:
+                break
+            piece = decoder.decompress(raw_chunk, max_length=remaining)
+            if piece:
+                chunks.append(piece)
+                size += len(piece)
+            if size >= max_bytes:
+                break
+        if size < max_bytes and not decoder.unconsumed_tail:
+            tail = decoder.flush(max_bytes - size)
+            if tail:
+                chunks.append(tail[: max_bytes - size])
+        return b"".join(chunks)
+
+    iterator = (
+        response.aiter_raw(chunk_size=chunk_hint)
+        if not hasattr(response, "_content") and encoding in ("", "identity")
+        else response.aiter_bytes(chunk_size=chunk_hint)
+    )
+    async for chunk in iterator:
+        remaining = max_bytes - size
+        if remaining <= 0:
+            break
+        piece = chunk[:remaining]
+        if piece:
+            chunks.append(piece)
+            size += len(piece)
         if size >= max_bytes:
             break
     return b"".join(chunks)
@@ -369,7 +407,7 @@ async def _fetch_one_readme(client: httpx.AsyncClient, repo: str) -> str:
         url = f"https://raw.githubusercontent.com/{repo}/HEAD/{filename}"
         try:
             async with client.stream("GET", url) as resp:
-                if resp.status_code == 200:
+                if resp.status_code == 200 and (resp.url.host or "").lower() in _ALLOWED_README_HOSTS:
                     raw = (await _read_bounded_bytes(resp, _README_MAX_BYTES)).decode("utf-8", errors="replace")
                     cleaned = clean_readme_excerpt(raw)
                     if cleaned:
@@ -379,7 +417,7 @@ async def _fetch_one_readme(client: httpx.AsyncClient, repo: str) -> str:
 
     try:
         async with client.stream("GET", f"https://github.com/{repo}") as resp:
-            if resp.status_code == 200:
+            if resp.status_code == 200 and (resp.url.host or "").lower() in _ALLOWED_README_HOSTS:
                 raw_html = (await _read_bounded_bytes(resp, _README_HTML_MAX_BYTES)).decode("utf-8", errors="replace")
                 return _extract_github_html_readme(raw_html)
     except Exception:  # noqa: BLE001
@@ -407,7 +445,10 @@ async def fetch_readme_excerpts(
     total = len(repos)
     done = 0
     sem = asyncio.Semaphore(_README_CONCURRENCY)
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; DoramiSourceArchive/3.70)"}
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; DoramiSourceArchive/3.70)",
+        "Accept-Encoding": "identity",
+    }
     out: Dict[str, str] = {}
 
     async with httpx.AsyncClient(
@@ -417,7 +458,12 @@ async def fetch_readme_excerpts(
         async def _worker(repo_name: str) -> None:
             nonlocal done
             async with sem:
-                excerpt = await _fetch_one_readme(client, repo_name)
+                try:
+                    # 单仓总耗时硬上限(覆盖多次回退与慢速滴流响应,Codex R1 P2-2)
+                    async with asyncio.timeout(_README_TIMEOUT_SECONDS):
+                        excerpt = await _fetch_one_readme(client, repo_name)
+                except Exception:  # noqa: BLE001 含 TimeoutError
+                    excerpt = ""
             out[repo_name.lower()] = excerpt
             done += 1
             if progress_cb is not None:
@@ -536,37 +582,55 @@ def _today_digits(raw: Any) -> str:
     return re.sub(r"[^\d,]", "", str(raw or ""))
 
 
+def _escape_markdown_inline(text: str) -> str:
+    """把外部纯文本安全嵌进单行 Markdown(防止 ``<T>`` 被当 HTML 丢弃、``$`` 触发公式或 ``*``/``[`` 变形,Codex R1 P3-3)。"""
+    return _MD_INLINE_ESCAPE_RE.sub(r"\\\1", text)
+
+
+def _safe_http_url(raw: Any, fallback: str = "") -> str:
+    url = str(raw or "").strip()
+    if url.startswith(("https://", "http://")) and not re.search(r"[\s()<>]", url):
+        return url
+    return fallback
+
+
 def _heat(item: Dict[str, Any]) -> str:
     today = _today_digits(item.get("stars_today"))
     try:
         stars = f"{int(item.get('stars') or 0):,}"
     except (TypeError, ValueError):
         stars = str(item.get("stars") or "")
-    parts = [f"⭐ {stars}" + (f"（+{today} today）" if today else ""), str(item.get("language") or "").strip()]
+    lang = _escape_markdown_inline(str(item.get("language") or "").strip())
+    parts = [f"⭐ {stars}" + (f"（+{today} today）" if today else ""), lang]
     return " · ".join(part for part in parts if part)
 
 
 def _format_citation(
     *, ranking_title: str, item_count: int, ranking_url: str = "", fetched_at: str = ""
 ) -> str:
+    clean_url = _safe_http_url(ranking_url)
     stamp_dt = _parse_local_datetime(fetched_at)
     stamp = stamp_dt.strftime("%Y-%m-%d %H:%M") if stamp_dt is not None else ""
     if stamp:
-        label = f"[{INPUT_SOURCE_NAME}]({ranking_url})" if ranking_url else INPUT_SOURCE_NAME
+        label = f"[{INPUT_SOURCE_NAME}]({clean_url})" if clean_url else INPUT_SOURCE_NAME
         return f"> 取材自 {label}（{stamp} 采集，共 {item_count} 个仓库）"
-    label = f"[{ranking_title}]({ranking_url})" if ranking_url else ranking_title
+    safe_title = _escape_markdown_inline(ranking_title)
+    label = f"[{safe_title}]({clean_url})" if clean_url else safe_title
     return f"> 取材自 {label}（共 {item_count} 个仓库）"
 
 
 def _format_rest_line(item: Dict[str, Any]) -> str:
-    repo = str(item["repo"])
-    url = item.get("url") or f"https://github.com/{repo}"
+    repo = str(item["repo"]).strip()
+    safe_repo = _escape_markdown_inline(repo)
+    fallback_url = f"https://github.com/{repo}" if _is_safe_repo(repo) else ""
+    url = _safe_http_url(item.get("url"), fallback=fallback_url)
     today = _today_digits(item.get("stars_today"))
-    lang = str(item.get("language") or "").strip()
+    lang = _escape_markdown_inline(str(item.get("language") or "").strip())
     meta_parts = [f"+{today} today" if today else "", lang]
     meta = " · ".join(part for part in meta_parts if part)
-    head = f"- **[{repo}]({url})**" + (f"（{meta}）" if meta else "")
-    blurb = _clean_description(item.get("description"), limit=_REST_BLURB_LIMIT)
+    repo_part = f"**[{safe_repo}]({url})**" if url else f"**{safe_repo}**"
+    head = f"- {repo_part}" + (f"（{meta}）" if meta else "")
+    blurb = _escape_markdown_inline(_clean_description(item.get("description"), limit=_REST_BLURB_LIMIT))
     return f"{head} — {blurb}" if blurb else head
 
 
@@ -593,8 +657,12 @@ def render_markdown(
             continue
         blocks.append(f"### {title}")
         for idx, pick in enumerate(chosen, start=1):
+            safe_repo = _escape_markdown_inline(str(pick["repo"]).strip())
+            fallback_url = f"https://github.com/{pick['repo']}" if _is_safe_repo(pick["repo"]) else ""
+            pick_url = _safe_http_url(pick.get("url"), fallback=fallback_url)
+            title_link = f"[{safe_repo}]({pick_url})" if pick_url else safe_repo
             lines = [
-                f"#### {idx}. [{pick['repo']}]({pick['url']})\n{_heat(pick)}",
+                f"#### {idx}. {title_link}\n{_heat(pick)}",
                 pick["summary"],
             ]
             if pick["why"]:

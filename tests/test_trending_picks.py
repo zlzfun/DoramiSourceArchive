@@ -777,3 +777,129 @@ def test_fetch_readme_excerpts_falls_back_and_fails_open(monkeypatch):
         bad in u for u in seen_urls for bad in ("acme/..", "/./acme", "traversal", "not-a-repo")
     )
     assert len(progress_steps) == 4 and progress_steps[-1] == (4, 4)
+
+
+def test_read_bounded_bytes_enforces_exact_cap_on_large_chunks_and_gzip_streams():
+    import gzip
+    import httpx
+
+    # 1) 单块 1 MiB 内存响应,上限取非 8192 整数倍(10,000):末块必须按 remaining 精确切片
+    huge_single = httpx.Response(200, content=b"A" * (1024 * 1024))
+    got_single = asyncio.run(tp._read_bounded_bytes(huge_single, 10_000))
+    assert len(got_single) == 10_000 and got_single == b"A" * 10_000
+
+    # 2) 多块跨边界流式响应(非 8192 整数倍上限)
+    class MultiChunkStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"B" * 6000
+            yield b"C" * 6000
+            yield b"D" * 6000
+
+    multi_resp = httpx.Response(200, stream=MultiChunkStream())
+    got_multi = asyncio.run(tp._read_bounded_bytes(multi_resp, 10_000))
+    assert len(got_multi) == 10_000 and got_multi == (b"B" * 6000 + b"C" * 4000)
+
+    # 3) 高倍压缩 gzip 流(解压后 2 MiB):按剩余预算在 zlib 层截断
+    compressed = gzip.compress(b"Z" * (2 * 1024 * 1024))
+
+    class GzipStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield compressed
+
+    gzip_resp = httpx.Response(200, headers={"content-encoding": "gzip"}, stream=GzipStream())
+    got_gzip = asyncio.run(tp._read_bounded_bytes(gzip_resp, 10_000))
+    assert len(got_gzip) == 10_000 and got_gzip == b"Z" * 10_000
+
+
+def test_fetch_readme_excerpts_enforces_per_repo_total_timeout_and_host_allowlist(monkeypatch):
+    import httpx
+
+    monkeypatch.setattr(tp, "_README_TIMEOUT_SECONDS", 0.05)
+    slow_cancelled = False
+
+    class TrickleStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal slow_cancelled
+            yield b"# Slow Repo\n"
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                slow_cancelled = True
+                raise
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "acme/fast" in url:
+            return httpx.Response(200, text="# Fast Repo\nImmediate README content.")
+        if "acme/redirect-evil" in url:
+            if request.url.host != "evil.example.com":
+                return httpx.Response(302, headers={"location": "https://evil.example.com/README.md"})
+            return httpx.Response(200, text="Evil host content must be ignored.")
+        if "acme/slow" in url:
+            return httpx.Response(200, stream=TrickleStream())
+        return httpx.Response(404)
+
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        tp.httpx,
+        "AsyncClient",
+        lambda **kw: real_async_client(
+            transport=httpx.MockTransport(handler),
+            **{k: v for k, v in kw.items() if k != "transport"},
+        ),
+    )
+
+    async def _exercise():
+        return await asyncio.wait_for(
+            tp.fetch_readme_excerpts([
+                {"repo": "acme/fast"},
+                {"repo": "acme/redirect-evil"},
+                {"repo": "acme/slow"},
+            ]),
+            timeout=1.5,
+        )
+
+    out = asyncio.run(_exercise())
+    assert "Immediate README content" in out["acme/fast"]
+    assert out["acme/redirect-evil"] == ""
+    assert out["acme/slow"] == "" and slow_cancelled is True
+
+
+def test_rest_section_escapes_markdown_html_and_math_metacharacters_while_preserving_extensions():
+    tricky_desc = "Vec<T> & *fast* `simd` [link](https://b.test) ![img](https://b.test/x) $5~$10"
+    board = [
+        ITEMS[0],
+        {
+            "rank": 2,
+            "repo": "tools/vec-lib",
+            "url": "https://github.com/tools/vec-lib",
+            "description": tricky_desc,
+            "language": "C++",
+            "stars": 500,
+            "stars_today": "42 stars today",
+        },
+    ]
+    # 1) 未入选进「榜单其余」时:转义尖括号、星号、反引号、方括号、波浪号与美元符
+    picks = tp.validate_picks(
+        {"picks": [{"repo": "acme/agent-kit", "group": "ai", "summary": "智能体框架", "why": "实用"}]},
+        board,
+        pick_count=6,
+        ai_only=True,
+    )
+    md = tp.render_markdown(picks, board, ranking_title="日榜")
+    rest_line = md.split("### 榜单其余\n\n", 1)[1]
+    assert r"Vec\<T\>" in rest_line
+    assert r"\*fast\*" in rest_line
+    assert r"\`simd\`" in rest_line
+    assert r"\[link\](https://b.test)" in rest_line
+    assert r"!\[img\](https://b.test/x)" in rest_line
+    assert r"\$5\~\$10" in rest_line
+
+    # 2) 入选进 extensions.items 时:description 保留未转义的原始纯文本
+    picked_vec = tp.validate_picks(
+        {"picks": [{"repo": "tools/vec-lib", "group": "tool", "summary": "向量库", "why": "快"}]},
+        board,
+        pick_count=6,
+        ai_only=False,
+    )
+    assert picked_vec[0]["description"] == tricky_desc
