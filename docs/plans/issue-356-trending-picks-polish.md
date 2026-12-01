@@ -18,7 +18,7 @@
 ### 1.2 首轮沙箱目检后的用户反馈与二次拍板(2026-12-01)
 用户在阅读器与管理面目检首轮样稿后提出三点产品与文案改进意见,并逐项拍板:
 1. **栏目名与单期标题**:「GitHub Trending 精读 · YYYY-MM-DD」过于机械。拍板将栏目名与系统源展示名统一改为 **「GitHub 本周精选」**(内部 ID `dorami_trending_picks` / `trending_picks` 不变),每期文章标题由模型同次调用提炼 2–3 个代表性项目或技术方向生成**当期焦点标题**(缺失时由代码按头牌仓库短名确定性兜底)。
-2. **周更节奏与直抓周榜**:日榜噪音偏大且需另配日榜采集任务。拍板改为**每周一定时生成(`30 9 * * 1`)**,运行流程时**直接实时抓取 `https://github.com/trending?since=weekly` 周榜**,开箱自给自足,按 ISO 周次(`YYYY-Www`)幂等(`github_trending_daily` 抓取器本身保留不动);管理台泳道 7 枚圆点按流程 `cadence` 自适应为「近 7 周结果」。
+2. **周更节奏与直抓周榜**:日榜噪音偏大且需另配日榜采集任务。拍板改为**每周一定时生成(`30 9 * * mon`)**,运行流程时**直接实时抓取 `https://github.com/trending?since=weekly` 周榜**,开箱自给自足,按 ISO 周次(`YYYY-Www`)幂等(`github_trending_daily` 抓取器本身保留不动);管理台泳道 7 枚圆点按流程 `cadence` 自适应为「近 7 周结果」。
 3. **消除「为什么值得看」生硬标签与 AI 腔**:去掉 `**为什么值得看**：` 分句小标题,每个入选仓库合写为**一段 80–110 字连贯平实的简体中文技术说明**,直陈做什么与具体工程机制,严禁评价套话。
 
 ## 2. 方案拍板与取舍
@@ -26,7 +26,7 @@
 | 维度 | 决策 | 理由与实测依据 |
 |---|---|---|
 | 栏目身份与当期标题 | 系统源与流程展示名改为 **「GitHub 本周精选」**(内部 `source_id="dorami_trending_picks"`、`flow_id="trending_picks"`、`content_type="trending_picks"` 不变);每期 `ArticleRecord.title` 由同一次模型调用产出 14–32 字焦点标题,代码剥除误带的栏目名/感叹号并在缺失时以 `default_issue_title` 兜底 | 阅读器列表自带来源名与日期,标题点出当周硬核项目(如《Plannotator 评审层、Stitch 技能库与 AG-UI 协议》)信息密度显著更高,且保持存储与同步契约零迁移 |
-| 取材与周次幂等 | 流程内部直接流式抓取 `https://github.com/trending?since=weekly`(2 MiB 上限 + 域名白名单 + 15s 总超时),不再读取或依赖 `github_trending_daily` 表记录;默认定时 `30 9 * * 1`,条目 ID 按北京时间 ISO 周次命名 `trending_picks_YYYY-Www`——同周定时触发记 `skipped`(`本周已生成过一期`),手动触发就地覆盖当周记录(上游同步副本除外) | 消除「开启流程前还得去采集页另配观察期日榜任务」的隐性运维前置条件;周榜信噪比显著高于日榜;手动重跑覆盖同周 ID 避免一周落多篇 |
+| 取材与周次幂等 | 流程内部直接流式抓取 `https://github.com/trending?since=weekly`(2 MiB 上限 + 逐跳预检 HTTPS 443 域名白名单 + 15s 总超时),不再读取或依赖 `github_trending_daily` 表记录;默认定时 `30 9 * * mon`(APScheduler `CronTrigger` 数字 `1` 为周二,显式用 `mon` 消除歧义),条目 ID 按北京时间 ISO 周次命名 `trending_picks_YYYY-Www`——同周定时触发记 `skipped`(`本周已生成过一期`),手动触发就地覆盖当周记录(上游同步副本除外) | 消除「开启流程前还得去采集页另配观察期日榜任务」的隐性运维前置条件;周榜信噪比显著高于日榜;手动重跑覆盖同周 ID 避免一周落多篇 |
 | 首屏 README 补抓 | 读榜阶段并发补抓候选仓库首屏 README 摘录:优先流式读取 `raw.githubusercontent.com/{repo}/HEAD/README.md`(及 `readme.md`,24 KiB 封顶),非 200 回退 `github.com/{repo}` 的 `article.markdown-body`;6 并发、单仓 `asyncio.timeout(6.0)`,C 层 `zlib` `max_length` 防压缩炸弹,清洗为 ≤ 650 字纯文本;单仓异常静默回退为空串 | 仍保持单次辅助模型调用(< ¥0.01/期),让模型拿到真实架构组件、命令与协议细节而非猜测列表页一句话简介 |
 | 去 AI 腔单段文案与排版 | 移除 `**为什么值得看**：` 小标题;模型输出单段 `note`(80–110 字平实技术说明),严禁复读星数/语言、禁用裸 `$` 公式符、禁用「值得关注 / 适合…读者 / 切入点是 / 痛点 / 赋能 / 优质起点」等套话;正文渲染为采集时刻引述 + 分组带序号 `#### N. [owner/repo](url)` + `⭐ N（+M this week） · Lang` + 单段说明 + `### 榜单其余` 单行速览(渲染边界转义行内 Markdown/HTML/KaTeX 元字符) | 消除八股感与机器腔,卡片清爽耐读,落选仓库保留 5 秒扫读价值 |
 | 泳道周期自适应与外链入口 | `Flow` 新增 `cadence: "daily" \| "weekly"`(`DAILY_BRIEF` 为 `daily`,`TRENDING_PICKS` 为 `weekly`);`describe()` 为周更流程生成近 7 个自然周(周一至周日)状态桶,前端圆点悬停显示「近 7 周结果」且当周产出后整周保持绿点;抽屉「取材」行支持 `external_link` 直达 GitHub 周榜页 | 符合 #72 遗留的「出现非日更流程时泛化近 7 日圆点」触发条件,且不新增任何说明文字类名(`explanatorySlots` 零增长) |
@@ -71,6 +71,12 @@
 
 - 首轮检出 0 条 P1、2 条 P2(`_read_bounded_bytes` 末块精确切片与 `gzip`/`deflate` `max_length` 解压上限、单仓 `asyncio.timeout` 硬上限)、1 条 P3(渲染边界 `_escape_markdown_inline` 与安全 URL 校验),复检补齐 `deflate` 的 RFC 1950 / raw 双格式兼容与恶意外域 200 测试桩,全部接受并在第二轮周榜抓取(`fetch_weekly_trending`)中完整沿用同一套流式限长、域名白名单与总超时守卫。
 
-### 第二轮检视(针对周刊重构提交,2026-12-01)
+### 第二轮检视(针对周刊重构提交 `3db98f17`,2026-12-01)
 
-(待本轮提交后由 Codex 执行交叉检视并补入结论)
+结论:0 条 P1、3 条 P2。逐条核实复现后**全部接受**并成批修完:
+
+| # | 严重度 | 意见 | 表态与修复 |
+|---|---|---|---|
+| 1 | P2 | `DEFAULT_CRON = "30 9 * * 1"` 经 `services/cron_expr.py` 传入 APScheduler `CronTrigger(day_of_week="1")` 时,`1` 表示**周二**而非周一(0=mon, 1=tue),单测只断言字符串未校下次触发日期 | **接受**。改为无歧义的 `"30 9 * * mon"`,并在 `test_config_defaults_and_validation` 中新增经 `parse_cron_expr` 计算 `get_next_fire_time` 落在周一 09:30(`weekday() == 0`)的真实触发断言及反向变异 |
+| 2 | P2 | `httpx.AsyncClient(follow_redirects=True)` 会在发出重定向请求之后才检查最终 `resp.url.host`,若上游返回 `302 Location: http://127.0.0.1:8088/private` 则内网/本机地址已收到请求 | **接受**。客户端与请求级一律 `follow_redirects=False`,抽共用 `_stream_allowed_get` 在每一跳发请求前用 `_is_allowed_github_url` 预检 `https` 协议、白名单域名与默认 443 端口;补 `forbidden_hits == []`(禁止目标零请求触达)断言及反向变异 |
+| 3 | P2 | `_read_bounded_bytes` 遇到多重压缩头(如 `Content-Encoding: gzip, gzip`)或非列举编码会落回 `response.aiter_bytes()` 触发 HTTPX 同步全量解压(113B 双重 gzip 可分配 ~25 MB) | **接受**。解析全部 `Content-Encoding` 头分段,凡多层编码或不在 `{"", "identity", "gzip", "x-gzip", "deflate"}` 内一律在读取前直接抛错拒绝,全程移除 `aiter_bytes()` 调用、统一走 `aiter_raw`;补双重 gzip 炸弹 `tracemalloc` 峰值与零读取断言及反向变异 |

@@ -58,7 +58,7 @@ CONTENT_TYPE = TrendingPicksContent.content_type
 INPUT_SOURCE_NAME = "GitHub Trending 周榜"
 WEEKLY_TRENDING_URL = "https://github.com/trending?since=weekly"
 
-DEFAULT_CRON = "30 9 * * 1"     # 每周一早上 09:30,排在 08:30 的公共日报之后
+DEFAULT_CRON = "30 9 * * mon"   # 每周一早上 09:30(APScheduler day_of_week 数字 0=周一/1=周二,统一写英文 mon 消除歧义)
 PHASES: Tuple[str, ...] = ("读榜", "挑选", "成稿")
 PHASE_INDEX = {"reading": 0, "picking": 1, "writing": 2}
 
@@ -250,20 +250,60 @@ def _truncate_cleanly(text: str, limit: int, *, ellipsis: bool = False) -> str:
     return (cut + "…") if ellipsis else cut
 
 
+_SUPPORTED_ENCODINGS = frozenset({"", "identity", "gzip", "x-gzip", "deflate"})
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_MAX_REDIRECTS = 5
+
+
+class _DisallowedRedirectError(RuntimeError):
+    """重定向或请求目标超出允许的 HTTPS 443 GitHub 域名白名单。"""
+
+
+def _is_allowed_github_url(target: httpx.URL) -> bool:
+    """发请求前校验每一跳 URL:仅允许无凭据的 HTTPS 默认端口白名单主机(Codex R3 P2-2)。"""
+    return (
+        (target.scheme or "").lower() == "https"
+        and (target.host or "").lower() in _ALLOWED_README_HOSTS
+        and target.port in (None, 443)
+        and not target.username
+        and not target.password
+    )
+
+
+async def _iter_raw_chunks(response: httpx.Response, chunk_hint: int):
+    raw_mem = getattr(response, "_content", None)
+    if isinstance(raw_mem, (bytes, bytearray)) and response.is_stream_consumed:
+        for idx in range(0, len(raw_mem), chunk_hint):
+            yield bytes(raw_mem[idx : idx + chunk_hint])
+        return
+    async for chunk in response.aiter_raw(chunk_size=chunk_hint):
+        yield chunk
+
+
 async def _read_bounded_bytes(response: httpx.Response, max_bytes: int) -> bytes:
-    """严格按字节上限流式读取响应体(含单大块切片与 gzip/deflate 解压上限保护,Codex R1 P2-1 / R2)。"""
+    """严格按字节上限流式读取响应体:仅允许受控单层编码,拒绝多重压缩编码绕过(Codex P2-1 / R3 P2-3)。"""
     if max_bytes <= 0:
         return b""
+    encodings = [
+        part.strip().lower()
+        for raw in response.headers.get_list("content-encoding")
+        for part in raw.split(",")
+        if part.strip()
+    ]
+    if len(encodings) > 1 or (encodings and encodings[0] not in _SUPPORTED_ENCODINGS):
+        joined = ", ".join(encodings) or (response.headers.get("content-encoding") or "")
+        raise ValueError(f"不支持的响应压缩编码: {joined}")
+    encoding = encodings[0] if encodings else ""
+
     chunk_hint = min(8192, max_bytes)
     chunks: List[bytes] = []
     size = 0
-    encoding = (response.headers.get("content-encoding") or "").strip().lower()
 
-    if not hasattr(response, "_content") and encoding in ("gzip", "x-gzip", "deflate"):
+    if encoding in ("gzip", "x-gzip", "deflate"):
         is_deflate = encoding == "deflate"
         decoder = zlib.decompressobj(zlib.MAX_WBITS if is_deflate else (zlib.MAX_WBITS | 16))
         first_chunk = True
-        async for raw_chunk in response.aiter_raw(chunk_size=chunk_hint):
+        async for raw_chunk in _iter_raw_chunks(response, chunk_hint):
             if not raw_chunk:
                 continue
             remaining = max_bytes - size
@@ -289,12 +329,7 @@ async def _read_bounded_bytes(response: httpx.Response, max_bytes: int) -> bytes
                 chunks.append(tail[: max_bytes - size])
         return b"".join(chunks)
 
-    iterator = (
-        response.aiter_raw(chunk_size=chunk_hint)
-        if not hasattr(response, "_content") and encoding in ("", "identity")
-        else response.aiter_bytes(chunk_size=chunk_hint)
-    )
-    async for chunk in iterator:
+    async for chunk in _iter_raw_chunks(response, chunk_hint):
         remaining = max_bytes - size
         if remaining <= 0:
             break
@@ -305,6 +340,27 @@ async def _read_bounded_bytes(response: httpx.Response, max_bytes: int) -> bytes
         if size >= max_bytes:
             break
     return b"".join(chunks)
+
+
+async def _stream_allowed_get(
+    client: httpx.AsyncClient, url: str, *, max_bytes: int
+) -> Tuple[int, bytes]:
+    """关闭自动重定向,每一跳发出请求前统一校验 HTTPS / 域名 / 端口白名单(禁止目标零请求触达)。"""
+    current = httpx.URL(url)
+    for _ in range(_MAX_REDIRECTS + 1):
+        if not _is_allowed_github_url(current):
+            raise _DisallowedRedirectError("目标地址不在允许的 GitHub 域名白名单内")
+        async with client.stream("GET", current, follow_redirects=False) as resp:
+            if resp.status_code in _REDIRECT_STATUSES:
+                location = (resp.headers.get("location") or "").strip()
+                if not location:
+                    return resp.status_code, b""
+                current = current.join(location)
+                continue
+            if resp.status_code != 200:
+                return resp.status_code, b""
+            return 200, await _read_bounded_bytes(resp, max_bytes)
+    raise RuntimeError("重定向次数过多")
 
 
 def parse_trending_html(raw_html: str, *, limit: int = TRENDING_LIMIT_DEFAULT) -> List[Dict[str, Any]]:
@@ -341,27 +397,27 @@ def parse_trending_html(raw_html: str, *, limit: int = TRENDING_LIMIT_DEFAULT) -
 
 
 async def fetch_weekly_trending(*, limit: int = TRENDING_LIMIT_DEFAULT) -> Tuple[List[Dict[str, Any]], str]:
-    """实时抓取 GitHub Trending 周榜(流式限长 + 域名白名单 + 总超时守卫),返回 ``(items, fetched_at_iso)``。"""
+    """实时抓取 GitHub Trending 周榜(逐跳域名白名单 + 流式限长 + 总超时守卫),返回 ``(items, fetched_at_iso)``。"""
     headers = {
         "User-Agent": "Mozilla/5.0 (compatible; DoramiSourceArchive/3.70)",
         "Accept-Encoding": "identity",
     }
     try:
         async with httpx.AsyncClient(
-            timeout=_TRENDING_TIMEOUT_SECONDS, follow_redirects=True, headers=headers
+            timeout=_TRENDING_TIMEOUT_SECONDS, follow_redirects=False, headers=headers
         ) as client:
             async with asyncio.timeout(_TRENDING_TIMEOUT_SECONDS):
-                async with client.stream("GET", WEEKLY_TRENDING_URL) as resp:
-                    if resp.status_code != 200:
-                        raise RuntimeError(f"GitHub Trending 周榜请求失败（HTTP {resp.status_code}）")
-                    if (resp.url.host or "").lower() not in _ALLOWED_README_HOSTS:
-                        raise RuntimeError("GitHub Trending 周榜重定向到了非预期域名")
-                    raw_html = (await _read_bounded_bytes(resp, _TRENDING_HTML_MAX_BYTES)).decode(
-                        "utf-8", errors="replace"
-                    )
+                status, raw_bytes = await _stream_allowed_get(
+                    client, WEEKLY_TRENDING_URL, max_bytes=_TRENDING_HTML_MAX_BYTES
+                )
+                if status != 200:
+                    raise RuntimeError(f"GitHub Trending 周榜请求失败（HTTP {status}）")
+                raw_html = raw_bytes.decode("utf-8", errors="replace")
+    except _DisallowedRedirectError as exc:
+        raise RuntimeError(f"GitHub Trending 周榜重定向到了非预期域名（{exc}）") from exc
     except RuntimeError:
         raise
-    except Exception as exc:  # noqa: BLE001 网络超时或连接异常统一包装成可读错误
+    except Exception as exc:  # noqa: BLE001 网络超时、非法压缩编码或连接异常统一包装成可读错误
         raise RuntimeError(f"GitHub Trending 周榜拉取失败：{exc}") from exc
 
     items = parse_trending_html(raw_html, limit=limit)
@@ -435,20 +491,20 @@ async def _fetch_one_readme(client: httpx.AsyncClient, repo: str) -> str:
     for filename in ("README.md", "readme.md"):
         url = f"https://raw.githubusercontent.com/{repo}/HEAD/{filename}"
         try:
-            async with client.stream("GET", url) as resp:
-                if resp.status_code == 200 and (resp.url.host or "").lower() in _ALLOWED_README_HOSTS:
-                    raw = (await _read_bounded_bytes(resp, _README_MAX_BYTES)).decode("utf-8", errors="replace")
-                    cleaned = clean_readme_excerpt(raw)
-                    if cleaned:
-                        return cleaned
+            status, raw_bytes = await _stream_allowed_get(client, url, max_bytes=_README_MAX_BYTES)
+            if status == 200:
+                cleaned = clean_readme_excerpt(raw_bytes.decode("utf-8", errors="replace"))
+                if cleaned:
+                    return cleaned
         except Exception:  # noqa: BLE001 最佳努力,网络或单仓失败绝不阻断主流程
             break
 
     try:
-        async with client.stream("GET", f"https://github.com/{repo}") as resp:
-            if resp.status_code == 200 and (resp.url.host or "").lower() in _ALLOWED_README_HOSTS:
-                raw_html = (await _read_bounded_bytes(resp, _README_HTML_MAX_BYTES)).decode("utf-8", errors="replace")
-                return _extract_github_html_readme(raw_html)
+        status, html_bytes = await _stream_allowed_get(
+            client, f"https://github.com/{repo}", max_bytes=_README_HTML_MAX_BYTES
+        )
+        if status == 200:
+            return _extract_github_html_readme(html_bytes.decode("utf-8", errors="replace"))
     except Exception:  # noqa: BLE001
         return ""
     return ""
@@ -481,7 +537,7 @@ async def fetch_readme_excerpts(
     out: Dict[str, str] = {}
 
     async with httpx.AsyncClient(
-        timeout=_README_TIMEOUT_SECONDS, follow_redirects=True, headers=headers
+        timeout=_README_TIMEOUT_SECONDS, follow_redirects=False, headers=headers
     ) as client:
 
         async def _worker(repo_name: str) -> None:

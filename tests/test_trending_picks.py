@@ -423,10 +423,18 @@ def test_only_one_run_at_a_time(tmp_path, llm):
 
 
 def test_config_defaults_and_validation(tmp_path):
+    from datetime import datetime, timezone
+
+    from services.cron_expr import parse_cron_expr
+
     sink = _sink(tmp_path)
     with Session(sink.engine) as session:
         assert tp.is_enabled(session) is False              # 新流程缺省关
-        assert tp.cron(session) == "30 9 * * 1"             # 缺省每周一早上 09:30
+        assert tp.cron(session) == "30 9 * * mon"           # 缺省每周一早上 09:30(Codex R3 P2-1:APScheduler 里 1 是周二)
+        trigger = parse_cron_expr(tp.cron(session), timezone="UTC")
+        assert trigger is not None
+        next_fire = trigger.get_next_fire_time(None, datetime(2026, 11, 29, 10, 0, tzinfo=timezone.utc))
+        assert next_fire == datetime(2026, 11, 30, 9, 30, tzinfo=timezone.utc) and next_fire.weekday() == 0
         assert tp.read_config(session) == {"pick_count": 6, "ai_only": True}
         tp.write_config(session, {"pick_count": 10})
         assert tp.read_config(session) == {"pick_count": 10, "ai_only": True}
@@ -671,12 +679,24 @@ def test_parse_and_fetch_weekly_trending_enforces_host_allowlist_and_row_parsing
     assert len(tp.parse_trending_html(sample_html, limit=1)) == 1
 
     mode = {"case": "ok"}
+    forbidden_hits = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "evil.example.com":
+        if (
+            request.url.scheme != "https"
+            or request.url.host not in ("github.com", "raw.githubusercontent.com")
+            or request.url.port not in (None, 443)
+        ):
+            forbidden_hits.append(str(request.url))
             return httpx.Response(200, text=sample_html)
+        if mode["case"] == "redirect_same_host" and request.url.path == "/trending":
+            return httpx.Response(302, headers={"location": "/trending-v2?since=weekly"})
         if mode["case"] == "redirect_evil":
             return httpx.Response(302, headers={"location": "https://evil.example.com/trending"})
+        if mode["case"] == "redirect_localhost":
+            return httpx.Response(302, headers={"location": "http://127.0.0.1:8088/private"})
+        if mode["case"] == "redirect_bad_port":
+            return httpx.Response(302, headers={"location": "https://github.com:8443/trending"})
         if mode["case"] == "empty":
             return httpx.Response(200, text="<html><body><div>no rows</div></body></html>")
         if mode["case"] == "503":
@@ -696,9 +716,16 @@ def test_parse_and_fetch_weekly_trending_enforces_host_allowlist_and_row_parsing
     fetched_items, fetched_at = asyncio.run(tp.fetch_weekly_trending(limit=5))
     assert len(fetched_items) == 2 and fetched_at
 
-    mode["case"] = "redirect_evil"
-    with pytest.raises(RuntimeError, match="非预期域名"):
-        asyncio.run(tp.fetch_weekly_trending())
+    mode["case"] = "redirect_same_host"
+    redirected_items, _ = asyncio.run(tp.fetch_weekly_trending(limit=5))
+    assert len(redirected_items) == 2
+
+    for bad_case in ("redirect_evil", "redirect_localhost", "redirect_bad_port"):
+        mode["case"] = bad_case
+        with pytest.raises(RuntimeError, match="非预期域名"):
+            asyncio.run(tp.fetch_weekly_trending())
+    # 逐跳预检:任何非白名单主机 / HTTP / 非 443 端口均必须在发请求前被拦截(零次请求触达,Codex R3 P2-2)
+    assert forbidden_hits == []
 
     mode["case"] = "empty"
     with pytest.raises(RuntimeError, match="解析为空"):
@@ -865,12 +892,44 @@ def test_read_bounded_bytes_enforces_exact_cap_on_large_chunks_and_gzip_streams(
         got_def = asyncio.run(tp._read_bounded_bytes(deflate_resp, 9_000))
         assert len(got_def) == 9_000 and got_def == expected_byte * 9_000
 
+    # 5) 多重或未知压缩编码(如 gzip, gzip 压缩炸弹 / 双头 / br)在解压前直接拒绝,不落回 httpx 全量解压(Codex R3 P2-3)
+    import tracemalloc
+
+    double_gzip = gzip.compress(gzip.compress(b"\x00" * (25 * 1024 * 1024)))
+    assert len(double_gzip) < 512
+
+    class BombStream(httpx.AsyncByteStream):
+        def __init__(self, data: bytes):
+            self._data = data
+            self.reads = 0
+
+        async def __aiter__(self):
+            self.reads += 1
+            yield self._data
+
+    for bad_headers in (
+        {"content-encoding": "gzip, gzip"},
+        [("content-encoding", "gzip"), ("content-encoding", "gzip")],
+        {"content-encoding": "br"},
+    ):
+        bomb_stream = BombStream(double_gzip)
+        bomb_resp = httpx.Response(200, headers=bad_headers, stream=bomb_stream)
+        tracemalloc.start()
+        try:
+            with pytest.raises(ValueError, match="不支持的响应压缩编码"):
+                asyncio.run(tp._read_bounded_bytes(bomb_resp, 24 * 1024))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert bomb_stream.reads == 0 and peak < 256 * 1024
+
 
 def test_fetch_readme_excerpts_enforces_per_repo_total_timeout_and_host_allowlist(monkeypatch):
     import httpx
 
     monkeypatch.setattr(tp, "_README_TIMEOUT_SECONDS", 0.05)
     slow_cancelled = False
+    forbidden_hits = []
 
     class TrickleStream(httpx.AsyncByteStream):
         async def __aiter__(self):
@@ -884,12 +943,17 @@ def test_fetch_readme_excerpts_enforces_per_repo_total_timeout_and_host_allowlis
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
-        if request.url.host == "evil.example.com":
+        if (
+            request.url.scheme != "https"
+            or request.url.host not in ("github.com", "raw.githubusercontent.com")
+            or request.url.port not in (None, 443)
+        ):
+            forbidden_hits.append(url)
             return httpx.Response(200, text="# Evil\nEvil host content must be ignored.")
         if "acme/fast" in url:
             return httpx.Response(200, text="# Fast Repo\nImmediate README content.")
         if "acme/redirect-evil" in url:
-            return httpx.Response(302, headers={"location": "https://evil.example.com/README.md"})
+            return httpx.Response(302, headers={"location": "http://127.0.0.1:8088/private"})
         if "acme/slow" in url:
             return httpx.Response(200, stream=TrickleStream())
         return httpx.Response(404)
@@ -917,6 +981,7 @@ def test_fetch_readme_excerpts_enforces_per_repo_total_timeout_and_host_allowlis
     out = asyncio.run(_exercise())
     assert "Immediate README content" in out["acme/fast"]
     assert out["acme/redirect-evil"] == ""
+    assert forbidden_hits == []
     assert out["acme/slow"] == "" and slow_cancelled is True
 
 
