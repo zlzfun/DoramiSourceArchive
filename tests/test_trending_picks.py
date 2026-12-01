@@ -810,6 +810,25 @@ def test_read_bounded_bytes_enforces_exact_cap_on_large_chunks_and_gzip_streams(
     got_gzip = asyncio.run(tp._read_bounded_bytes(gzip_resp, 10_000))
     assert len(got_gzip) == 10_000 and got_gzip == b"Z" * 10_000
 
+    # 4) deflate 兼容 RFC 1950(zlib 包装)与 raw deflate 两种流并同样按剩余预算截断(Codex R2)
+    import zlib
+
+    zlib_wrapped = zlib.compress(b"W" * 50_000)
+    raw_deflate_comp = zlib.compressobj(zlib.Z_DEFAULT_COMPRESSION, zlib.DEFLATED, -zlib.MAX_WBITS)
+    raw_deflate = raw_deflate_comp.compress(b"R" * 50_000) + raw_deflate_comp.flush()
+
+    for payload, expected_byte in ((zlib_wrapped, b"W"), (raw_deflate, b"R")):
+        class DeflateStream(httpx.AsyncByteStream):
+            def __init__(self, data: bytes):
+                self._data = data
+
+            async def __aiter__(self):
+                yield self._data
+
+        deflate_resp = httpx.Response(200, headers={"content-encoding": "deflate"}, stream=DeflateStream(payload))
+        got_def = asyncio.run(tp._read_bounded_bytes(deflate_resp, 9_000))
+        assert len(got_def) == 9_000 and got_def == expected_byte * 9_000
+
 
 def test_fetch_readme_excerpts_enforces_per_repo_total_timeout_and_host_allowlist(monkeypatch):
     import httpx
@@ -829,12 +848,12 @@ def test_fetch_readme_excerpts_enforces_per_repo_total_timeout_and_host_allowlis
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
+        if request.url.host == "evil.example.com":
+            return httpx.Response(200, text="# Evil\nEvil host content must be ignored.")
         if "acme/fast" in url:
             return httpx.Response(200, text="# Fast Repo\nImmediate README content.")
         if "acme/redirect-evil" in url:
-            if request.url.host != "evil.example.com":
-                return httpx.Response(302, headers={"location": "https://evil.example.com/README.md"})
-            return httpx.Response(200, text="Evil host content must be ignored.")
+            return httpx.Response(302, headers={"location": "https://evil.example.com/README.md"})
         if "acme/slow" in url:
             return httpx.Response(200, stream=TrickleStream())
         return httpx.Response(404)

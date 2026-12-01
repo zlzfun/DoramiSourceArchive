@@ -191,7 +191,7 @@
   - **成稿排版与字段清洗**:首行引述改标实际采集时刻与原链(`> 取材自 [GitHub Trending 日榜](url)（YYYY-MM-DD HH:MM 采集，共 N 个仓库）`);入选仓库改为组内带序号 `#### N. [owner/repo](url)` + 全角标点热度行;「榜单其余」改为带 `+N today · 语言` 与简短原述的无序列表;原始 `description` 改为 500 字词边界截断。
 - **真实模型复测对照**:同一份 `2026-12-01` 实时榜与 `2026-07-17` 含空/短描述榜重跑后,`flash` 与 `v4-pro` 均零星数复读,榜首 `Claude-BugHunter` 稳定入选、`openvino` 退回其余列表,原仅写 `"Bonsai Demo"` 的仓库准确写出 `Bonsai 2.5 27B GGUF/MLX` 本地工具调用细节,停更工作坊 `anthropics/cwc-workshops` 被合理过滤;4 个月前旧榜在 0.01s 内被时效守卫拦截。详见[方案](plans/issue-356-trending-picks-polish.md)。
 - **同步与部署**:无迁移,同步流字段与枚举不变,新旧端双向兼容。
-- **检视返修**(Codex `gpt-6-astra` 首轮 0 条 P1、2 条 P2、1 条 P3,全部接受):流式读取按剩余预算精确切片并用 `zlib` `max_length` 防压缩炸弹、校验重定向终态主机白名单;信号量内加 `asyncio.timeout` 守住单仓总耗时硬上限;渲染边界对原始描述与语言字段做行内 Markdown/HTML/KaTeX 元字符转义(`extensions.items` 仍存纯文本)。单测 161 条全绿,反向变异 10/10 全部拦住。详见[方案](plans/issue-356-trending-picks-polish.md) §6。
+- **检视返修**(Codex `gpt-6-astra` 首轮 0 条 P1、2 条 P2、1 条 P3,复检补 `deflate` 双格式兼容与重定向 200 桩,全部接受):流式读取按剩余预算精确切片并用 `zlib` `max_length` 防压缩炸弹(同时兼容 zlib 包装与 raw deflate)、校验重定向终态主机白名单;信号量内加 `asyncio.timeout` 守住单仓总耗时硬上限;渲染边界对原始描述与语言字段做行内 Markdown/HTML/KaTeX 元字符转义(`extensions.items` 仍存纯文本)。单测全绿,反向变异 12/12 全部拦住。详见[方案](plans/issue-356-trending-picks-polish.md) §6。
 
 ## issue #72 生成流程第二批:外壳、泳道页与 GitHub Trending 精读(PR #355,分支 `feat/issue-72-generation-flows`,开发版 3.70.5-alpha)
 

@@ -80,4 +80,14 @@
 | 2 | P2 | `httpx` 的 6s timeout 只限制单次网络等待,多次回退或慢速滴流响应会突破「单仓超时 6s」承诺并拖住生成锁 | **接受**。在取得并发信号量后用 `asyncio.timeout(_README_TIMEOUT_SECONDS)` 包裹整仓 `_fetch_one_readme`,超时静默回退为空串。补慢速滴流取消确定性用例与反向变异 |
 | 3 | P3 | 「榜单其余」直接插入原始 `description`,若含 `<T>`、`*`、反引号、`[link]`、`![img]` 或成对 `$`,会被阅读器解释为 HTML(静默丢失)、强调、图片或公式 | **接受**。`extensions.items[].description` 仍保留原始纯文本;在渲染边界新增 `_escape_markdown_inline` 转义行内 Markdown / HTML / KaTeX 元字符并校验 `http(s)` 链接形状。补特殊字符渲染与扩展字段保真用例及反向变异 |
 
+### 复检(2026-12-01,限定对照 R1 清单,轮次收口)
+
+结论:P2-2、P3-3 已落实,0 条 P1;指出 2 处小残余,均接受并成批修完,由新增单测与 12/12 反向变异守住:
+
+| # | 复检指出的残余 | 处理 |
+|---|---|---|
+| 1 | `Content-Encoding: deflate` 固定用 `-zlib.MAX_WBITS`(仅认 raw deflate),遇到标准 RFC 1950 zlib 包装流会抛解压错并降级为空 | 改为先按 `zlib.MAX_WBITS` 解压,首块报 `zlib.error` 时自动切 `-zlib.MAX_WBITS` 兼容 raw deflate,全程保持 `max_length=remaining`;补齐两种 deflate 流单测与反向变异 |
+| 2 | 重定向至 `evil.example.com` 的测试 handler 因路径不含原仓库名而走了 404,未能单独证明「非白名单主机返回 200 时仍被拒」 | 将 `request.url.host == "evil.example.com"` 提到 handler 首分支直接回 200 正文,并新增去掉主机白名单必败的反向变异 |
+
+
 

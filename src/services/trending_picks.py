@@ -364,13 +364,24 @@ async def _read_bounded_bytes(response: httpx.Response, max_bytes: int) -> bytes
     encoding = (response.headers.get("content-encoding") or "").strip().lower()
 
     if not hasattr(response, "_content") and encoding in ("gzip", "x-gzip", "deflate"):
-        wbits = (zlib.MAX_WBITS | 32) if "gzip" in encoding else -zlib.MAX_WBITS
-        decoder = zlib.decompressobj(wbits)
+        is_deflate = encoding == "deflate"
+        decoder = zlib.decompressobj(zlib.MAX_WBITS if is_deflate else (zlib.MAX_WBITS | 16))
+        first_chunk = True
         async for raw_chunk in response.aiter_raw(chunk_size=chunk_hint):
+            if not raw_chunk:
+                continue
             remaining = max_bytes - size
             if remaining <= 0:
                 break
-            piece = decoder.decompress(raw_chunk, max_length=remaining)
+            try:
+                piece = decoder.decompress(raw_chunk, max_length=remaining)
+            except zlib.error:
+                if is_deflate and first_chunk:
+                    decoder = zlib.decompressobj(-zlib.MAX_WBITS)
+                    piece = decoder.decompress(raw_chunk, max_length=remaining)
+                else:
+                    raise
+            first_chunk = False
             if piece:
                 chunks.append(piece)
                 size += len(piece)
