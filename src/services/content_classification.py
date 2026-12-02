@@ -115,7 +115,7 @@ CONTENT_TYPE_LABELS: dict[str, str] = {
     "podcast_episode": "播客单集",
     "social_post": "社交帖",
     "daily_brief": "日报",
-    "trending_picks": "精读",
+    "trending_picks": "精选",
     "tech_conference": "技术会议",
     "ai_company_blog": "厂商博客",
     "ai_community": "AI 社区",

@@ -17,7 +17,7 @@ src/
 ├── services/
 │   ├── daily_brief.py       # Daily-brief map-reduce orchestration + same-event dedup_clusters + paper_cap + cursor dedup + in-memory progress; usage attributed to triggered_by (manual admin) else "system"
 │   ├── generation_flows.py  # 生成流程的登记表与外壳 (issue #72): Flow / Knob 声明, 公共日报的薄适配, describe() 给泳道一行的全部数据, list_periods(); 内部各写各的, 不抽共用管道
-│   ├── trending_picks.py    # 生成流程「GitHub Trending 精读」: 取最新一条还没写过精读的日榜 → 辅助模型挑仓库 → 代码渲染正文; 产出写系统源 dorami_trending_picks, 不送分析
+│   ├── trending_picks.py    # 生成流程「GitHub 本周精选」: 实时抓取 GitHub Trending 周榜 + 首屏 README → 辅助模型拟焦点标题与挑仓库 → 代码渲染正文; 按 ISO 周幂等写系统源 dorami_trending_picks, 不送分析
 │   ├── generated_content.py # 生成流程产出的落库 (公共日报用自己的 _persist_brief): 正文为空不写、同事务确保系统源行、同 id 覆盖
 │   ├── reader_ai.py         # 用户面 AI Beta: translate_article (cached zh translation) + answer_question (multi-turn QA); shares resolve_llm_config; 核心层「文章名单→编号上下文+sources」(v3.32,[n] 即引用锚) + assemble_reader_context 范围四档(article/articles 显式名单,subscription/all 经 search_fetch 闭包注入)
 │   ├── reader_search.py     # 订阅域问答检索(v3.30 检索扶正波): LLM 规划(中英关键词+日期窗+意图分流)→ FTS5 召回 → LLM 选篇 → 全文注入; 降级链自持; 日报即索引

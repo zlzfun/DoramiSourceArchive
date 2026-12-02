@@ -13,6 +13,7 @@
 
 ## 年表(一行一波;自 `CLAUDE.md` 迁入 2026-10-21,**新波次在此加一行**,L0 不再逐波改)
 
+- **GitHub 本周精选:周刊化重构与去 AI 腔打磨(issue #356,2026-12-02 用户目检放行、方案归档,开发版 3.70.5-alpha)**:对 #72 的 `trending_picks` 做真实数据 + 本地 DeepSeek 补充验收并经用户沙箱目检二次拍板——栏目与系统源 `dorami_trending_picks` 展示名改为「GitHub 本周精选」(内部 id 不变),默认改为每周一 `30 9 * * mon` 运行并直接实时抓取 `https://github.com/trending?since=weekly` 周榜(开箱自足,解除对观察期日榜采集任务的依赖),按北京时间 ISO 周次 `trending_picks_YYYY-Www` 幂等(同周定时跳过、手动就地覆盖);读榜阶段并发补抓候选仓库首屏 README 摘录(24 KiB 流式读取 + `github.com` 兜底,清洗为 ≤ 650 字纯文本,异常静默回退);同次模型调用产出当期动态焦点标题(带确定性兜底)与 80–110 字平实技术说明(移除生硬的「为什么值得看」小标题,禁复读星数/语言与 AI 套话),成稿为带序号 H4 卡片(`+N this week`)+「榜单其余」单行速览;管理面泳道按 `cadence` 支持「近 7 周结果」圆点,抽屉取材行提供周榜外链。无迁移、不动同步流字段。详见下文「issue #356」与[归档方案](archive/issue-356-trending-picks-polish.md)。
 - **生成流程第二批:外壳、泳道页与 GitHub Trending 精读(issue #72 第二个 PR,PR #355,2026-11-28,开发版 3.70.5-alpha,issue 关闭、方案归档)**:公共日报不再是唯一的专属页面。管理台的「AI 日报」页签改名「生成流程」(导轨短名「生成」,地址仍是 `#/brief`):一行一个流程,列头是 取材 → 加工 → 产出 | 定时 | 生成,行上只有开关与立即生成;点一行从右侧打开抽屉,里面是「配置」(取材、定时、旋钮、游标,一并保存)与「往期」(展开读正文、删除)。后端加了一层外壳(`services/generation_flows.py`、`/api/generation-flows` 五个端点):登记、开关、cron、手动触发、进度、上次结果、往期;日报是薄适配,它的配置键、job id 与 `/api/daily-brief/*` 原样保留。第一个新流程「GitHub Trending 精读」:取最新一条还没写过精读的日榜,辅助模型挑几个仓库各写一句说明与理由,正文由代码渲染,写进系统源 `dorami_trending_picks`;缺省关,不送入库分析,有了第一期才出现在读者目录里。源管理里系统源的获取方式写「生成」。**打开精读之前**:内网先升到含本功能的版本;确认 GitHub Trending 日榜每天在采。
 - **生成流程第一批:系统源从一个变成名单(issue #72 第一个 PR,PR #354,2026-11-27,开发版 3.70.5-alpha,纯后端,行为不变)**:公共日报是平台里唯一一个「把站内已有内容加工成一份新内容」的东西,代码里二十多处只认它一个 id。#72 要让它成为多个**生成流程**之一(第一个新流程是 GitHub Trending 精读),这一批先把地基换掉:系统源的名单 = 策展源目录的 `[[system]]`,「系统源的条目不回流」(不进公共日报候选、个人早报、榜单、兴趣与 Taxonomy 的取证、话题热度的来源计数,推送不能往里写)各处改成问 `source_catalog.system_source_ids()`,不认 `dorami_` 前缀;启动对账给每个系统源各建一行;日报的图标与简介从代码常量搬进 `system.toml`。名单里现在仍只有日报,线上行为不变。同一个 PR 带进了样页(`docs/design/issue-72-product-registry/`,五轮比较后定的泳道 + 右侧抽屉)与[方案](archive/issue-72-generation-flows.md)。第二批(外壳 + 泳道页 + 精读)未动工。
 - **收录令牌可以自己登记来源(issue #344 第二个 PR,PR #353,2026-11-27,开发版 3.70.5-alpha)**:推送绑定(上一条)之后,Agent 发现一个平台还没有的出处要等管理员先登记、再绑定,才能推。现在管理员可以给令牌一项单独的权限(运维「自定源与收录」令牌抽屉里的「自行登记来源」开关,默认关):有权限的令牌调 `POST /api/public/ingest/v1/sources` 自己登记,登记的源先是待列入(不进发现页、不算独立信源、不进公共日报,管理员「列入」后与别的源等同)并自动绑定给它,登记完就能推;出处已经有源时回 409 并说明这个令牌是否已经绑定;每个令牌每天最多登记 20 个。登记时给的地址必须是 http(s)(管理员登记同样生效)。令牌表多一列「今日登记」,抽屉里待列入的来源带「临时」徽标。issue #344 至此收口,方案归档。详见下文「issue #344 第二个 PR」。
@@ -179,6 +180,18 @@
 - **裸机部署回滚(issue #126,2026-09-21,待发布)**:裸机路径改「运行副本版本化」release 形态 + 锁内事务 + 两级健康门告警(不自动回滚)+ `./deploy.sh --rollback`(树外固化执行体,DB 按目标上下文迁移计划分流,`--restore-db` 显式恢复,只回一代)+ 收养 + `--code` / `--status` / `--discard-txn`;extras 钉版 `docker/requirements-crawl4ai.txt`;方案 `docs/archive/baremetal-rollback-plan.md`(codex 四轮设计检视 + §9 实现记录),手册 `docs/ops/deploy-baremetal.md`,桩测试 `tests/test_deploy_baremetal.py`。
 - **Podcast(issue #7 P0–P0.2)**:`source_type=podcast` → `generic_podcast_rss`,单集复用 `ArticleRecord` + `extensions_json`,只解析 enclosure 元数据不下载音频;36 节目策展目录 `services.podcast_catalog` 启动幂等安装、进普通采集任务不设源级开关;边界与后续见 `docs/archive/podcast-wave-plan.md`。
 
+
+## issue #356 GitHub 本周精选:周刊化重构与去 AI 腔打磨(分支 `feat/issue-356-trending-picks-polish`,开发版 3.70.5-alpha)
+
+- **来由**:#72 合入后,首轮用真实日榜配本地 DeepSeek 模型做补充验收,暴露出只喂一句话 `description` 导致直译加星数复读、依赖观察期日榜任务易空转或旧榜充新、常青老库挤占黑马、正文与「榜单其余」可读性弱、`description` 160 字硬切等问题;首轮沙箱目检后,用户进一步指出三点产品体验问题并拍板重构:① 机械标题改成「GitHub 本周精选」栏目名 + 模型提炼的当期焦点标题;② 改为一周一期(`30 9 * * mon`)并直接使用 GitHub Trending 周榜;③ 去掉生硬 AI 味重的「为什么值得看」小标题,改为一段平实技术说明。
+- **做了什么**:
+  - **周榜直抓与 ISO 周次幂等**(`services/trending_picks.py`):流程内部直接流式抓取 `https://github.com/trending?since=weekly`(2 MiB 封顶 + 逐跳预检 HTTPS 443 域名白名单 + 15s 总超时),不再读取或依赖 `github_trending_daily` 表记录;条目主键按北京时间 ISO 周次命名 `trending_picks_YYYY-Www`,同周定时触发记 `skipped`(`本周已生成过一期`),手动触发就地覆盖当周记录(若当周存在上游同步记录则一律记 `本期由上游同步而来`)。
+  - **首屏 README 并发补抓**:6 并发流式拉取 `raw.githubusercontent.com/{repo}/HEAD/README.md`(及 `readme.md`,24 KiB 封顶),非 200 时回退 `github.com/{repo}` 的 `article.markdown-body`,清洗为 ≤ 650 字纯文本并上报「读榜」阶段 `done/total` 进度;任何单仓异常静默回退为空串,不落库。
+  - **当期焦点标题与去 AI 腔单段说明**(`llm/prompts.py`、`trending_picks.py`、`system.toml`):系统源展示名改为「GitHub 本周精选」;模型同一次调用返回 14–32 字焦点标题 `title`(代码剥除误带栏目名并在缺失时按头牌短名确定性兜底)与 80–110 字连贯平实说明 `note`,彻底去掉 `**为什么值得看**：` 标签,禁复读星数/语言与套话;成稿渲染为采集时刻引述 + 带序号 H4 卡片(`+N this week`)+ 单段说明 +「榜单其余」单行速览(渲染边界转义行内 Markdown/HTML/KaTeX 元字符)。
+  - **管理面泳道近 7 周圆点与外链取材**(`generation_flows.py`、`GenerationFlowsTab.jsx`、`GenerationFlowDrawer.jsx`):`Flow` 新增 `cadence`(`daily` / `weekly`),周更流程输出近 7 个自然周状态桶,当周产出后整周保持绿点;抽屉「取材」行支持 `external_link` 直达 GitHub 周榜页,`explanatorySlots` 零新增。
+- **真实周榜端到端复测**:针对实时 GitHub 周榜(15 仓)与本地 `deepseek-flash` 实测,全链路耗时约 11.1s,产出《Plannotator 评审层、Stitch 技能库与 AG-UI 协议》等焦点标题与零套话技术段落(禁词扫描 0 命中),同周定时重跑 < 0.01s 幂等跳过。详见[方案](archive/issue-356-trending-picks-polish.md)。
+- **同步与部署**:无迁移,同步流字段与枚举不变,新旧端双向兼容(开启流程前内网仍按 #72 前提先升到含生成流程的版本,但不再需要额外配置日榜采集任务)。
+- **检视返修**:Codex(`gpt-6-astra`)两轮检视——首轮检出的流式精确字节截断与 `gzip`/双格式 `deflate` 解压上限、单仓总耗时硬上限及行内 Markdown/HTML/KaTeX 转义均完整保留;第二轮检出 3 项 P2(APScheduler `CronTrigger` 数字 `1` 为周二改用 `mon`、关闭 `follow_redirects` 逐跳发请求前预检 HTTPS 443 白名单保证禁止目标零触达、拒绝 `gzip, gzip` 等多重压缩编码防回退 `aiter_bytes` 全量解压),全部接受并补齐真实触发日期、零触达与双重压缩炸弹 `tracemalloc` 单测及反向变异。详见[方案](archive/issue-356-trending-picks-polish.md) §6。
 
 ## issue #72 生成流程第二批:外壳、泳道页与 GitHub Trending 精读(PR #355,分支 `feat/issue-72-generation-flows`,开发版 3.70.5-alpha)
 

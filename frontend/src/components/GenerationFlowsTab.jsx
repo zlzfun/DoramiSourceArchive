@@ -5,6 +5,8 @@ import { usePolling } from '../hooks/usePolling';
 import {
   LAST_MARK_LABEL,
   countdown,
+  dotClass,
+  dotsTitle,
   lastMark,
   localDate,
   outputLine,
@@ -188,9 +190,9 @@ export default function GenerationFlowsTab({ showToast, collectorEnabled = false
                     <div className="gf-cell">
                       <div className={`gf-main${tone ? ` is-${tone}` : ''}`}>{line}</div>
                       <div className="gf-sub">
-                        <span className="tt-dots" title="近 7 日结果">
+                        <span className="tt-dots" title={dotsTitle(flow)}>
                           {flow.recent_days.map((day) => (
-                            <i key={day.date} className={day.produced ? 'ok' : (failedToday && day.date === today ? 'bad' : '')} />
+                            <i key={day.date} className={dotClass(day, { failedToday, today })} />
                           ))}
                         </span>
                         <span className="run-obj-sub">{flow.total} 期</span>

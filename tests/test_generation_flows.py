@@ -73,18 +73,25 @@ def test_registry_invariants(tmp_path):
 def test_describe_a_flow_that_never_ran(tmp_path):
     sink = _sink(tmp_path)
     with Session(sink.engine) as session:
-        for flow, enabled in ((BRIEF, False), (PICKS, False)):
+        for flow, enabled, cadence in ((BRIEF, False, "daily"), (PICKS, False, "weekly")):
             row = gf.describe(session, flow, today=TODAY)
-            assert (row["id"], row["name"], row["source_id"]) == (flow.id, flow.name, flow.source_id)
+            assert (row["id"], row["name"], row["source_id"], row["cadence"]) == (flow.id, flow.name, flow.source_id, cadence)
             assert row["enabled"] is enabled and row["cron"] == flow.default_cron == row["default_cron"]
             assert row["last_run"] is None and row["latest"] is None and row["total"] == 0
             assert row["running"] is False and row["next_run_at"] is None
-            assert [day["date"] for day in row["recent_days"]] == [f"2026-11-{d}" for d in range(21, 28)]
+            assert [day["current"] for day in row["recent_days"]] == [False] * 6 + [True]
             assert not any(day["produced"] for day in row["recent_days"])
             assert [knob["field"] for knob in row["knobs"]] == [knob.field for knob in flow.knobs]
             assert row["phases"] == list(flow.phases)
-        assert gf.describe(session, BRIEF, today=TODAY)["input"] == {"label": "全部来源", "sub": "", "warn": ""}
-        assert gf.describe(session, PICKS, today=TODAY)["input"] == {"label": "GitHub Trending 日榜", "sub": "", "warn": ""}
+        brief_row = gf.describe(session, BRIEF, today=TODAY)
+        picks_row = gf.describe(session, PICKS, today=TODAY)
+        assert [day["date"] for day in brief_row["recent_days"]] == [f"2026-11-{d}" for d in range(21, 28)]
+        # TODAY = 2026-11-27(周五,当周周一是 11-23):周更流程按近 7 个自然周(周一日期)出桶
+        assert [day["date"] for day in picks_row["recent_days"]] == [
+            "2026-10-12", "2026-10-19", "2026-10-26", "2026-11-02", "2026-11-09", "2026-11-16", "2026-11-23",
+        ]
+        assert brief_row["input"] == {"label": "全部来源", "sub": "", "warn": ""}
+        assert picks_row["input"] == {"label": "GitHub Trending 周榜", "sub": "", "warn": ""}
 
 
 def test_describe_reports_latest_period_recent_days_and_total(tmp_path):
@@ -92,6 +99,7 @@ def test_describe_reports_latest_period_recent_days_and_total(tmp_path):
     with Session(sink.engine) as session:
         for day, count in (("2026-11-20", 9), ("2026-11-25", 18), ("2026-11-27", 33)):
             _period(session, BRIEF, day, extensions={"articles_count": count, "llm_model": "deepseek-chat"})
+        _period(session, PICKS, "2026-11-10", extensions={"picks_count": 5, "repo_count": 20}, fetched="2026-11-10T09:30:02")
         _period(session, PICKS, "2026-11-26", extensions={"picks_count": 6, "repo_count": 25}, fetched="2026-11-26T09:30:02")
         session.commit()
 
@@ -105,7 +113,8 @@ def test_describe_reports_latest_period_recent_days_and_total(tmp_path):
 
         picks = gf.describe(session, PICKS, today=TODAY)
         assert picks["latest"]["summary"] == picks["latest"]["meta"] == "选 6 个 · 榜单 25 个"
-        assert [day["produced"] for day in picks["recent_days"]] == [False] * 5 + [True, False]
+        # 11-10 落在 11-09 周(第 5 桶),11-26 落在当周 11-23 周(第 7 桶):周五看时当周圆点仍保持已产出
+        assert [day["produced"] for day in picks["recent_days"]] == [False, False, False, False, True, False, True]
 
 
 def test_period_summary_tolerates_missing_fields():
@@ -146,10 +155,10 @@ def test_form_rows_are_declared_by_the_flow_and_carry_the_saved_values(tmp_path)
 
         form = gf.describe(session, PICKS, today=TODAY)["form"]
         assert [(row["type"], row["label"]) for row in form] == [
-            ("source_link", "取材"), ("cron", "定时"), ("number", "挑选个数"), ("toggle", "只看 AI 相关"),
+            ("external_link", "取材"), ("cron", "定时"), ("number", "挑选个数"), ("toggle", "只看 AI 相关"),
         ]
-        assert (form[0]["source_id"], form[0]["text"]) == (trending_picks.INPUT_SOURCE_ID, trending_picks.INPUT_SOURCE_NAME)
-        assert "value" not in form[0]                       # 取材入口只是一个去源管理的链接,没有可改的值
+        assert (form[0]["url"], form[0]["text"]) == (trending_picks.WEEKLY_TRENDING_URL, trending_picks.INPUT_SOURCE_NAME)
+        assert "value" not in form[0]                       # 取材入口只是外部周榜页面链接,没有可改的值
         assert (form[2]["value"], form[3]["value"]) == (4, False)
 
         # 没存过的旋钮给缺省值,不给 None(前端的输入框直接拿去显示)
@@ -212,18 +221,27 @@ def test_last_run_is_normalised_and_a_skip_reason_surfaces_in_the_input_cell(tmp
         assert gf.describe(session, PICKS, today=TODAY)["last_run"] == {"status": "failed", "reason": "上游 502", "ended_at": "", "report_date": ""}
 
 
-def test_input_summary_follows_the_source_scope_and_the_latest_ranking(tmp_path):
+def test_input_summary_follows_the_source_scope_and_the_last_weekly_fetch(tmp_path):
     sink = _sink(tmp_path)
     with Session(sink.engine) as session:
         daily_brief.write_source_scope(session, ["rss_a", "rss_b"])
         assert gf.describe(session, BRIEF, today=TODAY)["input"] == {"label": "自定名单", "sub": "2 个来源", "warn": ""}
-        session.add(ArticleRecord(
-            id="github_trending_daily_20261126", title="日榜", content_type="github_trending",
-            source_id="github_trending_daily", source_url="", publish_date="2026-11-26T23:10:00+00:00",
-            fetched_date="2026-11-27T07:10:05", has_content=True, content="x", extensions_json="{}",
-        ))
-        session.commit()
-        assert gf.describe(session, PICKS, today=TODAY)["input"]["sub"] == "11-27 07:10"
+
+        daily_brief.set_setting(session, trending_picks.KEY_LAST_FETCHED_AT, "2026-11-24T09:30:05")
+        assert gf.describe(session, PICKS, today=TODAY)["input"] == {
+            "label": "GitHub Trending 周榜", "sub": "11-24 09:30", "warn": "",
+        }
+        # 同周定时再次触发记跳过时,泳道「取材」格透出跳过原因;失败则保留上次周榜抓取时刻
+        daily_brief.set_json_setting(session, trending_picks.KEY_LAST_RUN, {
+            "status": "skipped", "reason": trending_picks.SKIP_WEEK_EXISTS,
+        })
+        assert gf.describe(session, PICKS, today=TODAY)["input"]["warn"] == trending_picks.SKIP_WEEK_EXISTS
+        daily_brief.set_json_setting(session, trending_picks.KEY_LAST_RUN, {
+            "status": "failed", "error_message": "LLM 超时",
+        })
+        assert gf.describe(session, PICKS, today=TODAY)["input"] == {
+            "label": "GitHub Trending 周榜", "sub": "11-24 09:30", "warn": "",
+        }
 
 
 def test_progress_is_normalised_to_a_phase_index(monkeypatch):

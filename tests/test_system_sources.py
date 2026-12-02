@@ -60,10 +60,10 @@ def _seed(engine, article_id, source_id, fetched_date="2026-06-05T00:00:00", *, 
 def test_repo_catalog_lists_the_two_system_sources_and_the_brief_meta_is_unchanged():
     assert source_catalog.system_source_ids() == frozenset({BRIEF, PICKS})
     assert source_catalog.system_content_types() == frozenset({"daily_brief", "trending_picks"})
-    # 精读:目录里登记的展示元数据;条目默认不送入库分析(对站内已有内容的二次加工)
+    # 本周精选:目录里登记的展示元数据;条目默认不送入库分析(平台自产精选汇总,不回流)
     assert source_catalog.system_source_meta(PICKS) == {
-        "name": "GitHub Trending 精读", "icon": "📈",
-        "desc": "从当天的 GitHub Trending 日榜里挑出值得看的仓库，各配一句中文说明与理由。",
+        "name": "GitHub 本周精选", "icon": "📈",
+        "desc": "每周从 GitHub Trending 周榜挑选值得了解的开源项目，结合仓库说明提炼具体技术细节。",
         "content_type": "trending_picks", "source_owner": "dorami",
     }
     assert source_catalog.system_source_analysis_default(PICKS) is False
