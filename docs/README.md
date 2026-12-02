@@ -96,7 +96,7 @@
 - ☐ [plans/issue-262-source-model-refactor.md](./plans/issue-262-source-model-refactor.md) — **源模型重构:源 / 采集绑定 / 抓取器三层分离(issue #262 配套,E1–E7 已拍板,R0 / R1b / R1c / R4 最小闭环已随 PR #270 落地、v3.68.0 发布;R1a 余项 2026-11-24 实现(PR #335);R2 首块(预设源身份搬进目录文件)2026-11-24 实现(PR #337);R2 第二块(白名单 / 墓碑 / 合集 / 默认订阅收进目录文件)2026-11-24 实现(PR #338);R2 余下部分 / R3 未开工)**:69 个抓取器类反射分档(A 30 / B 15 / C 17)、目录文件(只在外网对账)、内网声明能力 + 外网按请求投影、卡片 = 资格 + 展示状态、94 处源表读写按语义审计、R0–R4 分步与部署顺序;已过 Codex R1 检视。
 - ☐ [plans/issue-82-node-watchdog-layer1.md](./plans/issue-82-node-watchdog-layer1.md) — **节点看护第一层:抓取失败判定升级(issue #82)**:R2 稿已拍板,PR-0 已修调度重载 bug,PR-A / B / C(产出轴 `yield_status`、收据先行、看护页)未动工;生产回放校准结论在此。
 - ☐ [plans/issue-97-podcast-cost-and-scoring.md](./plans/issue-97-podcast-cost-and-scoring.md) — **Podcast 成本门控与评分标定(issue #97)**:P0 门控已上线;P1 六组 32 输入黄金集与提示词调整未启动。
-- ☐ [plans/issue-132-intelligent-butler.md](./plans/issue-132-intelligent-butler.md) — **智能管家(issue #132,Clowder AI,R1 设计稿)**:Mac mini 常驻 agent、运行日报 / 主动预警 / 投递回执 / 反馈归并 / 自愈;排队中,未部署。
+- ☐ [plans/issue-132-intelligent-butler.md](./plans/issue-132-intelligent-butler.md) — **内容助手(issue #132,R2,2026-11-09 重定范围)**:弃用 Clowder AI;首期为竞品日报对照／漏报归因与 Grokbot 推文补充,复用 #262 收录接口,工具可替换;真实任务与周期运行待验收,R1 已归档。
 - ☐ [plans/issue-210-docs-tidy.md](./plans/issue-210-docs-tidy.md) — **文档整理波(issue #210)**:盘点数字、三层分发模型、CLAUDE.md 节级去向、逐文件与记忆逐条裁决、拍板 D1–D10、执行清单(文中路径为迁移前)。
 
 ## design/ —— 设计样页(◇ 参考;索引 [design/README.md](./design/README.md))

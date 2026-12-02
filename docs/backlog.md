@@ -132,9 +132,9 @@
 
 ## 排队中(用户拍板、未动工)
 
-- ☐ **issue #132 智能管家**(2026-09-24 用户确定 Clowder AI;[R1 设计方案](./plans/issue-132-intelligent-butler.md)):
-  Mac mini 常驻专职 agent;Dorami 现有 API / 日志 / 只读聚合 + 云监控 / X 余额直连;接入与日常运行不改 Dorami 后端。
-  首期 = 宿主与渠道接通 + 可核对日报 / 预警 / 投递及外部失联兜底;后续反馈归并 → beta 自愈 → 小 bug 修复 / 独立复核 / PR。已完成设计稿,尚未安装部署。
+- ☐ **issue #132 内容助手**(2026-11-09 用户弃用 Clowder AI;[R2 方案](./plans/issue-132-intelligent-butler.md)):
+  首期改为周期性竞品日报对照(先接 AIHOT,按事件判遗漏、定位范围／源／管线原因)与 Grokbot 获取的 AI 推文补充(复用 #262 收录接口,送件方与原作者分开)。Codex / DeepSeek Harness / Grokbot 等工具可替换,Mac mini 宿主建设不再前置。
+  R2 已重写,真实日报／推文样本和周期运行未验收;待补其他竞品、Grokbot 交付方式、目标环境与周期。旧版资源告警／心跳／多渠道／自愈／自动修复移出首期。推文试推等含 #341(引用帖 / 原帖 / 配图)与 #344(推送绑定)的版本上线外网;Grokbot 令牌按原作者逐个绑定 / 自行登记还是用一个合集源,拿到样本后定。线程 / 回复、订阅视图自动展示等只在真实样本暴露需求后评估。[R1 历史稿](./archive/issue-132-intelligent-butler-r1.md)。
 - ☐ **issue #94 文章全局搜索**(2026-09-21 立项,复用旧 issue;worktree `feat/issue-94-global-search` 自 3b6e4b9):一稿样页 `dorami-search-scope-quiet.html`(未入库)与七条拍板项
   (推荐二段「当前 | 全站」、不跨容器、后端零改动——`GET /api/articles?search=` 对读者会话传 `subscribed_scope=off` 已能取全站,缺口只在前端三处入口 `useReaderState.buildListFilters`)**待用户逐条拍板后再实现**。
 - ☐ **issue #82 节点看护机制**(三层:判定升级 → 异常通知 → 自主自愈):第一层方案 `docs/plans/issue-82-node-watchdog-layer1.md` R2 稿
