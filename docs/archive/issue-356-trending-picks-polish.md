@@ -1,8 +1,9 @@
 # GitHub 本周精选(原 GitHub Trending 精读)体验与口径重构(issue #356)
 
-> 状态:进行中(2026-12-01 立项并实现首轮打磨;同日用户目检首轮样稿后拍板改名周刊、直抓周榜、拟动态标题与去 AI 腔成段,完成第二轮实现与真实周榜复测)
-> 实现方:Antigravity(Gemini 4 Carbon);检视方:Codex(`gpt-6-astra`,只读)。分支:`feat/issue-356-trending-picks-polish`。
-> 关联:[issue #356](https://github.com/zlzfun/DoramiSourceArchive/issues/356);前序基线 [issue #72 归档方案](../archive/issue-72-generation-flows.md)、架构说明 [`analysis-and-briefs.md`](../architecture/analysis-and-briefs.md)。
+> **归档于 2026-12-02(issue #356,开发版 3.70.5-alpha)**:现状以 `docs/architecture/analysis-and-briefs.md`、`src/services/trending_picks.py`、`src/services/generation_flows.py` 与 `tests/test_trending_picks.py` 为准,文中过程与数据为当时记录。
+> 状态:已落地待发布(2026-12-01 立项并完成两轮实现、真实周榜 + 本地 DeepSeek 复测与 Codex 两轮检视闭环;2026-12-02 用户本地沙箱目检放行:「我看了，符合我的预期；我觉得没什么问题。」)。无迁移,同步流字段不变。
+> 实现方:Antigravity(Gemini 4 Carbon);检视方:Codex(`gpt-6-astra`,只读,两轮首检 + 限定复检全部通过)。分支:`feat/issue-356-trending-picks-polish`。
+> 关联:[issue #356](https://github.com/zlzfun/DoramiSourceArchive/issues/356);前序基线 [issue #72 归档方案](./issue-72-generation-flows.md)、架构说明 [`analysis-and-briefs.md`](../architecture/analysis-and-briefs.md)。
 
 ## 1. 背景与两轮验收发现
 
@@ -79,4 +80,6 @@
 |---|---|---|---|
 | 1 | P2 | `DEFAULT_CRON = "30 9 * * 1"` 经 `services/cron_expr.py` 传入 APScheduler `CronTrigger(day_of_week="1")` 时,`1` 表示**周二**而非周一(0=mon, 1=tue),单测只断言字符串未校下次触发日期 | **接受**。改为无歧义的 `"30 9 * * mon"`,并在 `test_config_defaults_and_validation` 中新增经 `parse_cron_expr` 计算 `get_next_fire_time` 落在周一 09:30(`weekday() == 0`)的真实触发断言及反向变异 |
 | 2 | P2 | `httpx.AsyncClient(follow_redirects=True)` 会在发出重定向请求之后才检查最终 `resp.url.host`,若上游返回 `302 Location: http://127.0.0.1:8088/private` 则内网/本机地址已收到请求 | **接受**。客户端与请求级一律 `follow_redirects=False`,抽共用 `_stream_allowed_get` 在每一跳发请求前用 `_is_allowed_github_url` 预检 `https` 协议、白名单域名与默认 443 端口;补 `forbidden_hits == []`(禁止目标零请求触达)断言及反向变异 |
-| 3 | P2 | `_read_bounded_bytes` 遇到多重压缩头(如 `Content-Encoding: gzip, gzip`)或非列举编码会落回 `response.aiter_bytes()` 触发 HTTPX 同步全量解压(113B 双重 gzip 可分配 ~25 MB) | **接受**。解析全部 `Content-Encoding` 头分段,凡多层编码或不在 `{"", "identity", "gzip", "x-gzip", "deflate"}` 内一律在读取前直接抛错拒绝,全程移除 `aiter_bytes()` 调用、统一走 `aiter_raw`;补双重 gzip 炸弹 `tracemalloc` 峰值与零读取断言及反向变异 |
+| 3 | P2 | `_read_bounded_bytes` 遇到多重压缩头(如 `Content-Encoding: gzip, gzip`)或非列举编码会落回 `response.aiter_bytes()` 触发 HTTPX 同步全量解压(113B 双重 gzip 可分配 ~25 MB) | **接受**。解析全部 `Content-Encoding` 头分段,凡多层编码或不在 `{"", "identity", "gzip", "x-gzip", "deflate"}` 内一律在读取前直接抛错拒绝,全程移除 `aiter_bytes()` 调用、统一走 `_iter_raw_chunks` + 受限 `zlib.decompressobj`;补双重 gzip 炸弹 `tracemalloc` 峰值与零读取断言及反向变异 |
+
+- **限定范围复检(`dd114213`,2026-12-01)**:Codex 逐项复核上述 3 条 P2 修复并用内存探针独立验证实际触发日期(`2026-11-30 09:30` 周一)、禁止重定向目标零触达及双重压缩零读取,给出**限定范围复检通过**结论。

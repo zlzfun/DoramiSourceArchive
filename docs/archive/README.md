@@ -5,8 +5,9 @@
 > `docs/frontend/conventions.md` / `docs/sources/curation_policy.md` 等活跃文档。
 > 按「故事」分组索引;文内常含 ☐/☑ 进度符,均为当时状态。
 
-## 生成流程:公共日报成为多个流程之一(2026-11,issue #72)
+## 生成流程:公共日报成为多个流程之一(2026-11–12,issue #72 / #356)
 
+- [issue-356-trending-picks-polish.md](./issue-356-trending-picks-polish.md) — 原「GitHub Trending 精读」补充验收与用户目检后的周刊化重构:改名「GitHub 本周精选」并拟当期动态焦点标题、默认每周一 `30 9 * * mon` 直接实时抓取 GitHub Trending 周榜并按 ISO 周次幂等(解除对观察期日榜任务的依赖)、首屏 README 并发补抓、移除「为什么值得看」与 AI 套话的单段平实技术说明、泳道 `cadence=weekly` 近 7 周圆点自适应与外链入口(§1–§5),以及 Codex 两轮检视闭环(§6)。
 - [issue-72-generation-flows.md](./issue-72-generation-flows.md) — 管理台「AI 日报」改成「生成流程」,第一个新流程是 GitHub Trending 精读:与 issue 正文的对账(§3)、概念(§4)、第一批——系统源从一个变成名单与「不回流」(§5)、第二批——外壳认的东西、端点、调度与存储、日报怎么接进来、精读、界面(§6)、部署顺序与混版本(打开精读之前内网先升级;§7)、拍板的十二项(§10)、不做(并行流程的画法、运行历史表、日报在接了上游的节点上重写同步来的一期;§11)、两批的检视往返(§13)、实施记录与跨版本实测结果表(§14)。样页在 [`design/issue-72-product-registry/`](../design/issue-72-product-registry/README.md)。
 
 ## 推送绑定:登记过的推送是源的一种获取方式(2026-11,issue #344)

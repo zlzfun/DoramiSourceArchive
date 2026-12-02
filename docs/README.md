@@ -84,7 +84,6 @@
 
 ## plans/ —— 活跃方案(☐ 进行中 / 排队中;落地后归档)
 
-- ☐ [plans/issue-356-trending-picks-polish.md](./plans/issue-356-trending-picks-polish.md) — **GitHub 本周精选(原 GitHub Trending 精读)体验与口径重构(issue #356)**:改名周刊并每周直抓 GitHub Trending 周榜、首屏 README 并发补抓、当期动态焦点标题、去 AI 腔单段技术说明与泳道「近 7 周」圆点自适应。
 - ☐ [plans/issue-298-interest-governance.md](./plans/issue-298-interest-governance.md) — 候选治理、私有条件／话题匹配、审核通知与早报价值优先；持续验证已停止，当前为存量修复与提交整理，工程回归和语义质量分列。
 - ☐ [#313 公共日报跨天去重](plans/issue-313-cross-day-dedup.md) — 逐批取证、双侧事实与盲测验收门槛。
 
