@@ -144,7 +144,13 @@ def test_nginx_forwards_upstream_proto_instead_of_overwriting_it():
     assert "default $http_x_forwarded_proto;" in map_block
     assert '""' in map_block and "$scheme;" in map_block
 
-    for header in ("location /api/ {", "location /mcp {"):
+    for header in (
+        "location = /api/reader/ai/translation-jobs/events {",
+        "location ^~ /api/archive/v2/media/ {",
+        "location ^~ /api/archive/v2/podcast-audio/ {",
+        "location /api/ {",
+        "location /mcp {",
+    ):
         block = _location_block(config, header)
         assert "proxy_set_header X-Forwarded-Proto $dorami_forwarded_proto;" in block, header
         # 反面:写死 $scheme 或 $http_x_forwarded_proto 都满足不了「透传 + 回落」两半

@@ -13,6 +13,7 @@
 
 ## 年表(一行一波;自 `CLAUDE.md` 迁入 2026-10-21,**新波次在此加一行**,L0 不再逐波改)
 
+- **外网跨境接入加速 · 第一批传输压缩与长缓存(issue #358 Wave P0,2026-12-09,开发版 3.70.6-alpha)**:现网分段实测定位外网小带宽瓶颈(物理直连 RTT 仅 73–125ms,但公网出向四流聚合吞吐封顶约 141 KB/s,且宿主默认仅压 `text/html`,555KB 主 CSS、202KB 字体声明表、全部 JS 与 JSON 均明文裸传,`/assets/` 无缓存头)。本批在 `vite build` 落盘阶段为可压缩静态文本生成同名同时间戳 `.gz` 旁文件(保留原文件供裸机 `dist.sha256` 校验),容器 `docker/nginx.conf` 与裸机 `deploy.sh`(按 `nginx -V` 模块能力)启用 `gzip_static` + 动态文本/JSON `gzip`,宿主边缘模板 `docker/edge-nginx.conf.example` 开启 `http2 on;` 并显式 `gzip off;` 防双压;翻译进度 SSE 与 `/mcp` 逐跳显式 `gzip off; proxy_buffering off;`,Archive Sync 媒体与播客音频导出流(`/api/archive/v2/media/`、`/api/archive/v2/podcast-audio/`)显式 `gzip off;` 保护接收端 `Content-Length` 原始长度校验;`/assets/` 补 `expires 1y; try_files $uri =404;` 保住父级安全头。冷启动进入阅读器的静态传输预算由约 1.64 MB 降至约 441 KB,复访静态传输归零。详见下文「issue #358」与[活跃方案](plans/issue-358-cross-border-acceleration.md)。
 - **GitHub 本周精选:周刊化重构与去 AI 腔打磨(issue #356,2026-12-02 用户目检放行、方案归档,开发版 3.70.5-alpha)**:对 #72 的 `trending_picks` 做真实数据 + 本地 DeepSeek 补充验收并经用户沙箱目检二次拍板——栏目与系统源 `dorami_trending_picks` 展示名改为「GitHub 本周精选」(内部 id 不变),默认改为每周一 `30 9 * * mon` 运行并直接实时抓取 `https://github.com/trending?since=weekly` 周榜(开箱自足,解除对观察期日榜采集任务的依赖),按北京时间 ISO 周次 `trending_picks_YYYY-Www` 幂等(同周定时跳过、手动就地覆盖);读榜阶段并发补抓候选仓库首屏 README 摘录(24 KiB 流式读取 + `github.com` 兜底,清洗为 ≤ 650 字纯文本,异常静默回退);同次模型调用产出当期动态焦点标题(带确定性兜底)与 80–110 字平实技术说明(移除生硬的「为什么值得看」小标题,禁复读星数/语言与 AI 套话),成稿为带序号 H4 卡片(`+N this week`)+「榜单其余」单行速览;管理面泳道按 `cadence` 支持「近 7 周结果」圆点,抽屉取材行提供周榜外链。无迁移、不动同步流字段。详见下文「issue #356」与[归档方案](archive/issue-356-trending-picks-polish.md)。
 - **生成流程第二批:外壳、泳道页与 GitHub Trending 精读(issue #72 第二个 PR,PR #355,2026-11-28,开发版 3.70.5-alpha,issue 关闭、方案归档)**:公共日报不再是唯一的专属页面。管理台的「AI 日报」页签改名「生成流程」(导轨短名「生成」,地址仍是 `#/brief`):一行一个流程,列头是 取材 → 加工 → 产出 | 定时 | 生成,行上只有开关与立即生成;点一行从右侧打开抽屉,里面是「配置」(取材、定时、旋钮、游标,一并保存)与「往期」(展开读正文、删除)。后端加了一层外壳(`services/generation_flows.py`、`/api/generation-flows` 五个端点):登记、开关、cron、手动触发、进度、上次结果、往期;日报是薄适配,它的配置键、job id 与 `/api/daily-brief/*` 原样保留。第一个新流程「GitHub Trending 精读」:取最新一条还没写过精读的日榜,辅助模型挑几个仓库各写一句说明与理由,正文由代码渲染,写进系统源 `dorami_trending_picks`;缺省关,不送入库分析,有了第一期才出现在读者目录里。源管理里系统源的获取方式写「生成」。**打开精读之前**:内网先升到含本功能的版本;确认 GitHub Trending 日榜每天在采。
 - **生成流程第一批:系统源从一个变成名单(issue #72 第一个 PR,PR #354,2026-11-27,开发版 3.70.5-alpha,纯后端,行为不变)**:公共日报是平台里唯一一个「把站内已有内容加工成一份新内容」的东西,代码里二十多处只认它一个 id。#72 要让它成为多个**生成流程**之一(第一个新流程是 GitHub Trending 精读),这一批先把地基换掉:系统源的名单 = 策展源目录的 `[[system]]`,「系统源的条目不回流」(不进公共日报候选、个人早报、榜单、兴趣与 Taxonomy 的取证、话题热度的来源计数,推送不能往里写)各处改成问 `source_catalog.system_source_ids()`,不认 `dorami_` 前缀;启动对账给每个系统源各建一行;日报的图标与简介从代码常量搬进 `system.toml`。名单里现在仍只有日报,线上行为不变。同一个 PR 带进了样页(`docs/design/issue-72-product-registry/`,五轮比较后定的泳道 + 右侧抽屉)与[方案](archive/issue-72-generation-flows.md)。第二批(外壳 + 泳道页 + 精读)未动工。
@@ -1668,3 +1669,14 @@ GitHub Codex 指出追加分页遇到过期 token、首页重载成功后 loadin
 用户目检续改：兴趣标签与正式标签合并为同一个标签容器，移除独立分块和分隔线，复用 `reader-tag-chip is-actionable` 的字体、颜色、间距及交互样式；移动详情同步合并。
 
 最终目检口径（2026-11-26）：按用户新截图恢复两个带名称的独立分块“文章标签”和“我的兴趣点”，兴趣项去掉前缀、沿用正式标签样式，点击仍只展示对应依据。桌面与窄屏同步调整。
+
+
+## issue #358：外网跨境接入加速 · Wave P0 传输压缩、长缓存与流式透传（2026-12-09）
+
+在不增加新服务器与付费 CDN 的约束下，通过大陆客户端双路径分段实测确定瓶颈优先级：物理网卡直连新加坡外网节点的晚高峰 ICMP RTT 仅 72.8–141.9ms（冷连接 `/` TTFB 249ms、复用连接 `/api/auth/session` 125ms），但 ECS 公网出口四流并发聚合吞吐封顶约 141.2 KB/s（约 1 Mbps），且宿主默认 Nginx 仅压缩 `text/html`，主样式表（555 KB）、中文字体声明表（202 KB）、全部 JS chunk 与 API JSON 均以明文传输，`/assets/*` 缺少缓存头；客户端开启 Fake-IP TUN 代理且未排除域名时还会额外引入约 6.25s TLS 握手阻塞。
+
+经与 Codex（`gpt-6.2-astra` `xhigh`）两轮方案评审收敛，Wave P0 落地构建与传输层止血：
+1. `frontend/pwa/precompress.mjs` 挂入 `vite build` 的 `closeBundle`，为 ≥256B 且压缩更小的静态文本生成同名同时间戳 `.gz` 旁文件，完整保留原文件供裸机 `dist.sha256` 与 identity 探针核验；
+2. 容器 `docker/nginx.conf` 开启 `gzip_static on` 与动态文本/JSON `gzip on`，裸机 `deploy.sh` 按 `nginx -V` 编译模块条件启用 `gzip_static` 与对应版本的 TLS `HTTP/2`，宿主边缘模板 `docker/edge-nginx.conf.example` 开启 `http2 on` 并显式 `gzip off` 防止双层重复压缩；
+3. 容器、宿主边缘与裸机三处统一对翻译进度 SSE（`/api/reader/ai/translation-jobs/events`）及 `/mcp` 显式 `gzip off; proxy_buffering off;`，并对 Archive Sync 媒体与音频流（`/api/archive/v2/media/`、`/api/archive/v2/podcast-audio/`）显式 `gzip off;`，防止 SVG 等可压缩媒体改变响应长度导致 `remote_sync.py` 的 `Content-Length` 原始长度核对失败；
+4. `/assets/` 新增 `expires 1y; try_files $uri =404;`（不用 `add_header` 以保留父级安全响应头继承），运维手册补充边缘 HTTP/2 与客户端代理分流排查说明。详见[方案](plans/issue-358-cross-border-acceleration.md)。

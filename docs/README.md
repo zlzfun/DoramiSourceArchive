@@ -84,6 +84,7 @@
 
 ## plans/ —— 活跃方案(☐ 进行中 / 排队中;落地后归档)
 
+- ☐ [plans/issue-358-cross-border-acceleration.md](./plans/issue-358-cross-border-acceleration.md) — **外网跨境与小带宽接入加速(issue #358)**:1Mbps 出口限速实测归因与三波方案(P0 静态预压缩 / 动态 JSON 压缩 / `/assets/` 长缓存 / 双跳流式与同步流透传;P1 前端请求去重、字体表重排与按需分包;P2 有界 WebP 阅读派生图与详情 SQLite 线程化)。
 - ☐ [plans/issue-298-interest-governance.md](./plans/issue-298-interest-governance.md) — 候选治理、私有条件／话题匹配、审核通知与早报价值优先；持续验证已停止，当前为存量修复与提交整理，工程回归和语义质量分列。
 - ☐ [#313 公共日报跨天去重](plans/issue-313-cross-day-dedup.md) — 逐批取证、双侧事实与盲测验收门槛。
 

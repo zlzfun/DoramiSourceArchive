@@ -1479,6 +1479,17 @@ bm_build_dist() {  # release_dir txn_id  → BM_DIST_DIR
         local host_dist="$NGINX_RELEASES_DIR/$2"
         ${SUDO:-} mkdir -p "$host_dist" || bm_fail "$BM_RC_STEP" "建 $host_dist 失败"
         ${SUDO:-} cp -R "$release/dist/." "$host_dist/" || bm_fail "$BM_RC_STEP" "复制 dist 到 $host_dist 失败"
+        # 只同步修改时间(GNU/BSD 通用)而不改写 sudo 归属的 UID/GID,保证原件与 .gz 的 Last-Modified 一致
+        ${SUDO:-} python3 - "$release/dist" "$host_dist" <<'PY' || bm_fail "$BM_RC_STEP" "同步宿主 dist 时间戳失败"
+import os, sys
+src_root, dst_root = sys.argv[1], sys.argv[2]
+for cur, _, files in os.walk(src_root):
+    rel = os.path.relpath(cur, src_root)
+    dst_dir = dst_root if rel == "." else os.path.join(dst_root, rel)
+    for name in files:
+        st = os.stat(os.path.join(cur, name))
+        os.utime(os.path.join(dst_dir, name), (st.st_atime, st.st_mtime))
+PY
         ${SUDO:-} chmod -R o+rX "$host_dist" || true
         bm_verify_sha256 "$host_dist" "$release/dist.sha256" || bm_fail "$BM_RC_STEP" "宿主目录 dist 与 dist.sha256 不符"
         BM_DIST_DIR="$host_dist"

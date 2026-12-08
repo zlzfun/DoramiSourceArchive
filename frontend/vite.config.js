@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react'
 import { readFileSync } from 'node:fs'
 import process from 'node:process'
 import { pwaBuild } from './pwa/build.mjs'
+import { gzipStaticBuild } from './pwa/precompress.mjs'
 
 const appConfig = JSON.parse(readFileSync(new URL('./app.config.json', import.meta.url), 'utf-8'))
 const allowedHosts = (process.env.DORAMI_VITE_ALLOWED_HOSTS || '')
@@ -12,7 +13,7 @@ const allowedHosts = (process.env.DORAMI_VITE_ALLOWED_HOSTS || '')
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react(), pwaBuild()],
+  plugins: [react(), pwaBuild(), gzipStaticBuild()],
   build: {
     rolldownOptions: {
       output: {

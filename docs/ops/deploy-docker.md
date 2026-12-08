@@ -145,10 +145,10 @@ cat /root/prod_known_hosts.txt                                           # 相�
 ## HTTPS
 
 容器只做 HTTP,TLS 终止放外层,三选一:
-1. 宿主继续跑一个带证书的 Nginx 全站反代到容器(`DORAMI_HTTP_LISTEN=127.0.0.1:8080` 起栈,宿主 443 → `proxy_pass http://127.0.0.1:8080`;生产即此形态,**模板见 [`docker/edge-nginx.conf.example`](../../docker/edge-nginx.conf.example)**);
+1. 宿主继续跑一个带证书的 Nginx 全站反代到容器(`DORAMI_HTTP_LISTEN=127.0.0.1:8080` 起栈,宿主 443 → `proxy_pass http://127.0.0.1:8080`;生产即此形态,**模板见 [`docker/edge-nginx.conf.example`](../../docker/edge-nginx.conf.example)**——开启 `http2 on;`,显式 `gzip off;` 把静态 `gzip_static` 与动态 JSON 压缩统一交给容器内 nginx,并对 `/api/reader/ai/translation-jobs/events` 与 `/mcp` 关闭外层代理缓冲,避免容器内消费 `X-Accel-Buffering` 后外层积压流式事件);
 2. 云厂商 LB/CDN 终止 TLS;
 3. 在 compose 里加一个 caddy 服务自动签发(将来需要再加)。
-启用 HTTPS 后记得把 ini `[auth] cookie_secure = true`(启动安全校验的生产姿态随之生效)。
+启用 HTTPS 后记得把 ini `[auth] cookie_secure = true`(启动安全校验的生产姿态随之生效)。升级既有宿主边缘配置时先看 `nginx -v` 实际版本:1.25.1+ 使用模板里的独立 `http2 on;`,更早版本(如 Ubuntu 24.04 官方源 1.24.0)**修改已有的 `listen 443 ssl default_server;` 行为 `listen 443 ssl http2 default_server;` 并删除独立的 `http2 on;` 行**(勿新增第二条 `listen 443`),随后执行 `nginx -t && nginx -s reload`,并用 `curl -sSI --http2 https://<external-domain>/` 核对协商出 `HTTP/2`。
 
 ### 代理头信任面(issue #172)
 
