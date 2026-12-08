@@ -570,6 +570,51 @@ def write_source_scope(session: Session, source_ids: Optional[List[str]]) -> Non
 # LLM 配置合并（ini 默认 ∪ KV 运行期覆盖）
 # ==========================================
 
+def apply_config_update(
+    session: Session,
+    *,
+    enabled: Optional[bool] = None,
+    cron: Optional[str] = None,
+    cursor: Optional[str] = None,
+    top_n: Optional[int] = None,
+    source_ids: Optional[List[str]] = None,
+    min_score: Optional[float] = None,
+    min_items: Optional[int] = None,
+    paper_min_content_value: Optional[float] = None,
+) -> None:
+    """校验并写入日报配置,只动给了的键(``None`` = 不改)。不合法抛 ``ValueError``,文案就是接口的 400 提示。
+
+    ``POST /api/daily-brief/config`` 与「生成流程」的外壳(``services.generation_flows``)共用;
+    先全部校验、再逐项写入,所以不会写到一半。调度由调用方重排。
+    """
+    if cron is not None and len(cron.strip().split()) != 5:
+        raise ValueError("cron 表达式必须是 5 段，例如：30 8 * * *")
+    if top_n is not None and not (TOP_N_MIN <= top_n <= TOP_N_MAX):
+        raise ValueError(f"精选条数需在 {TOP_N_MIN}–{TOP_N_MAX} 之间")
+    if min_score is not None and not (0.0 <= min_score <= 10.0):
+        raise ValueError("入选门槛需在 0–10 之间")
+    if min_items is not None and not (0 <= min_items <= TOP_N_MAX):
+        raise ValueError(f"正文保底条数需在 0–{TOP_N_MAX} 之间")
+    if paper_min_content_value is not None and not (0.0 <= paper_min_content_value <= 10.0):
+        raise ValueError("论文门槛需在 0–10 之间")
+    if enabled is not None:
+        set_setting(session, KEY_ENABLED, "true" if enabled else "false")
+    if min_score is not None:
+        set_setting(session, KEY_MIN_SCORE, f"{min_score:g}")
+    if min_items is not None:
+        set_setting(session, KEY_MIN_ITEMS, str(min_items))
+    if paper_min_content_value is not None:
+        set_setting(session, KEY_PAPER_MIN_CONTENT_VALUE, f"{paper_min_content_value:g}")
+    if cron is not None:
+        set_setting(session, KEY_CRON, cron.strip())
+    if cursor is not None:
+        set_setting(session, KEY_CURSOR, cursor.strip())
+    if top_n is not None:
+        set_setting(session, KEY_TOP_N, str(top_n))
+    if source_ids is not None:
+        write_source_scope(session, source_ids)
+
+
 def resolve_llm_config(session: Session) -> config.LLMConfig:
     """合并 ini/env 默认配置与 KV 运行期覆盖，产出有效 LLMConfig。"""
     base = config.settings.llm
@@ -577,6 +622,10 @@ def resolve_llm_config(session: Session) -> config.LLMConfig:
     return config.LLMConfig(
         timeout_seconds=base.timeout_seconds,
         map_concurrency=base.map_concurrency,
+        paid_authorized_until=base.paid_authorized_until,
+        interest_max_output_tokens=base.interest_max_output_tokens,
+        interest_model=base.interest_model,
+        interest_thinking_mode=base.interest_thinking_mode,
         **values,
     )
 
@@ -606,12 +655,15 @@ def collect_candidates(
 def _collect_candidate_batch(session, *, cursor, max_total=120, per_source_cap=DEFAULT_CANDIDATE_PER_SOURCE_CAP, source_ids=None):
     if max_total < 1 or per_source_cap < 1:
         raise ValueError("日报候选上限必须为正数")
+    from services.source_catalog import system_source_ids
     from services.user_sources import USER_SOURCE_PREFIX
 
     base = (select(ArticleRecord.id, ArticleRecord.source_id, ArticleRecord.fetched_date,
                    DailyBriefCandidateRecord.status)
         .outerjoin(DailyBriefCandidateRecord, DailyBriefCandidateRecord.article_id == ArticleRecord.id)
-        .where(ArticleRecord.source_id != DAILY_BRIEF_SOURCE_ID)
+        # 系统源的条目不回流:平台自己加工出来的东西(日报自己、其它生成流程的产出)不当日报的素材。
+        # 缺分的候选会被就地补评,所以不能指望「没有分析行」把它们挡在外面。
+        .where(ArticleRecord.source_id.notin_(sorted(system_source_ids())))
         # Episode value is not event importance. Episodes have their own read-only
         # recommendation pool, independent of this news cursor and inline scoring.
         .where(or_(ArticleRecord.content_type.is_(None), ArticleRecord.content_type != "podcast_episode"))

@@ -27,6 +27,11 @@
 两层按自己的顺序取(角色看行、形态早报与事件榜看行而事件归并看类、主体看类)。``layers`` 把两层
 原样交出去,``info_role`` / ``reader_shape`` 是这些口径的唯一写法,与 ``[sources] model`` 无关。
 把它们统一成「一律以行为准」是 full 模式的事,不在 R1a。
+
+**目录文件里的系统级条目**(R2):系统源(公共日报)、已下线源的墓碑、源合集、新账号默认订阅的缺省
+名单写在 ``src/sources/catalog/system.toml`` 与 ``collections.toml``,不再是散在各模块的常量;
+业务代码经这里的 ``tombstone_ids`` / ``builtin_name`` / ``collection_entries`` /
+``default_subscription_ids`` 读,``fetchers.catalog_files`` 只有抓取器层与本模块直接用。
 """
 
 from __future__ import annotations
@@ -38,6 +43,7 @@ from typing import Iterable, Mapping, Optional
 
 from sqlmodel import Session, select
 
+from fetchers import catalog_files   # 只依赖标准库的目录文件加载器,不会连带导入注册表
 from models.db import SourceConfigRecord
 from services.source_naming import DEFAULT_SOURCE_ROLE, _role_from_metadata
 
@@ -367,35 +373,108 @@ def podcast_catalog_source(source_id: str):
         return None
 
 
-def _builtin_view(source_id: str) -> Optional[SourceView]:
-    """没有行也没有注册表类的内建 id:公共日报、下线墓碑、播客目录常量。"""
-    if source_id == DAILY_BRIEF_SOURCE_ID:
-        from services.source_naming import SOURCE_FRIENDLY_NAMES
+# ── 目录文件里的系统级条目:系统源 / 墓碑 / 合集 / 默认订阅 ──────────────────────
 
+# 系统源产出的条目类型是代码里的事实(谁写的条目谁知道),不进目录文件。
+TRENDING_PICKS_SOURCE_ID = "dorami_trending_picks"      # 生成流程 GitHub Trending 精读(issue #72)
+_SYSTEM_CONTENT_TYPES = {DAILY_BRIEF_SOURCE_ID: "daily_brief", TRENDING_PICKS_SOURCE_ID: "trending_picks"}
+_TOMBSTONE_CONTENT_TYPES = {"social": "social_post", "podcast": "podcast_episode"}
+
+
+def system_source_ids() -> frozenset[str]:
+    """系统源:由本系统自己产出内容的源(公共日报,以及以后的其它生成流程)。
+
+    它们的条目**不回流**——平台自己加工出来的东西不再当素材:不进公共日报候选、个人早报、榜单、兴趣与
+    Taxonomy 的取证,推送也不能往里写。「是不是系统源」一律问这里,不认 ``dorami_`` 前缀、不写死某个 id。
+    日报专属的行为(问答的「日报即索引」、删最新一期回退游标等)仍按 ``DAILY_BRIEF_SOURCE_ID`` 判断。
+    """
+    return frozenset(catalog_files.loaded().system)
+
+
+def system_content_types() -> frozenset[str]:
+    """系统源产出的条目类型(``daily_brief`` / ``trending_picks`` …)。
+
+    按条目类型排除的地方(榜单的形态判定、同源判重、候选治理)用它,与 ``system_source_ids`` 是同一条规则的两种问法:
+    条目的 ``source_id`` 在名单里,或者它的类型是系统源才会写的类型。
+    """
+    return frozenset(value for value in _SYSTEM_CONTENT_TYPES.values() if value)
+
+
+def is_system_source(source_id: Optional[str]) -> bool:
+    return bool(source_id) and source_id in catalog_files.loaded().system
+
+
+def system_source_meta(source_id: Optional[str]) -> Optional[dict]:
+    """系统源在读者目录与管理面里的展示元数据(名称 / 图标 / 简介 / 条目类型 / 出品方);不是系统源返回 None。
+
+    系统源没有抓取器类,目录元数据不能从注册表来;以前是 ``api.sources.DAILY_BRIEF_SOURCE_META`` 一个常量。
+    """
+    entry = catalog_files.loaded().system.get(source_id or "")
+    if entry is None:
+        return None
+    return {
+        "name": entry.name,
+        "icon": entry.icon,
+        "desc": entry.description,
+        "content_type": _SYSTEM_CONTENT_TYPES.get(entry.id, ""),
+        "source_owner": entry.owner,
+    }
+
+
+def system_source_analysis_default(source_id: str) -> bool:
+    """这个系统源的条目默认送不送入库分析(目录条目的 ``analysis``,缺省送)。"""
+    entry = catalog_files.loaded().system.get(source_id)
+    return True if entry is None else bool(entry.analysis)
+
+
+def tombstone_ids() -> frozenset[str]:
+    """已下线的策展源:类与目录条目已删,历史归档仍在。读者目录不回流、收录通道不写入、对账建退役行。"""
+    return frozenset(catalog_files.loaded().tombstones)
+
+
+def builtin_name(source_id: str) -> str:
+    """没有抓取器类的内建 id(系统源、墓碑)在目录里登记的名称——历史文章的来源展示要可读名;
+    不是内建 id 返回空串。"""
+    files = catalog_files.loaded()
+    entry = files.system.get(source_id) or files.tombstones.get(source_id)
+    return entry.name if entry is not None else ""
+
+
+def collection_entries() -> tuple[catalog_files.CollectionEntry, ...]:
+    """源合集(目录文件里的顺序)。成员都是目录里的现役策展源,加载时已校验。"""
+    return catalog_files.loaded().collections
+
+
+def default_subscription_ids() -> tuple[str, ...]:
+    """新账号默认订阅的缺省名单(有序);运维的 KV 覆盖在 ``services.reader_defaults``。"""
+    return catalog_files.loaded().default_subscriptions
+
+
+def _builtin_view(source_id: str) -> Optional[SourceView]:
+    """没有行也没有注册表类的内建 id:系统源(公共日报等)、下线墓碑、播客目录常量。"""
+    files = catalog_files.loaded()
+    system = files.system.get(source_id)
+    if system is not None:
         return SourceView(
             source_id=source_id,
             origin=ORIGIN_SYSTEM,
-            name=SOURCE_FRIENDLY_NAMES.get(source_id, source_id),
-            shape="article",
-            content_type="daily_brief",
-            source_owner="dorami",
-            source_scope="aggregator",
-            provenance_tier="tier1_curated",
+            name=system.name,
+            shape=system.shape,
+            content_type=_SYSTEM_CONTENT_TYPES.get(source_id, ""),
+            source_owner=system.owner,
+            source_scope=system.scope,
+            provenance_tier=system.tier,
             fetcher_id="",
         )
-    try:
-        from fetchers.registry import DECOMMISSIONED_FETCHER_IDS
-        from services.source_naming import SOURCE_FRIENDLY_NAMES
-    except Exception:  # noqa: BLE001
-        DECOMMISSIONED_FETCHER_IDS, SOURCE_FRIENDLY_NAMES = frozenset(), {}
-    if source_id in DECOMMISSIONED_FETCHER_IDS:
+    tombstone = files.tombstones.get(source_id)
+    if tombstone is not None:
         return SourceView(
             source_id=source_id,
             origin=ORIGIN_CATALOG,
-            name=SOURCE_FRIENDLY_NAMES.get(source_id, source_id),
-            shape="social" if source_id.startswith("x_") else "article",
-            content_type="social_post" if source_id.startswith("x_") else "",
-            platform="x" if source_id.startswith("x_") else "",
+            name=tombstone.name,
+            shape=tombstone.shape,
+            content_type=_TOMBSTONE_CONTENT_TYPES.get(tombstone.shape, ""),
+            platform=tombstone.platform,
             retired_at="decommissioned",
             is_active=False,
         )

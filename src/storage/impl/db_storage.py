@@ -15,7 +15,7 @@ from models.db import (
     next_article_archive_revision,
 )
 from services.podcast_metadata import merge_podcast_publisher_metadata
-from services import item_url_identity, source_catalog, source_rows, sync_consumer_policy
+from services import item_url_identity, social_merge, source_catalog, source_rows, sync_consumer_policy
 from services.title_cache import extensions as title_extensions, preserve_title_receipt
 from services.collection_nodes import PODCAST_SOURCE_TYPES, is_public_podcast_source
 from services.podcast_stage_policy import PodcastStageDenied, require_stage as require_podcast_stage
@@ -33,11 +33,12 @@ def _is_placeholder_article_title(value: str) -> bool:
     return (value or "").strip().casefold() in _PLACEHOLDER_ARTICLE_TITLES
 
 
-# ``save_with_outcome`` results.  Only the first three count as "stored" for the
+# ``save_with_outcome`` results.  Only ``SAVE_STORED_OUTCOMES`` count as "stored" for the
 # fetch pipeline's saved_count / downstream queues (historic ``save() -> True``).
 SAVE_CREATED = "created"
 SAVE_CONTENT_FILLED = "content_filled"
 SAVE_METADATA_REPAIRED = "metadata_repaired"
+SAVE_STRUCTURE_FILLED = "structure_filled"
 SAVE_DUPLICATE = "duplicate"
 SAVE_REFRESHED = "refreshed"
 SAVE_ID_CONFLICT = "id_conflict"
@@ -45,7 +46,9 @@ SAVE_REJECTED_AUTHORITY = "rejected_authority"
 SAVE_REJECTED_PODCAST_SOURCE = "rejected_podcast_source"
 SAVE_REJECTED_PODCAST_STAGE = "rejected_podcast_stage"
 SAVE_REJECTED_RETIRED = "rejected_retired"
-SAVE_STORED_OUTCOMES = frozenset({SAVE_CREATED, SAVE_CONTENT_FILLED, SAVE_METADATA_REPAIRED})
+SAVE_STORED_OUTCOMES = frozenset({
+    SAVE_CREATED, SAVE_CONTENT_FILLED, SAVE_METADATA_REPAIRED, SAVE_STRUCTURE_FILLED,
+})
 SAVE_OUTCOMES = SAVE_STORED_OUTCOMES | {
     SAVE_DUPLICATE,
     SAVE_REFRESHED,
@@ -99,6 +102,8 @@ class DatabaseStorage(BaseStorage):
             ensure_podcast_qa_fts(self.engine)
         from services import title_translation
         title_translation.initialize(self.engine)
+        from services import social_translation
+        social_translation.initialize(self.engine)
         self.logger.info(f"🗄️ 关系型数据库已连接: {db_url}")
 
     def _queue_refreshed_podcast_analysis(self, article_id: str) -> None:
@@ -279,6 +284,100 @@ class DatabaseStorage(BaseStorage):
             return False
         return True
 
+    def _complete_social_post(
+        self, session: Session, existing: ArticleRecord, item: BaseContent
+    ) -> Optional[str]:
+        """同一条社交帖再次到达:把收录时不完整的条目补全(issue #341)。
+
+        推送的推文常缺引用帖、原帖或配图,而「同一条已有正文」一律按重复处理——重推补不上,抓取器随后
+        抓到的完整版也进不来,库里一直是不完整的那条。两条规则(``services/social_merge``):
+
+        - 收录条目再次被收录:只补缺的——结构逐键补,已有行没有正文时补上正文与标题,已有的一律不动;
+        - 抓取器抓到同一条收录条目:整体换成抓取版(正文、标题、发布时间、链接与社交键)。
+
+        收录来路的社交帖都先走这里、不走通用的补正文:那条路径整体替换扩展字段,会把已有的引用帖与
+        配图冲掉(检视 R1-2)。抓取入库的条目、已换成抓取版的条目不在此列。到达时间 ``fetched_date``
+        不动——补全不该让条目重新冒成新到的。正文变了就去掉与正文绑定的缓存(检视 R1-3)。
+        返回 None = 没有可补的,调用方按原有路径继续。
+        """
+
+        def keep_social_translation(merged: Dict[str, Any], current: Dict[str, Any]) -> Dict[str, Any]:
+            """正文变了要去掉与正文绑定的缓存,但推文译文认的是「需要翻译的原文」(转推看原帖全文、另加引用帖),
+            不是顶层正文:换成抓取版时常常只是顶层的 RT 包装文字不同。仍对得上新原文的译文放回去——否则卡片
+            丢了中文,而预译待办的指纹没变、不会再译(issue #349 检视)。对不上的照旧丢弃,由预译按新原文重排。"""
+            from services.reader_ai import SOCIAL_TRANSLATION_KEY, cached_social_translation
+
+            entry = current.get(SOCIAL_TRANSLATION_KEY)
+            if entry is None or SOCIAL_TRANSLATION_KEY in merged:
+                return merged
+            candidate = {**merged, SOCIAL_TRANSLATION_KEY: entry}
+            return candidate if cached_social_translation(item.content or "", candidate) is not None else merged
+
+        def plan() -> Optional[tuple[Dict[str, Any], bool, bool]]:
+            """→(新的扩展字段, 是否换成抓取版, 正文是否变化);没有可改的返回 None。"""
+            if (existing.ingest_channel or "") not in item_url_identity.INGEST_CHANNELS:
+                return None
+            try:
+                current = json.loads(existing.extensions_json or "{}")
+            except (TypeError, ValueError):
+                return None
+            if not isinstance(current, dict) or social_merge.has_platform_raw(current):
+                return None
+            incoming = serialize_to_metadata(item).get("extensions", {})
+            has_text = bool(item.has_content and item.content)
+            if getattr(item, "_ingest_channel", ""):
+                fills_text = has_text and not (existing.has_content and existing.content)
+                merged = social_merge.fill_missing(current, incoming)
+                if merged is None and not fills_text:
+                    return None
+                merged = dict(current) if merged is None else merged
+                if fills_text:
+                    merged = preserve_title_receipt(
+                        existing,
+                        keep_social_translation(social_merge.drop_content_caches(merged), current),
+                        title=item.title or existing.title,
+                    )
+                return merged, False, fills_text
+            text_changes = has_text and item.content != (existing.content or "")
+            merged = social_merge.adopt_fetched(current, incoming)
+            if text_changes:
+                merged = keep_social_translation(social_merge.drop_content_caches(merged), current)
+            merged = preserve_title_receipt(existing, merged, title=item.title or existing.title)
+            changed = (
+                merged != current
+                or text_changes
+                or bool(item.title and item.title != existing.title)
+                or bool(item.publish_date and item.publish_date != existing.publish_date)
+                or bool(item.source_url and item.source_url != existing.source_url)
+            )
+            return (merged, True, text_changes) if changed else None
+
+        if plan() is None:
+            return None
+        # 取锁重读后按最新的行重新判定一次(与补正文 / 修元数据同一做法)。
+        if not self._lock_existing_for_rewrite(session, existing):
+            return SAVE_DUPLICATE
+        planned = plan()
+        if planned is None:
+            return SAVE_DUPLICATE
+        merged, adopt, text_changes = planned
+        if text_changes:
+            existing.content = item.content
+            existing.has_content = True
+        if (adopt or text_changes) and item.title:
+            existing.title = item.title
+        if adopt:
+            if item.publish_date:
+                existing.publish_date = item.publish_date
+            if item.source_url:
+                existing.source_url = item.source_url
+        existing.extensions_json = json.dumps(merged, ensure_ascii=False)
+        self._claim_local_version(session, existing)
+        existing.archive_updated_at = next_article_archive_revision(existing.archive_updated_at)
+        session.add(existing)
+        session.commit()
+        return SAVE_STRUCTURE_FILLED
+
     async def save(self, item: BaseContent) -> bool:
         """Pipeline insertion signal: true only when a row was created or filled."""
         return (await self.save_with_outcome(item)) in SAVE_STORED_OUTCOMES
@@ -367,6 +466,13 @@ class DatabaseStorage(BaseStorage):
                     # ``save`` is the pipeline's insertion signal.  The refresh was
                     # persisted, but must not inflate saved_count/saved_content_ids.
                     return SAVE_REFRESHED
+                if (
+                    existing.content_type == "social_post"
+                    and getattr(item, "content_type", "") == "social_post"
+                ):
+                    completed = self._complete_social_post(session, existing, item)
+                    if completed is not None:
+                        return completed
                 if not existing.has_content and item.has_content and item.content:
                     if not self._lock_existing_for_rewrite(session, existing) or existing.has_content:
                         # 等锁期间正文已经被补上(同步或另一轮抓取):按重复处理。

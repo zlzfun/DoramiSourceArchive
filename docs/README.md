@@ -46,8 +46,11 @@
 - [ops/oss-storage.md](./ops/oss-storage.md) / [ops/oss-local-fallback.md](./ops/oss-local-fallback.md) — OSS 持久媒体与 Archive Sync 路径、自动缓存回收与租约、迁移恢复 / 从 OSS 回退本地;策略样例 `ops/oss-*.example.json`。
 - [ops/storage-backups.md](./ops/storage-backups.md) — 自动备份与离线恢复(默认关闭)。
 - [ops/taxonomy-v1-deployment.md](./ops/taxonomy-v1-deployment.md) — Taxonomy v1 发布资产与 authority / replica 启动姿态。
+- [ops/taxonomy-governance.md](./ops/taxonomy-governance.md) — 标签自动治理启用开关、模型补标、验收、停用及双节点边界；通知灰度默认关闭。
 - [ops/aliyun-dual-node-deployment.md](./ops/aliyun-dual-node-deployment.md) — 阿里云外网 / 内网双节点上线:INI 替换清单、Secret / RAM / NLS / OSS、发布顺序、E2E 验收。
 - [ops/bailian-singapore-deployment.md](./ops/bailian-singapore-deployment.md) — 新加坡百炼 Fun-ASR / Qwen3-TTS 接入、预算与样本验证。
+- [ops/feishu-review-notifications.md](./ops/feishu-review-notifications.md) — #298 通知未来灰度参考、签名及投递状态；当前不接入飞书。
+- [ops/issue-298-observation-runner.md](./ops/issue-298-observation-runner.md) — #298 本机独立 72h 运行器、LaunchAgent、就绪证据与停费核验。
 - [ops/full-analysis-backfill.md](./ops/full-analysis-backfill.md) — 历史文章 `full_analysis` 回填:边界、管理面操作、低优先级调度、恢复语义。
 - [ops/runbook.md](./ops/runbook.md) — 排查手法沉淀:日报漏报 / cron 缺席 / 分析回填 / 只读聚合统计 / 部署前后核对 / 源静默停产修补(不含主机信息)。
 
@@ -59,7 +62,7 @@
 - [contracts/reader_subscription.md](./contracts/reader_subscription.md) — 读者订阅体系:一键订阅、dsub_/dfeed_ 令牌签发与轮换、`/api/public/*` 拉取端点。
 - [contracts/admin_reader_briefs.md](./contracts/admin_reader_briefs.md) — W3 工号映射的 admin Cookie 日报查询/首版 ensure 契约、状态与 curl 示例。
 - [contracts/archive_sync.md](./contracts/archive_sync.md) — collector → reader 的六流同步协议与合并规则(身份 / 血缘 / 校验和 / 墓碑;源目录按接收端能力投影 `source-catalog-v1`)。
-- [contracts/ingest_push.md](./contracts/ingest_push.md) — 收录推送接口 `POST /api/public/ingest/v1/items`(调用方可以是 Agent、自动化流程或人):收录令牌、出处描述与身份解析、条目 id 公式、跨源去重、逐条回执、临时源在各环节的行为。
+- [contracts/ingest_push.md](./contracts/ingest_push.md) — 收录推送接口 `POST /api/public/ingest/v1/items`(调用方可以是 Agent、自动化流程或人):收录令牌、推送绑定与令牌自己登记来源(`POST /api/public/ingest/v1/sources`)、出处描述与身份解析、社交帖的结构(配图 / 引用帖 / 原帖,结构化字段或 X API 原始 JSON)、条目 id 公式、跨源去重、同一条社交帖再次到达时的补全、逐条回执与 `warnings`、临时源在各环节的行为。
 - [contracts/podcast_provider_ports.md](./contracts/podcast_provider_ports.md) — Podcast ASR / TTS provider-neutral ports、adapter 责任边界、新增供应商验收清单。
 
 ## frontend/ —— 前端纪律(◉ 现行)
@@ -81,6 +84,7 @@
 
 ## plans/ —— 活跃方案(☐ 进行中 / 排队中;落地后归档)
 
+- ☐ [plans/issue-298-interest-governance.md](./plans/issue-298-interest-governance.md) — 候选治理、私有条件／话题匹配、审核通知与早报价值优先；持续验证已停止，当前为存量修复与提交整理，工程回归和语义质量分列。
 - ☐ [#313 公共日报跨天去重](plans/issue-313-cross-day-dedup.md) — 逐批取证、双侧事实与盲测验收门槛。
 
 - ☐ [plans/issue-254-qa-coverage.md](./plans/issue-254-qa-coverage.md) — 问答逐项覆盖、关键 ASR 歧义依据与冻结输入对照评测；语义验收进行中。
@@ -89,10 +93,10 @@
 - ☐ [plans/issue-178-content-classification.md](./plans/issue-178-content-classification.md) — **内容分类与双评分(issue #178)**:第一波 / 第一波补 / 第二波 / 3a 已上线(v3.64),3b 播客提示词拆分与 3c 新闻尺子收紧排队,分区空板率与论文名额观察期。
 - ☐ [plans/issue-178-podcast-news-extraction.md](./plans/issue-178-podcast-news-extraction.md) — **播客提炼文字新闻初稿(2026-11-12)**：原稿证据、事件日期、新闻/整期两种推荐、人工审核与评测、混版本设计；附 [布局样稿](./design/issue-178-podcast-news/index.html) 和 #268 生产 TTS 预算记录核对，尚未实施。
 - ☐ [plans/issue-262-agent-ingest-sources.md](./plans/issue-262-agent-ingest-sources.md) — **外部 Agent 主动收录:无源 / 临时源的语义审视与「源目录数据化」设计(issue #262,D1–D8 已拍板,波 0 / 波 1 已随 PR #270–#272 落地、v3.68.0 发布)**:「源」一身五职与「缺失即属性」的兜底矛盾、逐环节缺陷(波 0)、临时源生命周期与推送通道(波 1)、目录文件 + 能力化取缔「一源一类」(波 2)、别名合并(波 3,未做)。
-- ☐ [plans/issue-262-source-model-refactor.md](./plans/issue-262-source-model-refactor.md) — **源模型重构:源 / 采集绑定 / 抓取器三层分离(issue #262 配套,E1–E7 已拍板,R0 / R1b / R1c / R4 最小闭环已随 PR #270 落地、v3.68.0 发布;R1a 余项 2026-11-24 实现(PR #335);R2 首块(预设源身份搬进目录文件)2026-11-24 实现(PR #337);R2 余下部分 / R3 未开工)**:69 个抓取器类反射分档(A 30 / B 15 / C 17)、目录文件(只在外网对账)、内网声明能力 + 外网按请求投影、卡片 = 资格 + 展示状态、94 处源表读写按语义审计、R0–R4 分步与部署顺序;已过 Codex R1 检视。
+- ☐ [plans/issue-262-source-model-refactor.md](./plans/issue-262-source-model-refactor.md) — **源模型重构:源 / 采集绑定 / 抓取器三层分离(issue #262 配套,E1–E7 已拍板,R0 / R1b / R1c / R4 最小闭环已随 PR #270 落地、v3.68.0 发布;R1a 余项 2026-11-24 实现(PR #335);R2 首块(预设源身份搬进目录文件)2026-11-24 实现(PR #337);R2 第二块(白名单 / 墓碑 / 合集 / 默认订阅收进目录文件)2026-11-24 实现(PR #338);R2 余下部分 / R3 未开工)**:69 个抓取器类反射分档(A 30 / B 15 / C 17)、目录文件(只在外网对账)、内网声明能力 + 外网按请求投影、卡片 = 资格 + 展示状态、94 处源表读写按语义审计、R0–R4 分步与部署顺序;已过 Codex R1 检视。
 - ☐ [plans/issue-82-node-watchdog-layer1.md](./plans/issue-82-node-watchdog-layer1.md) — **节点看护第一层:抓取失败判定升级(issue #82)**:R2 稿已拍板,PR-0 已修调度重载 bug,PR-A / B / C(产出轴 `yield_status`、收据先行、看护页)未动工;生产回放校准结论在此。
 - ☐ [plans/issue-97-podcast-cost-and-scoring.md](./plans/issue-97-podcast-cost-and-scoring.md) — **Podcast 成本门控与评分标定(issue #97)**:P0 门控已上线;P1 六组 32 输入黄金集与提示词调整未启动。
-- ☐ [plans/issue-132-intelligent-butler.md](./plans/issue-132-intelligent-butler.md) — **智能管家(issue #132,Clowder AI,R1 设计稿)**:Mac mini 常驻 agent、运行日报 / 主动预警 / 投递回执 / 反馈归并 / 自愈;排队中,未部署。
+- ☐ [plans/issue-132-intelligent-butler.md](./plans/issue-132-intelligent-butler.md) — **内容助手(issue #132,R2,2026-11-09 重定范围)**:弃用 Clowder AI;首期为竞品日报对照／漏报归因与 Grokbot 推文补充,复用 #262 收录接口,工具可替换;真实任务与周期运行待验收,R1 已归档。
 - ☐ [plans/issue-210-docs-tidy.md](./plans/issue-210-docs-tidy.md) — **文档整理波(issue #210)**:盘点数字、三层分发模型、CLAUDE.md 节级去向、逐文件与记忆逐条裁决、拍板 D1–D10、执行清单(文中路径为迁移前)。
 
 ## design/ —— 设计样页(◇ 参考;索引 [design/README.md](./design/README.md))

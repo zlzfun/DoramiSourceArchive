@@ -12,6 +12,27 @@ from sqlalchemy import (
     inspect,
     text,
 )
+from models.taxonomy_governance import (
+    CandidateGovernanceStateRecord,
+    CandidateGovernanceActionRecord,
+)
+from models.custom_interests import (
+    UserInterestConditionRecord,
+    UserInterestStateRecord,
+    InterestArticleMatchRecord,
+    InterestMatchJobRecord,
+    InterestSemanticScanRecord,
+    InterestSemanticRequestRecord,
+)
+from models.taxonomy_review import (
+    ReviewProposalRecord,
+    ReviewProposalMemberRecord,
+    ReviewProposalRevisionRecord,
+    ReviewInboxRecord,
+    ReviewNotificationOutboxRecord,
+    ReviewNotificationBatchRecord,
+    ReviewNotificationAttemptRecord,
+)
 
 
 class ObjectBlobRecord(SQLModel, table=True):
@@ -155,6 +176,45 @@ class TitleTranslationCallRecord(SQLModel, table=True):
     __table_args__ = (
         CheckConstraint("status IN ('reserved','settled','unknown','released')", name="ck_title_translation_call_status"),
         Index("ix_title_translation_calls_budget", "day", "status"),
+    )
+    id: str = Field(primary_key=True)
+    article_id: str
+    day: str
+    reserved_tokens: int
+    status: str = "reserved"
+    recorded: bool = False
+    created_at: float
+
+
+class SocialTranslationJobRecord(SQLModel, table=True):
+    """推文预译待办(issue #349):与推文同事务落库,只在本机权威节点派发,不参与 Archive Sync。
+
+    ``source_fp`` 是需要翻译的那几段原文(主推 / 引用推)的指纹,与译文缓存
+    ``translation_zh_social.fp`` 同口径;原文变了即换指纹重排。``lease_until`` / ``lease_token`` 是派发中的
+    占用:多个应用进程同时只放行一个自动请求,续租、发布与收尾都认 token;进程退出后到期自动回到可领取。
+    """
+    __tablename__ = "social_translation_jobs"
+    __table_args__ = (
+        CheckConstraint("status IN ('pending','running','succeeded','failed','skipped')", name="ck_social_translation_job_status"),
+        Index("ix_social_translation_jobs_due", "status", "retry_at"),
+    )
+    article_id: str = Field(primary_key=True, foreign_key="articles.id", ondelete="CASCADE")
+    source_fp: str
+    status: str = "pending"
+    attempts: int = 0
+    retry_at: float = 0
+    lease_until: float = 0
+    lease_token: str = ""
+    updated_at: float
+    error: str = ""
+
+
+class SocialTranslationCallRecord(SQLModel, table=True):
+    """推文预译的费用预留(issue #349):独立于读者翻译额度,也独立于标题自动翻译的预算。"""
+    __tablename__ = "social_translation_calls"
+    __table_args__ = (
+        CheckConstraint("status IN ('reserved','settled','unknown','released')", name="ck_social_translation_call_status"),
+        Index("ix_social_translation_calls_budget", "day", "status"),
     )
     id: str = Field(primary_key=True)
     article_id: str
@@ -1431,6 +1491,9 @@ class IngestTokenRecord(SQLModel, table=True):
     """收录令牌(issue #262 波 1):``ding_`` 前缀,与 ``dsub_`` 同法只存 HMAC hash。
 
     作用域只放行推送端点;绑定一个 actor 名,写进条目来路与审计;日额度为软上限(条)。
+    ``can_register_sources`` 是一项单独的权限(issue #344 第二个 PR):开了的令牌可以自己登记来源
+    (``POST /api/public/ingest/v1/sources``),登记的源先是待列入并自动绑定给它;``register_day`` /
+    ``register_count`` 是当天(UTC)已登记的个数,计数不随源被删除回退。
     """
 
     __tablename__ = "ingest_tokens"
@@ -1445,6 +1508,27 @@ class IngestTokenRecord(SQLModel, table=True):
     created_at: str = Field(description="签发时间")
     last_used_at: Optional[str] = Field(default=None, description="最近一次推送")
     revoked_at: Optional[str] = Field(default=None, description="吊销时间")
+    can_register_sources: bool = Field(default=False, description="可以自己登记来源")
+    register_day: str = Field(default="", description="最近一次自己登记来源的日期(UTC,YYYY-MM-DD)")
+    register_count: int = Field(default=0, description="register_day 当天已登记的来源数")
+
+
+class IngestBindingRecord(SQLModel, table=True):
+    """推送绑定(issue #344):哪个收录令牌可以往哪个源推。
+
+    源的一种获取方式,与源行上的抓取绑定(``fetcher_id`` + ``params_json``)并列,一个源可以两种都有。
+    令牌只能往它绑定的源推;没有绑定的令牌一条也推不进来。只在收录入口所在的节点,不随 Archive Sync 同步。
+    """
+
+    __tablename__ = "ingest_bindings"
+    __table_args__ = (UniqueConstraint("source_id", "token_id", name="uq_ingest_bindings_source_token"),)
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    source_id: str = Field(index=True, description="绑定的源")
+    token_id: int = Field(index=True, description="收录令牌 ingest_tokens.id")
+    created_by: str = Field(default="", description="绑定的管理员")
+    created_at: str = Field(description="绑定时间")
+    last_pushed_at: Optional[str] = Field(default=None, description="这个令牌最近一次有条目被这个源接受的时间")
 
 
 class ArticlePickRecord(SQLModel, table=True):
@@ -2231,7 +2315,7 @@ class PersonalDigestEditionRecord(SQLModel, table=True):
         CheckConstraint(
             "generation_reason IN ("
             "'scheduled','first_open','interest_changed','subscription_changed',"
-            "'manual_rebuild','daily_brief_ready','recovery')",
+            "'manual_rebuild','daily_brief_ready','recovery','content_arrived')",
             name="ck_personal_digest_editions_generation_reason",
         ),
     )
@@ -2962,11 +3046,14 @@ class BailianTtsCallRecord(SQLModel, table=True):
             name="ck_bailian_tts_usage",
         ),
         Index("ix_bailian_tts_scope_period", "account_scope", "budget_period"),
+        Index("ix_bailian_tts_scope_day", "account_scope", "budget_day"),
     )
     id: str = Field(primary_key=True)
     episode_id: str = Field(index=True)
     account_scope: str
     budget_period: str
+    # Shanghai authorization day; blank legacy dates are conservatively unknown.
+    budget_day: str = ""
     created_at: str
     status: str = "reserved"
     reserved_characters: int

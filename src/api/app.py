@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import base64
 import hashlib
 import hmac
+import threading
 import time
 import httpx
 from contextlib import asynccontextmanager
@@ -65,8 +66,8 @@ from api.feed_service import (
 )
 from api.articles_view import apply_article_query_filters  # noqa: F401 -- compatibility export
 from api.sources import (
-    DAILY_BRIEF_SOURCE_ID,
-    DAILY_BRIEF_SOURCE_META,
+    DAILY_BRIEF_SOURCE_ID,  # noqa: F401 -- compatibility export
+    system_source_name,
     _registry_source_meta,
     _friendly_source_name,
     subscription_source_ids,
@@ -74,6 +75,7 @@ from api.sources import (
 from api.routers import accounts as accounts_router
 from api.routers import admin as admin_router
 from api.routers import daily_brief as daily_brief_router
+from api.routers import generation_flows as generation_flows_router
 from api.routers import reader as reader_router
 from api.routers import ingest as ingest_router
 from api.routers import ingest_push as ingest_push_router
@@ -82,6 +84,7 @@ from api.routers import interests as interests_router
 from api.routers import personal_briefs as personal_briefs_router
 from api.routers import admin_reader_briefs as admin_reader_briefs_router
 from api.routers import taxonomy as taxonomy_router
+from api.routers import taxonomy_review as taxonomy_review_router
 from api.routers import analysis_ops as analysis_ops_router
 from api.routers import articles as articles_router
 from api.routers.articles import _maybe_rewind_daily_brief_cursor  # noqa: F401 -- compatibility export
@@ -113,6 +116,7 @@ from api.routers import remote_sync as remote_sync_router
 from api.routers import share as share_router
 from api.routers import events as events_router
 from services import daily_brief as daily_brief_service
+from services import generation_flows as generation_flows_service
 from services import image_insights as image_insights_service
 from services import remote_sync as remote_sync_service
 from services import sync_consumer_policy
@@ -133,6 +137,7 @@ from services import reader_ondemand as reader_ondemand_service
 from services import rankings as rankings_service
 from services import event_board as event_board_service
 from services import article_analysis as article_analysis_service
+from services import personal_digest_refresh as personal_digest_refresh_service
 from services import taxonomy as taxonomy_service
 from services import podcast_catalog as podcast_catalog_service
 from services import aliyun_isi_config as aliyun_isi_config_service
@@ -437,6 +442,8 @@ COLLECTOR_API_PREFIXES = (
     # LLM 配置与日报生成/配置归管理员（collector）。
     "/api/llm",
     "/api/daily-brief",
+    # 生成流程(issue #72):公共日报之外的流程也归管理员;日报自己的接口在上一行,原样保留。
+    "/api/generation-flows",
 )
 
 READER_API_PREFIXES = (
@@ -457,6 +464,26 @@ READER_API_PREFIXES = (
 
 def _path_matches(path: str, prefixes: tuple[str, ...]) -> bool:
     return any(path == prefix or path.startswith(f"{prefix}/") for prefix in prefixes)
+
+
+def _reader_subscription_write(method: str, path: str) -> bool:
+    """这次写操作会不会改变读者的订阅范围(个人早报据此跟进,issue #343)。
+
+    宁宽勿漏:多匹配的写操作只多做一次「范围变没变」的核对,不会平白换版。
+    """
+
+    if method not in {"POST", "PUT", "DELETE"}:
+        return False
+    if _path_matches(path, ("/api/subscriptions",)):
+        return not path.endswith("/rotate-token")
+    if path.startswith("/api/reader/sources/"):
+        # 订阅 / 退订 / 批量订阅 / OPML 导入;「全部已读」不改范围
+        return path.endswith(("/subscribe", "/subscribe-batch", "/import"))
+    if path.startswith("/api/reader/collections/"):
+        return path.endswith("/subscribe")
+    if path == "/api/reader/custom-sources":
+        return True
+    return method == "DELETE" and path.startswith("/api/reader/custom-sources/")
 
 
 def disabled_runtime_surface(path: str, session: Optional[Dict[str, Any]] = None) -> Optional[str]:
@@ -594,6 +621,9 @@ async def lifespan(app: FastAPI):
     reload_ranking_schedule()
     # 事件热点榜 07:00 日快照(issue #121)同样全角色注册:previous_rank 在 reader 节点现算。
     reload_event_board_schedule()
+    # Local interests and taxonomy maintenance do not depend on collection or
+    # article-analysis LLM availability.
+    reload_interest_governance_schedule()
     if scheduler.state == STATE_STOPPED:
         scheduler.start()
         print("⏰ APScheduler 定时调度引擎已启动！")
@@ -638,12 +668,16 @@ async def lifespan(app: FastAPI):
                 seconds=30,
                 max_instances=1,
             )
+    # issue #343:读者改完兴趣 / 订阅后静置一满就编——记意向的地方把到点时刻交给调度器;随 lifespan 登记与撤销。
+    personal_digest_refresh_service.set_preference_due_hook(schedule_preference_refresh)
 
-    from services import translation_jobs, title_translation
+    from services import social_translation, translation_jobs, title_translation
     from services.briefs_runtime import BriefRuntime
 
     app.state.briefs_runtime = BriefRuntime(db_sink.engine)
     title_worker = asyncio.create_task(title_translation.worker_loop(db_sink.engine))
+    # 推文预译(issue #349):与标题 worker 一样不分运行角色,只处理本机权威的新推文
+    social_worker = asyncio.create_task(social_translation.worker_loop(db_sink))
     translation_worker = (asyncio.create_task(translation_jobs.worker_loop(db_sink.engine))
                           if runtime_reader_enabled() else None)
     try:
@@ -655,11 +689,13 @@ async def lifespan(app: FastAPI):
     finally:
         await app.state.briefs_runtime.close()
         title_worker.cancel()
-        await asyncio.gather(title_worker, return_exceptions=True)
+        social_worker.cancel()
+        await asyncio.gather(title_worker, social_worker, return_exceptions=True)
         if translation_worker is not None:
             translation_worker.cancel()
             await asyncio.gather(translation_worker, return_exceptions=True)
         _mcp_gate._app = None
+        personal_digest_refresh_service.set_preference_due_hook(None)
         # AsyncIOScheduler binds to the current event loop. TestClient and clean
         # service restarts create a new loop, so never retain a running scheduler
         # whose loop has already closed.
@@ -1911,6 +1947,7 @@ app.include_router(skill_router)
 app.include_router(accounts_router.router)
 app.include_router(admin_router.router)
 app.include_router(daily_brief_router.router)
+app.include_router(generation_flows_router.router)
 app.include_router(reader_router.router)
 app.include_router(ingest_router.router)
 app.include_router(ingest_push_router.router)
@@ -1919,6 +1956,7 @@ app.include_router(interests_router.router)
 app.include_router(personal_briefs_router.router)
 app.include_router(admin_reader_briefs_router.router)
 app.include_router(taxonomy_router.router)
+app.include_router(taxonomy_review_router.router)
 app.include_router(analysis_ops_router.router)
 app.include_router(articles_router.router)
 app.include_router(monitoring_router.router)
@@ -2374,7 +2412,22 @@ async def _require_admin_session_impl(request: Request, call_next):
         (normalized_method == "POST" and path == "/api/accounts")
         or (normalized_method == "POST" and path == "/api/accounts/batch")
         or (normalized_method == "POST" and path == "/api/admin/ingest/tokens")
+        # 推送绑定与登记来源(issue #344):摘要要写是哪个源
+        or (normalized_method == "POST" and path == "/api/admin/ingest/sources")
+        or (
+            normalized_method == "POST"
+            and path.startswith("/api/admin/ingest/tokens/")
+            and path.endswith("/bindings")
+        )
+        # 令牌「可以自己登记来源」的开关(issue #344 第二个 PR):摘要要写开还是关
+        or (normalized_method == "PATCH" and path.startswith("/api/admin/ingest/tokens/"))
         or (normalized_method == "POST" and path == "/api/articles/batch-delete")
+        # 生成流程的配置(issue #72):摘要要写开 / 关、cron 与改了哪些配置项
+        or (
+            normalized_method == "POST"
+            and path.startswith("/api/generation-flows/")
+            and path.endswith("/config")
+        )
         or (normalized_method == "POST" and path == "/api/fetch/batch")
         or (normalized_method == "PUT" and path == "/api/admin/analysis/config")
         or (normalized_method == "POST" and path == "/api/admin/analysis/backfills")
@@ -2432,12 +2485,19 @@ async def _require_admin_session_impl(request: Request, call_next):
             body=audit_body,
         )
     if response.status_code < 400 and auth_session is not None:
-        # v3.51.1(issue #33 §5):读者自己的订阅/自定源变更不再触发当日早报重编排——
-        # 范围变化与兴趣变化同口径「下次编排生效」(手动重编或次日定时),今日版面
-        # 落后于当前订阅时由 /api/reader/briefs/today 的 scope_stale 提示。
+        # issue #343:读者自己的订阅 / 自定源变更在今日早报上记一条意向,由巡检静置合并后
+        # 自动换版(连订几个源只算一次;订阅范围其实没变时不记)。此前(v3.51.1)是只标
+        # scope_stale、等读者点「立即重编」。兴趣变更的同一步在 routers/interests.py。
         # 管理员下架来源仍即时重编全员当日版:那是内容交付层的止损动作,不是读者偏好。
         # Historical editions remain immutable snapshots either way.
         try:
+            if _reader_subscription_write(normalized_method, path):
+                schedule_personal_digest_trigger(
+                    personal_briefs_router.note_preference_change,
+                    db_sink.engine,
+                    str(auth_session.get("sub") or ""),
+                    "subscription_changed",
+                )
             if (
                 normalized_method == "POST"
                 and path.startswith("/api/admin/source-visibility/")
@@ -2982,19 +3042,20 @@ async def execute_collection_job(job_id: int):
 CRON_MISFIRE_GRACE_SECONDS = 300
 
 
-def add_cron_job(job_id: str, callback, cron_expr: str, args: List[Any]) -> bool:
+def add_cron_job(job_id: str, callback, cron_expr: str, args: List[Any], *, timezone: str | None = None) -> bool:
     """注册 / 覆盖一个 cron 类任务;表达式非法(非 5 段或字段越界)返回 False、不抛,调用方据此摘除旧注册。
 
     幂等:同 id 已注册且 trigger 与 args 都未变时原样保留——replace 会把 next_run_time 重置为「现在起算」,
     采集任务 CRUD 每次热重载都替换一遍会让无关任务在触发边界漏掉当次执行(PR-0 检视 F2)。
     """
-    trigger = parse_cron_expr(cron_expr)
+    trigger = parse_cron_expr(cron_expr, timezone=timezone)
     if trigger is None:
         return False
     existing = scheduler.get_job(job_id)
     if (
         existing is not None
         and str(getattr(existing, "trigger", None)) == str(trigger)
+        and str(getattr(existing.trigger, "timezone", None)) == str(trigger.timezone)
         and tuple(getattr(existing, "args", ()) or ()) == tuple(args)
     ):
         return True
@@ -3081,6 +3142,9 @@ def load_tasks_to_scheduler():
         sync_collection_job_schedules(session)
     # 每日 AI 资讯日报(独立于采集任务):启用即幂等注册,停用即摘除。
     reload_daily_brief_schedule()
+    # 其它生成流程(issue #72):同样按各自的开关与 cron 幂等注册。
+    reload_generation_flow_schedule()
+    reload_interest_governance_schedule()
     # 当前双节点部署均为 runtime.role=all：文章分析与个人早报和采集共用调度器；
     # 同步写入的文章(带同步印记)不在本机分析,用上游同步来的结果。
     # 两个 worker 都在执行时读取数据库 feature flag，默认关闭且支持热切换。
@@ -3144,6 +3208,112 @@ async def execute_paper_fulltext_job():
         _dorami_logger.warning("论文全文任务异常；未完成租约将在后续批次恢复", exc_info=True)
 
 
+def reload_interest_governance_schedule():
+    """Reconcile only this workflow's jobs, on reader and collector nodes alike."""
+    _ensure_interval_job(
+        "custom_interest_matches", execute_custom_interest_matches_job,
+        minutes=1, max_instances=1, coalesce=True,
+    )
+    jobs = (
+        ("candidate_governance", settings.taxonomy.governance_enabled,
+         execute_candidate_governance_job),
+        ("taxonomy_review_proposals", settings.taxonomy.review_enabled,
+         execute_taxonomy_review_proposals_job),
+        ("candidate_relevance_retag", settings.taxonomy.governance_enabled or settings.taxonomy.review_enabled,
+         execute_candidate_relevance_retag_job),
+    )
+    for job_id, enabled, callback in jobs:
+        if enabled:
+            _ensure_interval_job(job_id, callback, minutes=5, max_instances=1, coalesce=True)
+        elif scheduler.get_job(job_id) is not None:
+            scheduler.remove_job(job_id)
+    digest_id = "taxonomy_review_digest"
+    digest_retry_id = "taxonomy_review_digest_retry"
+    if settings.taxonomy.review_enabled and settings.taxonomy.feishu_config_path:
+        add_cron_job(digest_id, execute_taxonomy_review_digest_job, "0 18 * * *", [], timezone="Asia/Shanghai")
+        _ensure_interval_job(
+            digest_retry_id, execute_taxonomy_review_digest_job,
+            minutes=5, max_instances=1, coalesce=True,
+            misfire_grace_time=CRON_MISFIRE_GRACE_SECONDS,
+        )
+    else:
+        for job_id in (digest_id, digest_retry_id):
+            if scheduler.get_job(job_id) is not None:
+                scheduler.remove_job(job_id)
+
+
+def execute_candidate_governance_job():
+    if not settings.taxonomy.governance_enabled:
+        return
+    from services.candidate_governance import run_governance_cycle
+
+    started = time.monotonic()
+    try:
+        with Session(db_sink.engine) as session:
+            counts = run_governance_cycle(
+                session, limit=100,
+                apply_exact=(settings.taxonomy.exact_merge_enabled
+                             and taxonomy_service.auto_activation_enabled(session)),
+            )
+        _dorami_logger.info("candidate_governance elapsed_ms=%d counts=%s", (time.monotonic() - started) * 1000, counts)
+    except Exception:
+        _dorami_logger.warning("候选治理调度失败；未完成项等待后续轮次", exc_info=True)
+
+
+def execute_custom_interest_matches_job():
+    from services.custom_interests import run_match_cycle
+    from services.interest_governance_llm import make_interest_verifier
+
+    started = time.monotonic()
+    try:
+        counts = run_match_cycle(db_sink.engine, limit=200, semantic_verifier=make_interest_verifier(db_sink.engine))
+        _dorami_logger.info("custom_interest_matches elapsed_ms=%d counts=%s", (time.monotonic() - started) * 1000, counts)
+    except Exception:
+        _dorami_logger.warning("个人兴趣匹配调度失败；未完成项等待后续轮次", exc_info=True)
+
+
+async def execute_candidate_relevance_retag_job():
+    if not (settings.taxonomy.governance_enabled or settings.taxonomy.review_enabled):
+        return
+    from services.candidate_retag import run_relevance_retag_cycle
+    from services.interest_governance_llm import make_retag_evaluator
+
+    try:
+        evaluator = make_retag_evaluator(db_sink.engine)
+        if evaluator is not None:
+            await run_relevance_retag_cycle(db_sink.engine, evaluator, limit=10)
+    except Exception:
+        _dorami_logger.warning("标签相关性核验未完成；请查看持久任务记录")
+
+
+def execute_taxonomy_review_proposals_job():
+    if not settings.taxonomy.review_enabled:
+        return
+    from services.taxonomy_review import refresh_review_proposals
+    from services.interest_governance_llm import make_taxonomy_adviser
+
+    try:
+        with Session(db_sink.engine) as session:
+            refresh_review_proposals(session, limit=100, adviser=make_taxonomy_adviser(db_sink.engine))
+    except Exception:
+        _dorami_logger.warning("新概念提案调度失败；未完成项等待后续轮次", exc_info=True)
+
+
+async def execute_taxonomy_review_digest_job():
+    if not settings.taxonomy.review_enabled or not settings.taxonomy.feishu_config_path:
+        return
+    from services.feishu_notifications import load_feishu_config
+    from services.taxonomy_review import send_daily_review_digest
+
+    try:
+        notification_config = load_feishu_config(settings.taxonomy.feishu_config_path)
+        await send_daily_review_digest(db_sink.engine, notification_config)
+    except Exception:
+        # Do not log exception text: configuration or HTTP failures may carry
+        # private file contents or a credential-bearing webhook URL.
+        _dorami_logger.warning("新概念审核通知未完成；请检查私密配置与投递记录")
+
+
 async def execute_article_analysis_job():
     """Recover/scan/claim article analysis without coupling it to ingestion."""
 
@@ -3151,27 +3321,23 @@ async def execute_article_analysis_job():
         with Session(db_sink.engine) as session:
             return daily_brief_service.resolve_llm_config(session)
 
-    def _activate_candidates():
-        with Session(db_sink.engine) as session:
-            # 同步来的词表只读:自动激活只在自己治理 taxonomy 的节点上跑。
-            if not sync_consumer_policy.taxonomy_governed_remotely(session):
-                taxonomy_service.run_auto_activation_cycle(session)
-
     try:
         llm_config = await asyncio.to_thread(_resolve_config)
         if not llm_config.configured:
             return
-        await article_analysis_service.run_analysis_cycle(
+        results = await article_analysis_service.run_analysis_cycle(
             db_sink.engine,
             worker_id="runtime-all",
             llm_config=llm_config,
         )
+        # issue #343:本机分析跑完一批公共源的文章 = 一次内容落地,个人早报据此补编。
+        analyzed = [item.article_id for item in results or () if item.status == "succeeded"]
+        if analyzed:
+            await asyncio.to_thread(
+                personal_digest_refresh_service.note_local_analysis, db_sink.engine, analyzed
+            )
         # Podcast 全文处理自动入队已拆成独立的 podcast_landing 增量轮次
         # (issue #68),不再在这里全表重放。
-        # Candidate aggregation commits with each article.  Automatic promotion
-        # runs only afterwards, outside those transactions, and remains inert
-        # unless the explicit governance switch is enabled.
-        await asyncio.to_thread(_activate_candidates)
     except Exception as exc:  # noqa: BLE001 - scheduler jobs never stop collection
         _dorami_logger.warning("文章分析调度失败: %s", exc)
 
@@ -3231,6 +3397,63 @@ def execute_personal_digest_pending_job():
         personal_briefs_router.process_pending_editions(db_sink.engine, recovery=True)
     except Exception as exc:  # noqa: BLE001
         _dorami_logger.warning("个人早报就绪巡检失败: %s", exc)
+    # issue #343:读者面不留重编入口——偏好改动、生成失败、新内容落地都在这里自动换版。
+    personal_digest_refresh_service.run_refresh_cycle(db_sink.engine)
+
+
+PREFERENCE_REFRESH_JOB_PREFIX = "personal_digest_preference:"
+PREFERENCE_REFRESH_RETRY_JOB_ID = "personal_digest_preference_retry"
+# 到点时另一轮偏好换版正在跑:隔这么久补跑一次(只留一个补跑任务,不让每个账号的到点任务各占一个线程排队)。
+PREFERENCE_REFRESH_BUSY_RETRY_SECONDS = 2
+_preference_schedule_lock = threading.Lock()
+
+
+def execute_preference_refresh_job() -> None:
+    """读者改完兴趣 / 订阅、静置期满时跑一次偏好换版(issue #343),不等 30 秒巡检的下一拍。"""
+
+    try:
+        outcome = personal_digest_refresh_service.apply_preference_intents(db_sink.engine, wait=False)
+    except Exception as exc:  # noqa: BLE001 - 30 秒巡检是兜底
+        _dorami_logger.warning("个人早报偏好到点换版失败: %s", exc)
+        return
+    if outcome is None and scheduler.running:
+        # 正在跑的那一轮是按它开始时的时刻判静置的,刚到点的这一条它不会带上:稍后补跑一次。
+        scheduler.add_job(
+            execute_preference_refresh_job,
+            "date",
+            run_date=datetime.datetime.now(datetime.timezone.utc)
+            + datetime.timedelta(seconds=PREFERENCE_REFRESH_BUSY_RETRY_SECONDS),
+            id=PREFERENCE_REFRESH_RETRY_JOB_ID,
+            replace_existing=True,
+            misfire_grace_time=300,
+        )
+
+
+def schedule_preference_refresh(username: str, due_at: datetime.datetime) -> None:
+    """按「意向时刻 + 静置期」定一个一次性任务。每个账号一个 id:连着改几次只留最后一次(静置重新起算)。
+
+    到点时刻只往后挪、不往前挪:两个请求交错时,先记意向的可能后登记,不能把任务改回较早的时刻
+    (那样到点时静置还不够,白跑一趟,只能等巡检——检视 R2)。读已有任务与登记在同一把进程内的锁里。
+    调度器没起(拆分部署里不跑调度的进程、测试里没进 lifespan)时什么都不做——30 秒巡检会接手。
+    从请求线程里调用:AsyncIOScheduler 的 add_job 会把唤醒投回事件循环,跨线程安全。
+    """
+
+    if not username or not scheduler.running:
+        return
+    job_id = f"{PREFERENCE_REFRESH_JOB_PREFIX}{username}"
+    with _preference_schedule_lock:
+        existing = scheduler.get_job(job_id)
+        planned = getattr(getattr(existing, "trigger", None), "run_date", None)
+        if planned is not None and planned >= due_at:
+            return
+        scheduler.add_job(
+            execute_preference_refresh_job,
+            "date",
+            run_date=due_at,
+            id=job_id,
+            replace_existing=True,
+            misfire_grace_time=300,
+        )
 
 
 async def execute_daily_brief_job():
@@ -3332,6 +3555,39 @@ def reload_daily_brief_schedule():
         add_cron_job("daily_brief", execute_daily_brief_job, cron_expr, [])
     elif scheduler.get_job("daily_brief"):
         scheduler.remove_job("daily_brief")
+
+
+async def execute_generation_flow_job(flow_id: str):
+    """定时回调:跑一次生成流程(公共日报除外,它有自己的回调)。失败只记录,不影响调度引擎。"""
+    flow = generation_flows_service.get_flow(flow_id)
+    if flow is None:
+        return
+    print(f"⏰ 定时任务触发: 正在生成「{flow.name}」...")
+    try:
+        result = await flow.generate(storage=db_sink, trigger="scheduled", triggered_by=None)
+        print(f"✅ 「{flow.name}」: {result.get('status')} ({result.get('article_id') or result.get('reason') or ''})")
+    except Exception as exc:  # noqa: BLE001 失败原因由流程自己记进上次结果
+        print(f"❌ 「{flow.name}」生成失败: {exc}")
+
+
+def reload_generation_flow_schedule(flow_id: Optional[str] = None):
+    """生成流程的开关 / cron 变更后热生效:精准增删以流程 id 为名的 job(issue #72)。
+
+    不给 ``flow_id`` = 全部流程(公共日报除外——它由 ``reload_daily_brief_schedule`` 管,job id 仍是
+    ``daily_brief``);给了日报的 id 就转给那个函数。一律经 ``add_cron_job``(5 分钟宽限 + 合并)。
+    """
+    if flow_id == generation_flows_service.DAILY_BRIEF.id:
+        reload_daily_brief_schedule()
+        return
+    for flow in generation_flows_service.all_flows():
+        if flow.id == generation_flows_service.DAILY_BRIEF.id or (flow_id is not None and flow.id != flow_id):
+            continue
+        with Session(db_sink.engine) as session:
+            enabled = flow.is_enabled(session)
+            cron_expr = flow.cron(session)
+        registered = enabled and add_cron_job(flow.id, execute_generation_flow_job, cron_expr, [flow.id])
+        if not registered and scheduler.get_job(flow.id):
+            scheduler.remove_job(flow.id)
 
 
 def _configured_podcast_asr_worker():
@@ -4255,10 +4511,7 @@ def ensure_default_subscriptions(username: str) -> None:
         for source_id in reader_defaults_service.default_source_ids(session):
             if source_id in existing:
                 continue
-            if source_id == DAILY_BRIEF_SOURCE_ID:
-                name = DAILY_BRIEF_SOURCE_META["name"]
-            else:
-                name = _friendly_source_name(source_id, registry_meta)
+            name = system_source_name(source_id) or _friendly_source_name(source_id, registry_meta)
             _create_single_source_subscription(session, username, source_id, name)
             # 与一键订阅同语义：播种即初始化未读水位（backlog 式，最近 K 篇成为未读积压），
             # 新账号首屏就有未读可读，而不是一片「全已读」。
@@ -4294,10 +4547,7 @@ def sync_guest_subscriptions() -> bool:
         for source_id in desired:
             if source_id in kept:
                 continue
-            if source_id == DAILY_BRIEF_SOURCE_ID:
-                name = DAILY_BRIEF_SOURCE_META["name"]
-            else:
-                name = _friendly_source_name(source_id, registry_meta)
+            name = system_source_name(source_id) or _friendly_source_name(source_id, registry_meta)
             _create_single_source_subscription(session, owner, source_id, name)
             changed = True
         if changed:

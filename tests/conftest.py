@@ -112,10 +112,47 @@ def idle_automatic_title_worker(monkeypatch):
     monkeypatch.setattr(title_translation, "worker_loop", idle)
 
 
+@pytest.fixture(autouse=True)
+def idle_automatic_social_worker(monkeypatch):
+    import asyncio
+    from services import social_translation
+
+    async def idle(_db_sink):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(social_translation, "worker_loop", idle)
+
+
 # 测试里的密码哈希(issue #289):生产是 PBKDF2 20 万轮(单次约 25~70 ms),而 unit 套件一轮要哈希 / 校验约 2400 次,
 # 占 worker 时间约 7%。测试只关心「能登录 / 口令对不对」,不关心轮数——整个会话把缺省轮数调到 1000;
 # 需要真轮数的用例显式传 `iterations=`。夹具顺带钉住生产缺省不被调低。
 TEST_PBKDF2_ITERATIONS = 1_000
+
+
+SECOND_SYSTEM_SOURCE_ID = "dorami_test_flow"
+
+
+@pytest.fixture
+def second_system_source(monkeypatch):
+    """往策展源目录里加第二个系统源(issue #72),返回它的 id。
+
+    仓内目录现在只有公共日报一个系统源;「系统源的条目不回流」这条规则各处读的是名单
+    (``services.source_catalog.system_source_ids``)而不是日报的 id,要有第二个才验得出来。
+    这个源的 ``analysis`` 写成 false(默认不送入库分析),与日报相反。
+    """
+    import dataclasses
+
+    from fetchers import catalog_files
+
+    real = catalog_files.loaded()
+    entry = catalog_files.SystemEntry(
+        id=SECOND_SYSTEM_SOURCE_ID, name="测试流程", shape="article", owner="dorami",
+        scope="aggregator", tier="tier1_curated", icon="🧪", description="测试用的第二个系统源。",
+        analysis=False,
+    )
+    patched = dataclasses.replace(real, system={**real.system, entry.id: entry})
+    monkeypatch.setattr(catalog_files, "loaded", lambda: patched)
+    return entry.id
 
 
 @pytest.fixture
@@ -154,6 +191,23 @@ def captured_log():
             target.setLevel(previous_level)
 
     return capture
+
+
+@pytest.fixture(autouse=True)
+def no_background_preference_refresh(monkeypatch):
+    """改兴趣 / 订阅后的「到点即编」(issue #343)在测试里不登记。
+
+    带 lifespan 的用例里调度器是活的:登记之后静置期一满(10 秒;打桩成 0 时是立刻)就会在后台线程换版,
+    用例的断言就取决于它跑了多久。换版一律由用例自己推进(``apply_preference_intents`` / ``run_refresh_cycle``)。
+    要测登记本身的用例取这个夹具的返回值(真正的登记函数)自己接回去。
+    """
+
+    from services import personal_digest_refresh
+
+    real = personal_digest_refresh.set_preference_due_hook
+    monkeypatch.setattr(personal_digest_refresh, "_preference_due_hook", None)
+    monkeypatch.setattr(personal_digest_refresh, "set_preference_due_hook", lambda hook: None)
+    return real
 
 
 @pytest.fixture(autouse=True)

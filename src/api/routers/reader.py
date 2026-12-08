@@ -43,7 +43,7 @@ from api.tokens import (
 )
 from api.sources import (
     DAILY_BRIEF_SOURCE_ID,
-    DAILY_BRIEF_SOURCE_META,
+    system_source_meta,
     _friendly_source_name,
     _registry_source_meta,
     _source_category,
@@ -54,7 +54,6 @@ from api.sources import (
     source_shape,
     subscription_source_ids,
 )
-from fetchers.registry import DECOMMISSIONED_FETCHER_IDS
 from llm.client import LLMError, UsageMeta
 from storage.fts import fts_search_ids
 from models.db import (
@@ -87,6 +86,7 @@ from services import rankings as rankings_service
 from services import ranking_picks as ranking_picks_service
 from services import reader_state as reader_state_service
 from services import token_usage as token_usage_service
+from services import source_catalog as source_catalog_service
 from services import source_collections as source_collections_service
 from services import subscription_mutations as subscription_mutations_service
 from services import source_visibility as source_visibility_service
@@ -214,8 +214,10 @@ def _configured_source_meta(session: Session) -> Dict[str, Dict[str, Any]]:
     result: Dict[str, Dict[str, Any]] = {}
     for record in session.exec(select(SourceConfigRecord)).all():
         if (record.origin or "") == "system":
-            # 系统源(公共日报)有自己的目录元数据(DAILY_BRIEF_SOURCE_META),系统行只为满足
-            # 「每个 source_id 都有一行」的不变量,不覆盖它(issue #262 R1c)。
+            # 系统源(公共日报等)有自己的目录元数据(策展源目录的 [[system]] 条目,见
+            # api.sources.system_source_meta),系统行只为满足「每个 source_id 都有一行」的不变量,
+            # 不覆盖它(issue #262 R1c)。也因此:还没有任何条目的系统源不会出现在读者目录里
+            # (公共日报除外,下面单独预先列出,便于提前订阅)。
             continue
         result[record.source_id] = {
             "id": record.source_id,
@@ -922,6 +924,8 @@ def mark_scope_read(
     request: Request,
     shape: Optional[str] = None,
     interest_tag_id: Optional[int] = None,
+    custom_interest_id: Optional[int] = None,
+    interest_kinds: Optional[str] = None,
     session: Session = Depends(deps.get_session),
 ):
     """兴趣轴的「全部标读」(issue #27 五稿返修):把当前范围内**未读**的兴趣命中逐篇标已读。
@@ -933,6 +937,10 @@ def mark_scope_read(
     响应回报 ``marked`` 与更新后的订阅源未读统计(与 ``/mark-all-read`` 同形)。
     可见范围与 ``GET /api/articles`` 同尺:读者会话排除隐藏源与非我订阅的私有自定源,admin 会话不受限。
     """
+    kinds = reader_interests_service.parse_interest_query(scope='only', kinds=interest_kinds,
+        tag_id=interest_tag_id, custom_id=custom_interest_id)
+    if 'custom' in kinds or custom_interest_id is not None:
+        raise HTTPException(status_code=400, detail='自定义兴趣范围暂不支持批量标读')
     shape_value = _mark_read_shape(shape)
     app = _app()
     username = app.current_username(request)
@@ -1364,9 +1372,7 @@ def _reader_sources_catalog(
     def _ensure_entry(source_id: str, content_type: Optional[str] = None) -> Dict[str, Any]:
         entry = by_source.get(source_id)
         if entry is None:
-            meta = source_meta.get(source_id, {})
-            if source_id == DAILY_BRIEF_SOURCE_ID:
-                meta = {**DAILY_BRIEF_SOURCE_META, **meta}
+            meta = {**(system_source_meta(source_id) or {}), **source_meta.get(source_id, {})}
             resolved_type = content_type or meta.get("content_type") or ""
             cached_profile = x_user_caches.get(source_id, {})
             entry = {
@@ -1427,7 +1433,7 @@ def _reader_sources_catalog(
     #     只对已订阅者保留(退订入口),不回流目录。
     retired_ids = {
         source_id for source_id, meta in configured_meta.items() if meta.get("retired")
-    } | set(DECOMMISSIONED_FETCHER_IDS)
+    } | set(source_catalog_service.tombstone_ids())
     for source_id in configured_meta:
         if source_id in retired_ids and source_id not in subscribed_ids:
             continue

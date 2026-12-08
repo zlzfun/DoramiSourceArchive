@@ -37,13 +37,14 @@ import { authQueue, decideAuthExpired } from './utils/authSession';
 import { TitlePreferenceContext, useTitlePreferenceState } from './hooks/useTitlePreference';
 
 // Tab 组件按路由惰性加载：各自独立 chunk，登录页与读者态不再下载用不到的重依赖
-// （AdminOpsTab→recharts、ReaderTab/DailyBriefTab→react-markdown）。每个 Tab 挂在独立
+// （AdminOpsTab→recharts、ReaderTab→react-markdown）。每个 Tab 挂在独立
 // Suspense 边界内，故加载新 Tab 不会波及已挂载 Tab（避免切换时整屏闪 fallback）。
 const DataTab = lazy(() => import('./components/DataTab'));
 const FetchTab = lazy(() => import('./components/FetchTab'));
 const FetchRunsTab = lazy(() => import('./components/FetchRunsTab'));
-const DailyBriefTab = lazy(() => import('./components/DailyBriefTab'));
+const GenerationFlowsTab = lazy(() => import('./components/GenerationFlowsTab'));
 const AdminOpsTab = lazy(() => import('./components/AdminOpsTab'));
+const TaxonomyReviewPanel = lazy(() => import('./components/admin/TaxonomyReviewPanel'));
 const ReaderWorkspace = lazy(() => import('./components/ReaderWorkspace'));
 // 移动设置栈(Wave3):桌面 880×576 设置柜的页面栈翻译,分区组件同源(components/settings/)。
 const MobileSettings = lazy(() => import('./components/mobile/MobileSettings'));
@@ -169,6 +170,7 @@ function BrandLogo({ logoError, onLogoError, rail = false }) {
 }
 
 export default function App() {
+  const reviewPath = typeof window !== 'undefined' ? window.location.pathname.match(/^\/review\/taxonomy(?:\/(\d+))?\/?$/) : null;
   // 断点变化只换阅读器视图，共同父组件持续持有阅读状态。
   const isMobile = useCompactLayout();
   const [nav, setNav] = useState(navFromHash);
@@ -769,7 +771,7 @@ export default function App() {
     ));
   }, []);
 
-  // 「默认显示中文标题」(issue #218):账号存服务端(乐观切换、失败回滚),游客只存本机;下发给阅读器与设置
+  // 「优先显示中文」(issue #218):账号存服务端(乐观切换、失败回滚),游客只存本机;下发给阅读器与设置
   const titlePreference = useTitlePreferenceState({
     isGuest, user: authState.user, onUserUpdated: handleUserUpdated, showToast,
   });
@@ -807,7 +809,8 @@ export default function App() {
     { id: 'runs', icon: History, label: '任务与运行', short: '运行', surface: 'collector' },
     // 「接入集成」页签已并入设置柜(交付通道三卡→设置·接入集成组);页签瘦身改名「AI 日报」
     // (只剩日报运营面),id 改为 'brief'(历史 hash #/mcp 由 hashToRoute 归一兼容)。
-    { id: 'brief', icon: Newspaper, label: 'AI 日报', short: '日报', surface: 'collector' },
+    // issue #72:公共日报成为多个生成流程之一,页签改名「生成流程」(导轨短名「生成」);id 与 #/brief 不变。
+    { id: 'brief', icon: Newspaper, label: '生成流程', short: '生成', surface: 'collector' },
     { id: 'admin', icon: ShieldCheck, label: '运维管理', short: '运维', adminOnly: true },
   ].filter(tab => {
     if (tab.onlyReader && !isReaderRole) return false;
@@ -858,14 +861,14 @@ export default function App() {
     );
   }
 
-  if (authState.status !== 'authenticated') {
+  if (authState.status !== 'authenticated' || (reviewPath && isGuest)) {
     return (
       <LoginScreen
         logoError={logoError}
         onLogoError={() => setLogoError(true)}
         onLogin={handleLogin}
         onLoginComplete={handleLoginComplete}
-        guestEnabled={guestAccessEnabled}
+        guestEnabled={!reviewPath && guestAccessEnabled}
         onGuestEnter={handleGuestEnter}
       />
     );
@@ -891,6 +894,18 @@ export default function App() {
         <span className="text-sm font-semibold">正在载入工作台</span>
         {arrivalOverlay}
       </div>
+    );
+  }
+
+  if (reviewPath) {
+    return (
+      <main className="app-shell h-[var(--vh-full)] overflow-y-auto p-4 md:p-6 font-sans">
+        <div className="mx-auto grid w-full max-w-5xl gap-4">
+          <div className="flex items-center justify-between gap-3"><a href="/#/admin/analysis" className="action-button action-button-quiet">返回管理台</a><button type="button" className="action-button action-button-quiet" onClick={handleLogout}>退出账号</button></div>
+          {isAdminRole ? <TabBoundary><TaxonomyReviewPanel showToast={showToast} proposalId={reviewPath[1] ? Number(reviewPath[1]) : null} /></TabBoundary> : <p role="alert" className="text-sm">此清单需要管理员账号，请退出后登录管理员账号</p>}
+          <Toast {...toast} onClose={hideToast} />
+        </div>
+      </main>
     );
   }
 
@@ -1111,7 +1126,7 @@ export default function App() {
             <div className={`tab-panel${readerView && (isMobile || !isReaderRole || activeTab === 'reader') ? '' : ' is-off'}`}>
               <TabBoundary>
                 <ReaderWorkspace
-                  key={`${readerEpoch}:${runtimeInfo.account_role || ''}`}
+                  key={`${readerEpoch}:${runtimeInfo.account_role || ''}:${authState.user?.username || ''}:${authGeneration()}`}
                   mobile={isMobile}
                   surfaceActive={readerView && (isMobile || !isReaderRole || activeTab === 'reader')}
                   themePref={theme}
@@ -1161,6 +1176,7 @@ export default function App() {
             <div className={`tab-panel${activeTab === 'fetch' && !readerView ? '' : ' is-off'}`}>
               <TabBoundary>
                 <FetchTab
+                  isActive={activeTab === 'fetch' && !readerView}
                   availableFetchers={availableFetchers}
                   showToast={showToast}
                   view={nav.views.fetch}
@@ -1169,6 +1185,7 @@ export default function App() {
                   onRunsChanged={markRunsDirty}
                   onViewArticles={viewArticlesForSource}
                   onViewRuns={viewRunsForSource}
+                  onViewFlows={() => jumpWithFocus('brief', null, null)}
                   onViewRunning={viewRunningTasks}
                   onSaveAsJob={saveSelectionAsJob}
                   pendingFocus={pendingFocus?.tab === 'fetch' ? pendingFocus.payload : null}
@@ -1199,11 +1216,13 @@ export default function App() {
           {mountedTabs.has('brief') && runtimeInfo.collector_enabled && (
             <div className={`tab-panel${activeTab === 'brief' && !readerView ? '' : ' is-off'}`}>
               <TabBoundary>
-                <DailyBriefTab
+                <GenerationFlowsTab
                   showToast={showToast}
                   collectorEnabled={runtimeInfo.collector_enabled}
                   isAdmin={runtimeInfo.account_role === 'admin'}
+                  isActive={activeTab === 'brief' && !readerView}
                   onOpenModelConfig={() => openSettings('credentials')}
+                  onViewSource={focusSourceNode}
                 />
               </TabBoundary>
             </div>

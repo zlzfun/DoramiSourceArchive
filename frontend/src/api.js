@@ -32,8 +32,9 @@ async function handleApiError(response, defaultMsg) {
   try {
     const data = await response.json();
     if (data.message) msg = data.message;
+    else if (data.detail?.message) msg = data.detail.message;
     else if (data.detail) msg = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
-    code = typeof data.code === 'string' ? data.code : '';
+    code = typeof data.code === 'string' ? data.code : (typeof data.detail?.code === 'string' ? data.detail.code : '');
   } catch { /* use defaultMsg */ }
   const error = new Error(msg);
   error.status = response.status;
@@ -79,6 +80,19 @@ async function request(path, { method = 'GET', body, errorMsg, ...opts } = {}) {
   }
   if (!res.ok) await handleApiError(res, errorMsg);
   return res.json();
+}
+
+// Reader projections are private to the request's account, including late failures.
+async function readerRequest(path, options) {
+  const generation = authGeneration();
+  try {
+    const data = await request(path, options);
+    if (generation !== authGeneration() || options?.signal?.aborted) throw new DOMException('Session changed', 'AbortError');
+    return data;
+  } catch (error) {
+    if (generation !== authGeneration() || options?.signal?.aborted) throw new DOMException('Session changed', 'AbortError');
+    throw error;
+  }
 }
 
 // 把 filters 对象里的非空项追加到 URLSearchParams（空串/null/undefined 跳过）。
@@ -527,11 +541,12 @@ export function fetchArticles(filters = {}, limit = 100, skip = 0, includeTotal 
   if (includeContent !== undefined) params.append('include_content', includeContent ? 'true' : 'false');
   if (includeExtensions !== undefined) params.append('include_extensions', includeExtensions ? 'true' : 'false');
   withFilters(params, filters);
-  return request(`/articles?${params}`, { ...fetchOptions, errorMsg: '获取文章列表失败' });
+  return readerRequest(`/articles?${params}`, { ...fetchOptions, errorMsg: '获取文章列表失败' });
 }
 
 export function fetchArticle(id, options = {}) {
-  return request(`/articles/${enc(id)}`, { ...options, errorMsg: '获取文章详情失败' });
+  const { withInterest = false, ...requestOptions } = options;
+  return readerRequest(`/articles/${enc(id)}${withInterest ? '?with_interest=true' : ''}`, { ...requestOptions, errorMsg: '获取文章详情失败' });
 }
 
 export function fetchArticleAnalysis(id, options = {}) {
@@ -736,27 +751,30 @@ export function getXApiQuota() {
   return request('/x-api/quota', { errorMsg: '获取 X API 用量失败' });
 }
 
-export function getDailyBriefConfig() {
-  return request('/daily-brief/config', { errorMsg: '获取日报配置失败' });
+// ── 生成流程(issue #72):公共日报、GitHub Trending 精读等平台自己定时生成的东西 ──
+// 一次取全所有流程的现状(泳道页);改开关 / cron / 配置;手动触发;阶段进度;往期。
+
+export function fetchGenerationFlows() {
+  return request('/generation-flows', { errorMsg: '获取生成流程失败' });
 }
 
-export function saveDailyBriefConfig(payload) {
-  return request('/daily-brief/config', { method: 'POST', body: payload, errorMsg: '保存日报配置失败' });
+export function saveGenerationFlow(flowId, payload) {
+  return request(`/generation-flows/${encodeURIComponent(flowId)}/config`, { method: 'POST', body: payload, errorMsg: '保存失败' });
 }
 
-export function getDailyBriefPipeline() {
-  return request('/daily-brief/pipeline', { errorMsg: '获取日报生成管线失败' });
+export async function runGenerationFlow(flowId) {
+  // 后台任务:提交拿 job_id,再轮询 /api/jobs/{id} 取最终结果;阶段进度由调用方另外轮询 progress。
+  const { job_id: jobId } = await request(`/generation-flows/${encodeURIComponent(flowId)}/generate`, { method: 'POST', errorMsg: '生成失败' });
+  return pollJob(jobId, { defaultError: '生成失败' });
 }
 
-export function getDailyBriefProgress() {
-  return request('/daily-brief/progress', { errorMsg: '获取日报进度失败' });
+export function fetchGenerationFlowProgress(flowId) {
+  return request(`/generation-flows/${encodeURIComponent(flowId)}/progress`, { errorMsg: '获取生成进度失败' });
 }
 
-export async function generateDailyBrief(payload = {}) {
-  // 生成已改为后台任务：提交拿 job_id，再轮询 /api/jobs/{id} 取最终结果（result）。
-  // 细粒度阶段动画仍由调用方轮询 /api/daily-brief/progress 驱动，与此互补。
-  const { job_id: jobId } = await request('/daily-brief/generate', { method: 'POST', body: payload, errorMsg: '生成日报失败' });
-  return pollJob(jobId, { defaultError: '生成日报失败' });
+export function fetchGenerationFlowPeriods(flowId, page = 1, pageSize = 10) {
+  const params = new URLSearchParams({ page, page_size: pageSize });
+  return request(`/generation-flows/${encodeURIComponent(flowId)}/periods?${params}`, { errorMsg: '获取往期失败' });
 }
 
 // ==================== 归档同步（导出/导入，非 JSON 响应） ====================
@@ -1006,12 +1024,29 @@ export function confirmOpmlImport(opml, urls) {
 }
 
 // ==================== 我的早报 / 显式兴趣 ====================
-export function fetchInterestCatalog(options = {}) {
-  return request('/reader/interests/catalog', { ...options, errorMsg: '获取兴趣目录失败' });
+export function fetchInterestCatalog({ q = '', cursor = 0, ...options } = {}) {
+  const query = new URLSearchParams({ q, cursor: String(cursor) });
+  return request(`/reader/interests/catalog?${query}`, { ...options, errorMsg: '获取兴趣目录失败' });
+}
+
+export function saveCustomInterest(body, id = null) {
+  return request(`/reader/interests/custom${id == null ? '' : `/${id}`}`, {
+    method: id == null ? 'POST' : 'PUT', body, errorMsg: '保存自定义兴趣失败',
+  });
+}
+
+export function deleteCustomInterest(id, revision) {
+  return request(`/reader/interests/custom/${id}?expected_revision=${revision}`, {
+    method: 'DELETE', errorMsg: '移除自定义兴趣失败',
+  });
+}
+
+export function previewCustomInterest(body) {
+  return request('/reader/interests/custom/preview', { method: 'POST', body, errorMsg: '预览兴趣失败' });
 }
 
 export function fetchInterests(options = {}) {
-  return request('/reader/interests', { ...options, errorMsg: '获取我的兴趣失败' });
+  return readerRequest('/reader/interests', { ...options, errorMsg: '获取我的兴趣失败' });
 }
 
 // 早报页横幅「稍后再说」:只做引导完成的条件迁移,不碰兴趣集合(响应带 brief_rebuild_status)
@@ -1027,10 +1062,6 @@ export function saveInterests(items, { completeOnboarding = false } = {}) {
 
 export function ensurePersonalBrief() {
   return request('/reader/briefs/today/ensure', { method: 'POST', errorMsg: '准备今日早报失败' });
-}
-
-export function rebuildPersonalBrief() {
-  return request('/reader/briefs/today/rebuild', { method: 'POST', errorMsg: '重新编排今日早报失败' });
 }
 
 export function fetchTodayPersonalBrief(options = {}) {
@@ -1223,8 +1254,30 @@ export function createIngestToken(payload) {
   return request('/admin/ingest/tokens', { method: 'POST', body: payload, errorMsg: '签发收录令牌失败' });
 }
 
+// 开 / 关这个令牌「可以自行登记来源」的权限(issue #344 第二个 PR);返回更新后的令牌。
+export function updateIngestToken(tokenId, payload) {
+  return request(`/admin/ingest/tokens/${encodeURIComponent(tokenId)}`, { method: 'PATCH', body: payload, errorMsg: '修改失败' });
+}
+
 export function revokeIngestToken(tokenId) {
   return request(`/admin/ingest/tokens/${encodeURIComponent(tokenId)}/revoke`, { method: 'POST', errorMsg: '吊销失败' });
+}
+
+// 推送绑定(issue #344):令牌只能往它绑定的源推。三个调用都返回更新后的令牌(带 bindings)或登记结果。
+export function bindIngestSource(tokenId, sourceId) {
+  return request(`/admin/ingest/tokens/${encodeURIComponent(tokenId)}/bindings`, {
+    method: 'POST', body: { source_id: sourceId }, errorMsg: '绑定失败',
+  });
+}
+
+export function unbindIngestSource(tokenId, sourceId) {
+  return request(`/admin/ingest/tokens/${encodeURIComponent(tokenId)}/bindings/${encodeURIComponent(sourceId)}`, {
+    method: 'DELETE', errorMsg: '解绑失败',
+  });
+}
+
+export function registerIngestSource(payload) {
+  return request('/admin/ingest/sources', { method: 'POST', body: payload, errorMsg: '登记失败' });
 }
 
 export function fetchIngestSources() {
@@ -1431,4 +1484,28 @@ export function saveRemoteSyncSchedule(payload) {
     body: payload,
     errorMsg: '保存定时同步配置失败',
   });
+}
+
+// Human review inbox and durable notification receipts (#298).
+export function fetchReviewProposals(filters = {}) {
+  const query = withFilters(new URLSearchParams(), filters).toString();
+  return request(`/admin/taxonomy/review-proposals${query ? `?${query}` : ''}`, { errorMsg: '获取审核清单失败' });
+}
+export function fetchReviewProposal(id) {
+  return request(`/admin/taxonomy/review-proposals/${enc(id)}`, { errorMsg: '获取提案失败' });
+}
+export async function aiReviewProposal(id, body) {
+  const result = await request(`/admin/taxonomy/review-proposals/${enc(id)}/ai-review`, {
+    method: 'POST', body, errorMsg: '发起 AI 审核失败',
+  });
+  return pollJob(result.job_id, { defaultError: 'AI 审核未完成' });
+}
+export function decideReviewProposal(id, body) {
+  return request(`/admin/taxonomy/review-proposals/${enc(id)}/decide`, { method: 'POST', body, errorMsg: '处理提案失败' });
+}
+export function groupReviewProposals(body) {
+  return request('/admin/taxonomy/review-proposals/group', { method: 'POST', body, errorMsg: '归组提案失败' });
+}
+export function fetchReviewNotifications() {
+  return request('/admin/taxonomy/review-notifications', { errorMsg: '获取投递记录失败' });
 }

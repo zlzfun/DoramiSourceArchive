@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional
 from urllib.parse import urlsplit
 
-from sqlalchemy import func
+from sqlalchemy import case, func, or_, update
 from sqlmodel import Session, select
 
 from models.content import BaseContent, PodcastEpisodeContent, SocialPostContent, WebPageArticleContent
@@ -42,7 +42,7 @@ from models.db import (
     SourceConfigRecord,
     SourceIdentityKeyRecord,
 )
-from services import ingest_policy, item_url_identity, source_catalog, source_identity
+from services import ingest_policy, item_url_identity, social_ingest, source_catalog, source_identity
 from services.source_visibility import hidden_source_ids
 
 
@@ -50,6 +50,9 @@ TOKEN_PREFIX = "ding_"
 CHANNEL_PUSH = "push"
 MAX_BATCH = 100
 DEFAULT_DAILY_LIMIT = 500
+# 令牌自己登记来源(issue #344 第二个 PR):每个令牌每天(UTC)最多登记的个数。
+REGISTER_DAILY_LIMIT = 20
+REGISTER_PATH = "/api/public/ingest/v1/sources"
 
 KINDS = ("article", "social_post", "podcast_episode")
 CONTENT_TYPE_BY_KIND = {
@@ -104,6 +107,17 @@ EXTENSION_KEYS = {
     "podcast_episode": frozenset({"author", "tags", "image_url", "episode", "season"}),
 }
 
+# 各类条目实际使用的顶层字段。请求模型三类共用一份,调用方把别的类型的字段带进来(给文章带
+# ``media_urls``、给社交帖带 ``audio_url``)不报错也不生效,所以在回执里点出来(issue #341)。
+_COMMON_FIELDS = frozenset({"kind", "source", "url", "title", "content", "publish_date", "note", "extensions"})
+FIELDS_BY_KIND = {
+    "article": _COMMON_FIELDS | {"guid", "summary"},
+    "social_post": _COMMON_FIELDS | {
+        "platform", "post_id", "author", "lang", "media_urls", "quoted", "reposted", "raw",
+    },
+    "podcast_episode": _COMMON_FIELDS | {"guid", "summary", "audio_url", "audio_mime", "duration_seconds"},
+}
+
 _UNSAFE_ID = re.compile(r"[^a-z0-9_]+")
 
 
@@ -134,7 +148,10 @@ def create_token(
     actor: str,
     created_by: str,
     daily_limit: int = DEFAULT_DAILY_LIMIT,
+    can_register_sources: bool = False,
+    commit: bool = True,
 ) -> tuple[IngestTokenRecord, str]:
+    """签发令牌。``commit=False`` 时只 flush,由调用方与后续写入(推送绑定)一起提交。"""
     actor = re.sub(r"\s+", " ", str(actor or "").strip())[:60]
     if not actor:
         raise ValueError("actor 不能为空")
@@ -147,10 +164,14 @@ def create_token(
         is_active=True,
         created_by=str(created_by or ""),
         created_at=_now(),
+        can_register_sources=bool(can_register_sources),
     )
     session.add(record)
-    session.commit()
-    session.refresh(record)
+    if commit:
+        session.commit()
+        session.refresh(record)
+    else:
+        session.flush()
     return record, token
 
 
@@ -177,6 +198,51 @@ def authenticate(session: Session, raw_token: str) -> Optional[IngestTokenRecord
     return record
 
 
+def _utc_day() -> str:
+    return dt.datetime.now(dt.timezone.utc).date().isoformat()
+
+
+def registered_today(record: IngestTokenRecord) -> int:
+    """这个令牌今天(UTC)已经登记的来源数。"""
+    return int(record.register_count or 0) if record.register_day == _utc_day() else 0
+
+
+def reserve_registration(session: Session, token_id: int) -> bool:
+    """占一个今天的登记名额;到上限返回 False。调用方提交(回滚即退还)。
+
+    一条语句完成「看有没有名额 + 记一笔」:并发的两次登记不会都看到同一个旧计数。计数记在令牌行上,
+    源之后被删掉或解绑也不回退。
+    """
+    day = _utc_day()
+    result = session.execute(
+        update(IngestTokenRecord)
+        .where(
+            IngestTokenRecord.id == token_id,
+            or_(IngestTokenRecord.register_day != day, IngestTokenRecord.register_count < REGISTER_DAILY_LIMIT),
+        )
+        .values(
+            register_count=case((IngestTokenRecord.register_day == day, IngestTokenRecord.register_count + 1), else_=1),
+            register_day=day,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    return bool(result.rowcount)
+
+
+def set_register_permission(session: Session, token_id: int, enabled: bool) -> Optional[IngestTokenRecord]:
+    """开 / 关「可以自己登记来源」。令牌不存在返回 None;已吊销的抛 ValueError。提交在这里。"""
+    record = session.get(IngestTokenRecord, token_id)
+    if record is None:
+        return None
+    if not record.is_active or record.revoked_at:
+        raise ValueError("令牌已吊销")
+    record.can_register_sources = bool(enabled)
+    session.add(record)
+    session.commit()
+    session.refresh(record)
+    return record
+
+
 def serialize_token(record: IngestTokenRecord) -> dict[str, Any]:
     return {
         "id": record.id,
@@ -188,6 +254,9 @@ def serialize_token(record: IngestTokenRecord) -> dict[str, Any]:
         "created_at": record.created_at,
         "last_used_at": record.last_used_at,
         "revoked_at": record.revoked_at,
+        "can_register_sources": bool(record.can_register_sources),
+        "registered_today": registered_today(record),
+        "register_daily_limit": REGISTER_DAILY_LIMIT,
     }
 
 
@@ -528,7 +597,10 @@ def resolve_source(ctx: BatchContext, kind: str, source: dict[str, Any], *, item
     feed_url = str(source.get("feed_url") or "").strip()
     site = str(source.get("url") or source.get("site") or "").strip()
     if feed_url:
-        hit = ctx.web_index.feeds.get(canonical_feed(feed_url))
+        # 源行上的 feed 地址,或文章源按 feed 登记时留下的身份键(issue #344)。
+        hit = ctx.web_index.feeds.get(canonical_feed(feed_url)) or _existing_identity(
+            ctx.session, source_identity.identity_key("web", "feed", canonical_feed(feed_url))
+        )
         # 形态不同的源(例如往文章 RSS 的 feed 推播客单集)不算命中,继续往下解析。
         if hit and _shape_mismatch(ctx, hit, kind) is None:
             _check_target(ctx, hit, kind)
@@ -577,6 +649,206 @@ def resolve_source(ctx: BatchContext, kind: str, source: dict[str, Any], *, item
         resolved.hint["podcast_feed_url"] = feed_url
     ctx.planned[key] = resolved
     return resolved
+
+
+# ── 登记来源前的占用探测(issue #344 第二个 PR,检视 R1 #1 / #2) ─────────────────
+
+
+def claimed_address(ctx: BatchContext, kind: str, address: str) -> Optional[str]:
+    """这个地址上的文章现在会被认到哪个已有的文章源;认不到返回 None。
+
+    与收录时按链接认出处走同一套:路径前缀、主机兜底、站点身份键。登记一个新来源时,它给的每个会进入这些
+    索引的地址都要先过这一关——否则新源一建,原来认到别的源的链接就改认它了。
+    只对文章有意义:社交帖按账号身份键认,播客按 feed 身份键认,都不看地址前缀。「这个 feed 本身已经是某个
+    源的 feed」不在这里查:``resolve_source`` 按 feed 索引与 feed 身份键查过了。
+    """
+    url = str(address or "").strip()
+    if not url or kind != "article":
+        return None
+    accept = _accepts_kind(ctx, kind)
+    hit = _match_prefix(ctx.web_index, url, accept=accept) or _match_host(ctx, url, kind)
+    if hit:
+        return hit
+    site_key = _site_key(url)
+    hit = _existing_identity(ctx.session, source_identity.identity_key("web", "site", site_key)) if site_key else None
+    return hit if hit and accept(hit) else None
+
+
+def identity_owner(ctx: BatchContext, key: str) -> Optional[str]:
+    """这个身份键现在归哪个源(X 身份索引:预设、配置行、身份键表;其余看身份键表);没有主人返回 None。"""
+    return ctx.x_index.get(key) or _existing_identity(ctx.session, key)
+
+
+# ── 令牌推送:只在绑定的源里解析(issue #344) ───────────────────────────────────
+
+# 合集源(不限出处)的 id 前缀:只有登记接口能建,见 ``services.ingest_bindings.register_source``。
+OPEN_SOURCE_PREFIX = "push_"
+
+
+def _source_identity_keys(ctx: BatchContext, source_id: str) -> set[str]:
+    """这个源登记的身份键:X 身份索引(预设、配置行、身份键表)加身份键表里的其它键。"""
+    keys = {key for key, sid in ctx.x_index.items() if sid == source_id}
+    keys.update(
+        row.key for row in ctx.session.exec(
+            select(SourceIdentityKeyRecord).where(SourceIdentityKeyRecord.source_id == source_id)
+        ).all()
+    )
+    return keys
+
+
+def source_is_open(ctx: BatchContext, source_id: str) -> bool:
+    """不限出处的源(合集):登记时没有给账号 / 站点,一个源里可以有很多出处的内容。
+
+    认法是结构性的:id 以 ``push_`` 开头且没有身份键。不靠「查不到身份」推导——存量的旧导入行
+    也可能没有身份键,它们仍是某个账号的源。
+    """
+    return source_id.startswith(OPEN_SOURCE_PREFIX) and not _source_identity_keys(ctx, source_id)
+
+
+def feed_identity_key(feed_url: str) -> str:
+    """文章源按 feed 登记时留下的身份键(``web:feed:<规范地址>``)。"""
+    return source_identity.identity_key("web", "feed", canonical_feed(feed_url))
+
+
+def _feed_identity(ctx: BatchContext, feed_url: str) -> Optional[str]:
+    return _existing_identity(ctx.session, feed_identity_key(feed_url))
+
+
+def _social_identity(source: dict[str, Any]) -> tuple[str, str, str]:
+    platform = str(source.get("platform") or "x").strip().casefold() or "x"
+    return platform, str(source.get("handle") or "").strip(), str(source.get("user_id") or "").strip()
+
+
+def _derived_social_id(platform: str, handle: str) -> str:
+    if not source_identity.normalize_handle(handle):
+        return ""
+    try:
+        return source_identity.derive_social_source_id(platform, handle)
+    except ValueError:  # 清洗后为空的账号名(「!!!」之类)
+        return ""
+
+
+def _check_author(ctx: BatchContext, source_id: str, kind: str, author: dict[str, Any]) -> None:
+    """账号源只收这个账号的帖子(转推时顶层作者是转推者,即这个账号);合集源不核对。"""
+    if kind != "social_post" or source_is_open(ctx, source_id):
+        return
+    platform, handle, user_id = _social_identity(author)
+    keys = set(source_identity.social_identity_keys(platform, handle=handle, user_id=user_id))
+    source_keys = _source_identity_keys(ctx, source_id)
+    user_key = source_identity.identity_key(platform, "user_id", user_id) if user_id else ""
+    source_users = {key for key in source_keys if key.startswith(f"{platform}:user_id:")}
+    if user_key and source_users:
+        matched = user_key in source_users  # 账号名对得上、稳定 id 对不上:改名后旧账号名被他人接手
+    else:
+        matched = bool(keys & source_keys) or _derived_social_id(platform, handle) == source_id
+    if not matched:
+        raise IngestRejected(f"这条帖子的作者不是来源 {source_id} 的账号")
+
+
+def _match_bound(
+    ctx: BatchContext, kind: str, source: dict[str, Any], item_url: str, allowed: frozenset[str]
+) -> Optional[str]:
+    """按作者账号 / feed / 链接认出处,只认 ``allowed`` 里形态相符的源;认不出返回 None。"""
+
+    def accept(source_id: str) -> bool:
+        return source_id in allowed and _shape_mismatch(ctx, source_id, kind) is None
+
+    if kind == "social_post":
+        platform, handle, user_id = _social_identity(source)
+        user_key = source_identity.identity_key(platform, "user_id", user_id) if user_id else ""
+        for key in source_identity.social_identity_keys(platform, handle=handle, user_id=user_id):
+            hit = ctx.x_index.get(key) if platform == "x" else _existing_identity(ctx.session, key)
+            if not hit or not accept(hit):
+                continue
+            if user_key and key != user_key and _known_user_ids(ctx, platform, hit) - {user_key}:
+                continue  # 同 ``resolve_source``:按账号名命中的源登记过另一个稳定 id
+            return hit
+        derived = _derived_social_id(platform, handle)
+        # 同名 id 已存在但没有登记身份键(旧导入行):沿用。登记过身份键的源以上面的身份键为准——
+        # 账号名对得上、稳定 id 对不上时不能再从这里绕回去(检视 R1 #5)。
+        if not derived or not accept(derived) or source_is_open(ctx, derived):
+            return None
+        return None if _source_identity_keys(ctx, derived) else derived
+
+    feed_url = str(source.get("feed_url") or "").strip()
+    site = str(source.get("url") or source.get("site") or "").strip()
+    if feed_url:
+        hit = ctx.web_index.feeds.get(canonical_feed(feed_url)) or _feed_identity(ctx, feed_url)
+        if hit and accept(hit):
+            return hit
+    if kind == "podcast_episode":
+        if not feed_url:
+            raise IngestRejected("播客单集需要节目 feed 地址")
+        key = source_identity.identity_key("podcast", "feed", canonical_feed(feed_url))
+        hit = _existing_identity(ctx.session, key)
+        return hit if hit and accept(hit) else None
+    lookup_url = site or item_url
+    if not lookup_url:
+        return None
+    hit = _match_prefix(ctx.web_index, lookup_url, accept=accept)
+    if hit:
+        return hit
+    hit = _match_host(ctx, lookup_url, kind)
+    if hit and accept(hit):
+        return hit
+    hit = _existing_identity(ctx.session, source_identity.identity_key("web", "site", _site_key(lookup_url)))
+    return hit if hit and accept(hit) else None
+
+
+def resolve_bound_source(
+    ctx: BatchContext,
+    kind: str,
+    source: dict[str, Any],
+    *,
+    allowed: frozenset[str],
+    author: Optional[dict[str, Any]] = None,
+    item_url: str = "",
+    can_register: bool = False,
+) -> ResolvedSource:
+    """令牌推送的出处解析:只在这个令牌绑定的源(``allowed``)里找,永不建源。
+
+    1. 带了 ``source.source_id``:必须在 ``allowed`` 里;
+    2. 没带:按作者账号 / feed / 链接在 ``allowed`` 里认;认不出时,``allowed`` 里恰好有一个形态相符的
+       合集源就进它;
+    3. 账号源核对帖子的作者。
+    """
+    # 有登记权限的令牌:拒收原因里点出可以先自己登记(``can_register``,issue #344 第二个 PR)。
+    register_hint = f";也可以先登记来源(POST {REGISTER_PATH})" if can_register else ""
+    if not allowed:
+        raise IngestRejected(f"这个令牌还没有绑定来源;请管理员在运维「自定源与收录」里绑定{register_hint}")
+    if kind != "social_post":
+        for candidate in (item_url, source.get("url"), source.get("site"), source.get("feed_url")):
+            if _social_only_host(str(candidate or "")):
+                raise IngestRejected("x.com / twitter.com 的链接只收社交帖,请按 kind=social_post 推送")
+    who = dict(author or {})
+    if kind == "social_post" and not (who.get("handle") or who.get("user_id")):
+        who = dict(source)
+    # 作者对象没有平台字段:核对用帖子自己的平台(``social_source`` 整理进 ``source.platform``),
+    # 否则别的平台上的同名账号会被当成 X 账号放进来(检视 R1 #2)。
+    who["platform"] = source.get("platform") or "x"
+    explicit = str(source.get("source_id") or "").strip()
+    if explicit:
+        if explicit not in allowed:
+            raise IngestRejected(f"这个令牌没有绑定来源 {explicit}")
+        target = explicit
+    else:
+        target = _match_bound(ctx, kind, source, item_url, allowed) or ""
+        if not target:
+            fallback = sorted(
+                sid for sid in allowed
+                if source_is_open(ctx, sid) and _shape_mismatch(ctx, sid, kind) is None
+            )
+            if len(fallback) != 1:
+                raise IngestRejected(
+                    f"认不出这一条的出处;请给 source.source_id(这个令牌绑定的来源之一){register_hint}"
+                )
+            target = fallback[0]
+    # 三条路的结果都要查目标还在:源被删掉后留下的绑定不能让存储层把它补建回来(检视 R1 #1)。
+    if not source_catalog.get(ctx.session, target).known:
+        raise IngestRejected(f"来源 {target} 不存在")
+    _check_target(ctx, target, kind)
+    _check_author(ctx, target, kind, who)
+    return ResolvedSource(source_id=target)
 
 
 # ── 条目 ────────────────────────────────────────────────────────────────────
@@ -628,14 +900,26 @@ _LIST_EXTENSION_KEYS = frozenset({"tags", "media_urls"})
 _INT_EXTENSION_KEYS = frozenset({"episode", "season"})
 
 
-def _extensions(kind: str, raw: Any) -> dict[str, Any]:
-    """按 kind 的白名单取扩展键,并规整类型;值不合法时拒收该条(实现检视 R1 #12)。"""
+def _extensions(kind: str, raw: Any, warnings: Optional[list[str]] = None) -> dict[str, Any]:
+    """按 kind 的白名单取扩展键,并规整类型;值不合法时拒收该条(实现检视 R1 #12)。
+
+    白名单之外的键不入库,键名记进 ``warnings``(issue #341:此前静默丢弃,调用方无从知道)。
+    """
     if raw is None:
         return {}
     if not isinstance(raw, dict):
         raise IngestRejected("extensions 必须是对象")
     allowed = EXTENSION_KEYS[kind]
     out: dict[str, Any] = {}
+    dropped = [str(key) for key, value in raw.items() if key not in allowed and value is not None]
+    if dropped and warnings is not None:
+        # 写在 extensions 里、其实是顶层字段的(quoted / reposted / raw …)单独点出来。
+        misplaced = [key for key in dropped if key in FIELDS_BY_KIND[kind] - {"extensions", "kind"}]
+        other = [key for key in dropped if key not in misplaced]
+        if misplaced:
+            warnings.append(f"这些字段要放在条目顶层,不在 extensions 里:{'、'.join(misplaced)}")
+        if other:
+            warnings.append(f"extensions 里未采用的键:{'、'.join(other)}(已忽略)")
     for key, value in raw.items():
         if key not in allowed or value is None:
             continue
@@ -663,18 +947,31 @@ def _extensions(kind: str, raw: Any) -> dict[str, Any]:
 
 
 def build_content(
-    kind: str, source_id: str, item: dict[str, Any], *, id_prefix: str = "", channel: str = CHANNEL_PUSH
+    kind: str,
+    source_id: str,
+    item: dict[str, Any],
+    *,
+    id_prefix: str = "",
+    channel: str = CHANNEL_PUSH,
+    warnings: Optional[list[str]] = None,
 ) -> BaseContent:
+    if kind == "social_post":
+        # 社交帖先整理成入库形状(结构化字段或 X 原始 JSON 两种给法,见 social_ingest);批处理在
+        # 出处解析之前已经整理过,这里对已整理的条目是空操作。
+        try:
+            item, _notes = social_ingest.prepare(item)
+        except social_ingest.SocialPayloadRejected as exc:
+            raise IngestRejected(str(exc)) from exc
     item_id = item_id_for(kind, source_id, item, prefix=id_prefix)
     url = str(item.get("url") or "").strip()
     publish_date = str(item.get("publish_date") or "").strip() or _now()
     text = str(item.get("content") or item.get("text") or "")
     title = str(item.get("title") or "").strip()
-    extensions = _extensions(kind, item.get("extensions"))
+    extensions = _extensions(kind, item.get("extensions"), warnings)
     if kind == "social_post":
-        post_id = str(item.get("post_id") or "").strip()
-        author = item.get("author") if isinstance(item.get("author"), dict) else {}
-        handle = str(author.get("handle") or "").strip().lstrip("@")
+        social = item["_social"]
+        post_id = social["post_id"]
+        handle = social["author_handle"]
         content: BaseContent = SocialPostContent(
             id=item_id,
             title=title or (text.strip().splitlines()[0][:80] if text.strip() else f"post {post_id}"),
@@ -683,15 +980,7 @@ def build_content(
             content=text,
             has_content=bool(text),
             platform=str(item.get("platform") or "x"),
-            author_id=str(author.get("user_id") or ""),
-            author_handle=handle,
-            author_name=str(author.get("name") or ""),
-            author_avatar_url=str(author.get("avatar_url") or ""),
-            author_avatar_url_large=str(author.get("avatar_url") or ""),
-            post_id=post_id,
-            lang=str(extensions.get("lang") or ""),
-            tags=list(extensions.get("tags") or []),
-            media_urls=[str(value) for value in (extensions.get("media_urls") or [])][:20],
+            **{**social, "tags": list(social.get("tags") or extensions.get("tags") or [])},
         )
     elif kind == "podcast_episode":
         audio_url = str(item.get("audio_url") or "").strip()

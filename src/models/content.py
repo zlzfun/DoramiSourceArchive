@@ -399,3 +399,21 @@ class GitHubTrendingDigestContent(BaseContent):
 
     items_json: str = field(default="[]", metadata={"description": "当日榜单结构化数组 JSON"})
     repo_count: int = field(default=0, metadata={"description": "榜单条目数"})
+
+
+@dataclass
+class TrendingPicksContent(BaseContent):
+    """GitHub 本周精选:生成流程的产出(issue #72 / #356),写进系统源 ``dorami_trending_picks``。
+
+    每周直接抓取 GitHub Trending 周榜并补读候选仓库首屏 README,挑出值得了解的项目并生成当期焦点标题与
+    一段平实的技术说明。模型只给结构化条目,正文由代码确定性渲染(``items`` 是枢纽,Markdown 是渲染)。
+    """
+    content_type: ClassVar[str] = "trending_picks"
+
+    report_date: str = field(default="", metadata={"description": "这一期的日期 YYYY-MM-DD(北京时间)"})
+    items: List[Dict[str, Any]] = field(default_factory=list, metadata={"description": "挑出的仓库:repo / url / description / language / stars / stars_today / group / note / summary"})
+    picks_count: int = field(default=0, metadata={"description": "挑出的仓库数"})
+    repo_count: int = field(default=0, metadata={"description": "所用榜单的条目数"})
+    trending_article_id: str = field(default="", metadata={"description": "这一期对应的周榜标识(如 weekly_2026-W49)"})
+    llm_model: str = field(default="", metadata={"description": "生成所用模型"})
+    generated_at: str = field(default="", metadata={"description": "生成完成时间 (ISO)"})

@@ -15,7 +15,7 @@ from sqlalchemy import literal_column, or_
 from api.textutils import _date_end_value, _json_loads, _split_csv
 from models.content import BaseContent
 from models.db import ArticleRecord
-from services import content_classification, podcast_premium
+from services import content_classification, podcast_premium, source_catalog
 from services.paper_content import strip_layout_markers
 from services.title_cache import cached_title
 from storage.fts import build_search_components, fts_search_ids
@@ -250,6 +250,7 @@ def apply_article_query_filters(
         fetched_date_start: Optional[str] = None,
         fetched_date_end: Optional[str] = None,
         ingest_channel: Optional[str] = None,
+        exclude_system_sources: bool = False,
         session=None,
 ):
     if content_type:
@@ -270,6 +271,9 @@ def apply_article_query_filters(
     if source_id_list:
         query = query.where(ArticleRecord.source_id.in_(source_id_list))
     exclude_source_id_list = _split_csv(exclude_source_ids)
+    if exclude_system_sources:
+        # 知识台账不列系统源的条目(公共日报、其它生成流程的产出):名单在策展源目录里(issue #72)
+        exclude_source_id_list = sorted({*exclude_source_id_list, *source_catalog.system_source_ids()})
     if exclude_source_id_list:
         query = query.where(ArticleRecord.source_id.notin_(exclude_source_id_list))
 
@@ -482,6 +486,12 @@ def serialize_article_list_item(
         record.content_type != "podcast_episode" or include_podcast_diagnostics
     ):
         item["extensions_json"] = record.extensions_json or "{}"
+    if record.content_type == "social_post" and (include_content or include_extensions):
+        # 推文译文(issue #349):与 title_zh 同一做法——只在缓存的指纹仍对得上当前原文时才给,
+        # 前端不自己校验缓存。只随带正文的推文载荷给(卡片要同时拿到原文与译文才切得动)。
+        from services.reader_ai import cached_social_translation
+
+        item["social_zh"] = cached_social_translation(content, ext)
     return item
 
 

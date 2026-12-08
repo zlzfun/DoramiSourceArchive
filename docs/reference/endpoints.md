@@ -23,15 +23,23 @@
 - `GET /api/feed/articles.md` — same filtered records as a Markdown batch; capped at 200 records
 
 **Ingest**(issue #262,契约 [`contracts/ingest_push.md`](../contracts/ingest_push.md))
-- `POST /api/public/ingest/v1/items` — 收录:`ding_` 令牌推送(通道 `push`)或管理员会话「单条收录」(通道 `manual`);`/api/public/*` 免会话门控,会话由路由自己核对(只认 admin)
-- `/api/admin/ingest/*` — 收录令牌签发 / 吊销,收录源列入 / 下架 / 恢复 / 改名
+- `POST /api/public/ingest/v1/items` — 收录:`ding_` 令牌推送(通道 `push`;只能推它绑定的源,不建源,issue #344)或管理员会话「单条收录」(通道 `manual`;认出处、认不出建临时源);`/api/public/*` 免会话门控,会话由路由自己核对(只认 admin);社交帖可带 `media_urls` / `quoted` / `reposted` 或 X API 原始 JSON `raw`,逐条回执的 `warnings` 列出没被采用的内容(issue #341)
+- `POST /api/public/ingest/v1/sources` — 令牌自己登记来源(issue #344 第二个 PR):只认有登记权限的 `ding_` 令牌(管理员会话 401);登记的源先是待列入并绑定给这个令牌,出处已有来源回 409(`detail.source_id` / `detail.bound`),每个令牌每天(UTC)最多 20 个(429)
+- `/api/admin/ingest/*` — 收录令牌签发 / 吊销,令牌的登记权限(`PATCH /api/admin/ingest/tokens/{id}` `{can_register_sources}`),推送绑定(`POST` / `DELETE /api/admin/ingest/tokens/{id}/bindings[/{source_id}]`),登记不带抓取的源(`POST /api/admin/ingest/sources`),收录源列入 / 下架 / 恢复 / 改名
 - `POST /api/import/social-posts` — 已退役(issue #262):外部社交内容按 `kind=social_post` 推送
 
 **Archive Sync** (collector → reader, see [Archive Sync](../architecture/archive-sync.md))
 - `GET /api/archive/export/articles.jsonl` — collector exports archive records as JSON Lines
 - `POST /api/archive/import/articles.jsonl` — reader imports them (admin-only; no public fetch)
 
-**Daily Brief** (collector/admin-gated; surfaced in the 「AI 日报」 tab)
+**Generation Flows** (collector/admin-gated; the 「生成流程」 tab — issue #72)
+- `GET /api/generation-flows` — every registered flow in one call: name / source id / phases, the input summary, switch / cron / next run, progress, last result (`success` / `skipped` / `failed` + reason), latest period, last 7 days, total periods, and the config form rows (`form`) with current values
+- `POST /api/generation-flows/{flow_id}/config` — partial update `{enabled?, cron?, config?}`; validates everything before writing, then re-registers that flow's cron job. `daily_brief` writes the same `daily_brief_*` KV keys as its own endpoint below
+- `POST /api/generation-flows/{flow_id}/generate` — submit a background run; returns `{status, job_id}` (poll `GET /api/jobs/{job_id}`); `GET /api/generation-flows/{flow_id}/progress` — normalized live progress (`state`, `phase_index`, `message`, `done`, `total`)
+- `GET /api/generation-flows/{flow_id}/periods?page=&page_size=` — past periods, newest first (no body; read a body via `GET /api/articles/{id}`, delete via `DELETE /api/articles/{id}`)
+- Flow ids today: `daily_brief`, `trending_picks`. Flows are code, not data — see `services/generation_flows.py`
+
+**Daily Brief** (collector/admin-gated; kept as-is for 神灯 and the skill template — the 「生成流程」 tab itself uses the endpoints above)
 - `GET`/`POST /api/daily-brief/config` — read/set cron, top-N, LLM overrides (persisted in `AppSettingRecord` KV)
 - `POST /api/daily-brief/generate` — submit a background digest job; returns `{status, job_id}` (poll `GET /api/jobs/{job_id}` for the result)
 - `GET /api/daily-brief/runs` — recent run history; `GET /api/daily-brief/progress` — live in-memory generation progress; `GET /api/daily-brief/pipeline` — stage/pipeline view
@@ -85,8 +93,8 @@
 - `POST /api/reader/ai/translate` — translate an article body to 简体中文 (cached in `extensions_json`)
 - `POST /api/reader/ai/translation-jobs`、`GET /api/reader/ai/translation-jobs?article_id=…&preview_cursor=…` — 手动正文持久任务；`result` 为完整缓存，`preview` 为完整块布局/增量（issue #218）
 - `GET /api/reader/ai/translation-jobs/events?article_id=…&preview_cursor=…` — 同权限 SSE `snapshot`，支持 Last-Event-ID；流内重验 cookie/权限，终态后关闭；普通 GET 可兜底
-- `POST /api/auth/preferences` — 可选 patch `default_surface` / `prefer_chinese_titles`，只更新明确字段；中文标题默认 true，游客仅浏览器本地偏好
-- `POST /api/reader/ai/social/{article_id}/translate` — 推文(主推 + 引用推)一次调用译为中文,返回 `{text, quoted, cached}`,缓存 `extensions_json.translation_zh_social`(issue #84)
+- `POST /api/auth/preferences` — 可选 patch `default_surface` / `prefer_chinese_titles`，只更新明确字段；`prefer_chinese_titles` 默认 true（设置里叫「优先显示中文」，issue #349 起同时管推文的显示语言），游客仅浏览器本地偏好
+- `POST /api/reader/ai/social/{article_id}/translate` — 推文(主推 + 引用推)一次调用译为中文,返回 `{text, quoted, cached}`,缓存 `extensions_json.translation_zh_social`(issue #84)。issue #349 起新推文入库即译(系统预算),这个接口只在某条还没有译文时才用得上;带正文的推文条目(`GET /api/articles?include_content=true` 等)带 `social_zh: {text, quoted} | null`,只含指纹对得上当前原文的译文
 - `POST /api/reader/ai/ask` — multi-turn QA,scope 四档 `article|articles|subscription|all`(v3.32:显式名单 vs 检索圈定;检索档走「LLM 计划检索 + FTS5」两段式);响应 `sources` 与上下文编号 [n] 同源同序(行内引用锚);可带 `ask_id` 登记阶段进度，`trace_id` 对应根管理员诊断。`answer_mode=answer|partial|references_only`：前两者`status=success`，partial仅反映模型子项声明缺口，不是语义评估；作答失败且资料复核仍有效时HTTP200、`status=references_only`，仅返回程序固定失败说明及本轮参考来源，不含被拒草稿、不算已完成问答日额度，供应商token照常计量。空来源/绑定变更不降级，权限变化或撤稿仍按403/404/409拒绝所有内容
 - `GET /api/reader/ai/ask/progress?ask_id=` — ask 阶段进度轮询(plan→search→select→answer,内存瞬时态,完成即清;阶段化等待态数据源)
 - `POST /api/reader/ai/podcasts/{episode_id}/ondemand`、`POST /api/reader/ai/articles/{article_id}/ondemand` — 读者点播精品导读 / 文章精简旁白，共用每日额度。总闸 `GET`/`POST /api/admin/reader-ondemand`（KV `reader_ondemand_enabled`，缺省开）在运维管理 → 内容；关闭只收读者入口并 403 新请求，已有音频与排队不动。能不能跑不由这个开关改：`/api/runtime` 的 `ondemand.podcast` / `ondemand.article` 还要求 LLM、TTS 和默认音色，播客侧另要求处理阶段授权。缺阶段时读者只看到「当前部署未开启播客点播」，缺什么列在管理面 `blockers`。
