@@ -11,7 +11,6 @@ routers/reader.py），拿到形如 ``#/s/{token}`` 的链接发给同事；同�
 账户信息。令牌泄露的最坏后果被钉死在「这一篇被看到」，不会成为进入归档的入口。
 """
 
-from api.storage_response import StorageFileResponse
 import importlib
 from typing import Any, Dict, Optional, Tuple
 
@@ -23,6 +22,7 @@ from api import deps
 from models.db import ArticleRecord, ArticleShareRecord
 from services import article_share as article_share_service
 from services import source_visibility as source_visibility_service
+from services.media_derivatives import serve_media_asset, try_serve_ready_derived
 from services.media_store import extract_image_urls
 from services.source_naming import friendly_source_name
 
@@ -85,6 +85,7 @@ def get_shared_article(token: str, session: Session = Depends(deps.get_session))
 async def get_shared_article_media(
     token: str,
     url: str = Query(..., description="正文中出现的原始图片 URL"),
+    variant: Optional[str] = Query(None, description="可选显示衍生规格（如 reader-v1）"),
     session: Session = Depends(deps.get_session),
 ):
     """分享页正文图的免登录供给。
@@ -107,24 +108,33 @@ async def get_shared_article_media(
     if target not in extract_image_urls(delivery_body(article), delivery_metadata(article), article.source_url):
         raise HTTPException(status_code=404, detail="分享链接无效或已失效")
 
+    has_variant = bool((variant or "").strip())
+
     def _redirect() -> RedirectResponse:
-        return RedirectResponse(target, status_code=302, headers={"Cache-Control": "no-store"})
+        cache_control = "private, no-store" if has_variant else "no-store"
+        return RedirectResponse(target, status_code=302, headers={"Cache-Control": cache_control})
 
     store = importlib.import_module("api.app").media_store
     if store is None:
         return _redirect()
+    ready = await try_serve_ready_derived(
+        store,
+        target,
+        variant=variant,
+        missing_response=_redirect,
+    )
+    if ready is not None:
+        return ready
     record = await store.get_or_fetch(target)
     if record is None:
         return _redirect()
     path = store.file_path_for(record)
     if not getattr(getattr(store, "object_storage", None), "enabled", False) and not path.is_file():
         return _redirect()
-    return StorageFileResponse(
-        store, record,
+    return await serve_media_asset(
+        store,
+        record,
         missing_response=_redirect,
-        media_type=record.mime or "application/octet-stream",
-        headers={
-            "Cache-Control": "public, max-age=31536000, immutable",
-            "X-Content-Type-Options": "nosniff",
-        },
+        variant=variant,
+        allow_enqueue=False,
     )

@@ -101,6 +101,7 @@
 
 **Media（图床）** (see [媒体库](../architecture/media-and-storage.md))
 - `GET /api/media/proxy?url=` — 正文外链图片代理（reader surface）：命中本地缓存回文件（长缓存头），未命中即时下载入库，失败/停用 302 回源降级
+- `GET /api/media/derived/{variant}?url=` — 阅读显示衍生图专用代理（reader surface，如 `reader-v1`）：命中本地衍生 WebP 回 `immutable`（无需从 OSS 拉回原图），未就绪回原图 `private, no-store` 并在响应后为已认证会话后台入队生成；独立路径使已开标签页遭遇后端回滚时收到 404 即刻回退原图代理，永不污染 1 年 `immutable` 缓存
 - `GET /api/admin/media/stats` — 缓存统计（按 URL 计数 / 内容去重文件数 / 落盘字节 / 失败数，admin）
 - `GET /api/admin/storage/status` — 图片/音频云端登记量、本地缓存和自动备份状态（admin；不返回存储凭据）
 - `GET /api/admin/media/heatmap?days=` — 逐日缓存覆盖聚合（热点图数据；现算不落表，admin）

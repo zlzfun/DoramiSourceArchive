@@ -7,9 +7,13 @@ import { LOGIN_REQUIRED_EVENT, actionForErrorCode } from './utils/loginPrompt';
 // utils/authSession.js)。请求发出时记下当时的代次,401 事件带上它——App 据此忽略「旧身份发出、新身份
 // 生效后才回来」的 401,不把刚登录或刚续期的会话踢回登录页。
 let authGen = 0;
+let _supportedMediaVariants = new Set();
+
 export const authGeneration = () => authGen;
 export function bumpAuthGeneration() {
   authGen += 1;
+  // 每次认证代次切换（登录 / 退出 / 401 失效 / 游客静默续期）原子清空上一会话协商的媒体规格能力（Codex P2-2）
+  _supportedMediaVariants.clear();
   return authGen;
 }
 
@@ -242,9 +246,29 @@ export function fetchAdminAuditLog(days = 30, { skip = 0, limit = 15, operator =
 // ── 媒体库（图床） ──
 // 正文外链图统一改经后端代理取图（命中本地缓存回文件，失败 302 回源降级）。
 // 非 http(s) 地址（data: URI、相对路径）原样返回不代理。
-export function mediaProxyUrl(src) {
+// 阅读衍生规格(issue #358 Wave P2):仅在 /api/runtime 宣告支持对应 variant 后才改走独立路径
+// /api/media/derived/{variant}——即便已打开的标签页遭遇后端回滚到旧版,旧后端对该路径返回 404
+// (绝不返回 200 immutable 原图),前端 onError 随即回退 /api/media/proxy 原图代理(Codex P2-1)。
+export function setSupportedMediaVariants(variants) {
+  _supportedMediaVariants = new Set(
+    Array.isArray(variants) ? variants.filter((item) => typeof item === 'string' && item.trim()) : [],
+  );
+}
+
+export function hasMediaVariant(variant) {
+  return typeof variant === 'string' && _supportedMediaVariants.has(variant);
+}
+
+export function mediaProxyUrl(src, { variant = '' } = {}) {
   if (typeof src !== 'string' || !/^https?:\/\//i.test(src)) return src;
+  if (variant && _supportedMediaVariants.has(variant)) {
+    return `${API_BASE_URL}/media/derived/${encodeURIComponent(variant)}?url=${encodeURIComponent(src)}`;
+  }
   return `${API_BASE_URL}/media/proxy?url=${encodeURIComponent(src)}`;
+}
+
+export function readerMediaProxyUrl(src) {
+  return mediaProxyUrl(src, { variant: 'reader-v1' });
 }
 
 export function fetchMediaStats() {

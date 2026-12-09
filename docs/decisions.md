@@ -1,6 +1,6 @@
 # 决策总表(ADR-lite)
 
-- 决策(2026-12-09,#358):零新购服务器加速按「减公网字节 + 去重复请求 + 长缓存」分三波(P0 构建期 `.gz` 预压与内层 Nginx 压缩/`/assets/` 1 年缓存/边缘 HTTP/2 → P1 前端去重、字体表重排与按意图分包 → P2 能力协商的 `variant=reader-v1` 有界 WebP 派生图与详情 SQLite 线程化)推进,翻译 SSE 与 `/mcp` 逐跳关闭压缩与代理缓冲,同步媒体/音频流关闭压缩保持 identity 原字节与 `Content-Length`;不做:原图 `X-Accel-Redirect`、跨会话 `IndexedDB` 私有早报缓存、1.6GB 机拆双 Python 进程、1Mbps 限速链路盲拉 `initcwnd=64` 或强开 HTTP/3、`0-RTT`、共享压缩字典;触发:P0–P2 实测后冷启动 CSS、session/runtime 串行 RTT 或并发大图下 p95 仍显著时再分别评估拆分 `index.css`、session 可选附带 runtime 与宿主机 `BBR` 单变量 A/B。详见[方案](plans/issue-358-cross-border-acceleration.md)。
+- 决策(2026-12-09,#358):零新购服务器加速按「减公网字节 + 去重复请求 + 长缓存」分三波(P0 构建期 `.gz` 预压与内层 Nginx 压缩/`/assets/` 1 年缓存/边缘 HTTP/2 → P1 前端去重、字体表重排与按意图分包 → P2 `/api/runtime` 能力协商的 `variant=reader-v1` 独立 `derived/` 有界 WebP 派生图、首访未就绪 `private, no-store` 防缓存污染与详情 `run_in_threadpool` 单 `Session` 化)推进,翻译 SSE 与 `/mcp` 逐跳关闭压缩与代理缓冲,同步媒体/音频流关闭压缩保持 identity 原字节与 `Content-Length`;不做:原图 `X-Accel-Redirect`、跨会话 `IndexedDB` 私有早报缓存、1.6GB 机拆双 Python 进程、1Mbps 限速链路盲拉 `initcwnd=64` 或强开 HTTP/3、`0-RTT`、共享压缩字典;触发:P0–P2 实测后冷启动 CSS、session/runtime 串行 RTT 或并发大图下 p95 仍显著时再分别评估拆分 `index.css`、session 可选附带 runtime 与宿主机 `BBR` 单变量 A/B。详见[归档方案](archive/issue-358-cross-border-acceleration.md)。
 - 决策（2026-11-26，#298）：列表和早报只提示“有你感兴趣的内容”；详情按用户最终截图分为“文章标签”和“我的兴趣点”，两组标签同样式，兴趣项仅显示名称，点击展开对应原因与原文依据。窄屏同步分组，不改匹配与选篇规则。
 - 不做：列表展示兴趣数量或展开全部名称。再评估触发：用户要求新的列表密度或移动布局。
 

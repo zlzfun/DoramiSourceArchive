@@ -153,6 +153,7 @@ from services.podcast_stage_policy import (
     PodcastStagePolicy,
     require_stage as require_podcast_stage,
 )
+from services import media_derivatives as media_derivatives_service
 from services.media_store import MediaStore
 from services.object_storage import ObjectStorage, ObjectStorageError
 from services.storage_backup import BackupService
@@ -289,6 +290,9 @@ def runtime_capabilities(session: Optional[Dict[str, Any]] = None) -> Dict[str, 
         "password_login_enabled": _password_login_capability(session),
         # 游客总闸(issue #213):分享菜单据此改「站内链接」说明;游客会话据 account_role=guest 分面。
         "guest_access_enabled": _guest_access_capability(),
+        # 阅读衍生图规格声明(issue #358 Wave P2):前端仅在确认后端支持对应规格时才附加 variant 参数,
+        # 避免混版本或回滚期间旧后端将原图以 1 年 immutable 缓存进衍生图 URL。
+        "media_variants": media_derivatives_service.supported_variants_for(media_store),
     }
 
 
@@ -857,6 +861,9 @@ media_store: Optional[MediaStore] = (
         max_bytes=settings.media.max_file_mb * 1024 * 1024,
         timeout_seconds=settings.media.timeout_seconds,
         object_storage=ObjectStorage(db_sink.engine, Path(settings.media.media_dir), "media", settings.oss),
+        derivatives_enabled=settings.media.derived_enabled,
+        derived_quota_bytes=settings.media.derived_max_mb * 1024 * 1024,
+        derived_min_free_bytes=settings.media.derived_min_free_mb * 1024 * 1024,
     )
     if settings.media.enabled else None
 )
@@ -1925,6 +1932,10 @@ def schedule_media_prefetch(article_ids: List[str]) -> None:
             counts = await store.prefetch_articles(
                 article_ids, concurrency=settings.media.prefetch_concurrency
             )
+            if counts.get("cached"):
+                await asyncio.to_thread(
+                    media_derivatives_service.enqueue_for_articles, store, article_ids
+                )
             if counts.get("cached") or counts.get("failed"):
                 logging.getLogger("dorami.media").info(
                     "📦 媒体预取完成: %d 篇文章, 缓存 %d, 失败 %d",

@@ -1092,21 +1092,24 @@ def list_favorites(
     total = int(session.exec(count_query).one() or 0)
     rows = session.exec(base.offset(safe_skip).limit(safe_limit)).all()
     records = [record for record, _ in rows]
-    analyses, tags = _analysis_assets(session, [record.id for record in records])
-    processings = _podcast_processing_assets(
-        session, [record.id for record in records]
-    )
-    text_publications = _podcast_text_publication_assets(
-        session, [record.id for record in records]
-    )
-    digest_audios = _podcast_digest_audio_assets(
-        session, [record.id for record in records]
-    )
+    article_ids = [record.id for record in records]
+    podcast_ids = [
+        record.id for record in records if record.content_type == "podcast_episode"
+    ]
+    analyses, tags = _analysis_assets(session, article_ids)
+    processings = _podcast_processing_assets(session, podcast_ids)
+    text_publications = _podcast_text_publication_assets(session, podcast_ids)
+    digest_audios = _podcast_digest_audio_assets(session, podcast_ids)
     display_tags = load_display_tags(
         session,
-        [record.id for record in records],
+        article_ids,
         analyses=analyses,
         canonical_tags=tags,
+    )
+    premium_threshold = (
+        podcast_premium_service.get_threshold(session)
+        if podcast_ids
+        else podcast_premium_service.DEFAULT_PREMIUM_SCORE_THRESHOLD
     )
     items = [
         serialize_article_list_item(
@@ -1115,7 +1118,7 @@ def list_favorites(
             analysis=analyses.get(record.id),
             tags=tags.get(record.id, []),
             display_tags=display_tags.get(record.id, []),
-            premium_score_threshold=podcast_premium_service.get_threshold(session),
+            premium_score_threshold=premium_threshold,
             processing=processings.get(record.id),
             published_podcast_text_kinds=text_publications.get(record.id, set()),
             digest_audio=digest_audios.get(record.id),

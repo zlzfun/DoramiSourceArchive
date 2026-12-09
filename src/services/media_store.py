@@ -325,6 +325,9 @@ class MediaStore:
         timeout_seconds: int = 20,
         transport: Optional[httpx.AsyncBaseTransport] = None,
         object_storage: ObjectStorage | None = None,
+        derivatives_enabled: bool = True,
+        derived_quota_bytes: int = 512 * 1024 * 1024,
+        derived_min_free_bytes: int = 512 * 1024 * 1024,
     ) -> None:
         self.engine = engine
         self.root = Path(root)
@@ -332,6 +335,9 @@ class MediaStore:
         self.timeout_seconds = timeout_seconds
         self._transport = transport
         self.object_storage = object_storage
+        self.derivatives_enabled = derivatives_enabled
+        self.derived_quota_bytes = derived_quota_bytes
+        self.derived_min_free_bytes = derived_min_free_bytes
         self._client: Optional[httpx.AsyncClient] = None
         # 同一 URL 的并发请求串行化（首个下载，其余命中缓存）
         self._locks: Dict[str, asyncio.Lock] = {}
@@ -504,6 +510,16 @@ class MediaStore:
         return await self._persist_pending_upload(claimed) if claimed is not None else None
 
     # ── 供给主径 ──────────────────────────────────────────────
+
+    async def get_cached_record(self, url: str) -> Optional[MediaAssetRecord]:
+        """仅读取已缓存的元数据行（不触发 OSS 原图拉取或源站下载），供本地衍生图短路命中。"""
+        url = (url or "").strip()
+        if not url.lower().startswith(("http://", "https://")):
+            return None
+        record = await asyncio.to_thread(self._get_record, url_hash_of(url))
+        if record is None or record.status != "cached":
+            return None
+        return record
 
     async def get_cached(self, url: str) -> Optional[MediaAssetRecord]:
         """只读取法:已缓存且字节可读才返回,**绝不去源站下载**(游客取图用,issue #213)。"""
@@ -802,7 +818,14 @@ class MediaStore:
         files_deleted = 0
         bytes_reclaimed = 0
         with Session(self.engine) as session:
+            from services.media_derivatives import cleanup_derived_for_hash
+
             for (content_hash, ext), path in file_candidates.items():
+                remaining_any_ext = session.exec(select(MediaAssetRecord.url_hash).where(
+                    MediaAssetRecord.content_hash == content_hash,
+                ).limit(1)).first()
+                if remaining_any_ext is None:
+                    cleanup_derived_for_hash(self, content_hash)
                 remaining = session.exec(select(MediaAssetRecord.url_hash).where(
                     MediaAssetRecord.content_hash == content_hash,
                     MediaAssetRecord.ext == ext,
