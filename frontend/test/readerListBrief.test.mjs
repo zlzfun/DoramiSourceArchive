@@ -9,6 +9,7 @@ import { rowTierOf } from '../src/utils/analysis.js';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const read = (rel) => readFileSync(path.join(here, rel), 'utf8');
 const desktop = read('../src/components/ReaderTab.jsx');
+const sharedRows = read('../src/components/readerSharedRows.jsx');
 const brief = read('../src/components/PersonalBriefPage.jsx');
 const panel = read('../src/components/ReaderAiPanel.jsx');
 const css = read('../src/index.css');
@@ -27,8 +28,8 @@ test('篇幅档位:8 分及以上两行、6–8 分一行、6 分以下只留标
 });
 
 test('条目行:手机卡片、播客、紧凑行、搜索、等高偏好都不参与收放;低档不渲染摘要', () => {
-  assert.match(desktop, /const rowTier = card \|\| entryPodcast \|\| compact \|\| evenRows \|\| searchQuery \? 'full' : rowTierOf\(primaryScore\?\.value\);/);
-  assert.match(desktop, /\{excerpt && rowTier !== 'low' && <span className="reader-entry-excerpt">/);
+  assert.match(sharedRows, /const rowTier = card \|\| entryPodcast \|\| compact \|\| evenRows \|\| searchQuery \? 'full' : rowTierOf\(primaryScore\?\.value\);/);
+  assert.match(sharedRows, /\{excerpt && rowTier !== 'low' && <span className="reader-entry-excerpt">/);
   // 设置开关只在桌面设置柜出现
   assert.match(read('../src/components/SettingsModal.jsx'), /<ReadingSection desktop \/>/);
   assert.ok(!/<ReadingSection[^>]*desktop/.test(mobile), '移动设置栈不出「一律等高」');

@@ -23,7 +23,7 @@ import { useLayerHistory } from '../../hooks/useLayerHistory';
 import { articleDeepLink } from '../../utils/shareLink';
 import { displayTitle } from '../../utils/titleDisplay';
 import { useTitlePreference } from '../../hooks/useTitlePreference';
-import { ArticleRow, ArticleCardsSkeleton } from '../ReaderTab';
+import { ArticleRow, ArticleCardsSkeleton } from '../readerSharedRows';
 import { buildListPlan } from '../../utils/listPlan';
 import { dayLabelOf } from '../../utils/readerTime';
 import { kindFilterOptions } from '../../utils/contentKind';

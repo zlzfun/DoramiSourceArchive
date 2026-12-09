@@ -1,4 +1,4 @@
-import { ArticleRow } from '../ReaderTab';
+import { ArticleRow } from '../readerSharedRows';
 
 const noop = () => {};
 

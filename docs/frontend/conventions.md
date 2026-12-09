@@ -762,11 +762,11 @@ Tab 根页的页头让位加上它——**新增 Tab 根滚动区要把 `--m-ann
 桌面与 manifest 不变)。守卫:`test/viewportUnits.test.mjs`(`mobile.css` 不写裸 `vh`;`index.css` 里没有
 dvh 兜底的裸 `vh` 冻结成计数,只许减不许增——存量是桌面 / 管理面整屏壳与登录页演出)。
 
-**首屏分包(审计 M-14)**:登录页只载入口 + `vendor-react`,读者首屏再加阅读器 chunk;图表(recharts)只随运维台懒加载,
-Markdown / KaTeX 只经 `components/ReaderMarkdown`(轻入口,按需拉 `ReaderMarkdownView`,读者首屏落定 5 秒后空闲预取,省流量 / 2G 不预取),
+**首屏分包(审计 M-14;issue #358 Wave P1 收紧)**:登录页只载入口 + `vendor-react`,读者首屏按视口形态只载 `ReaderWorkspace` + 对应单侧阅读壳(`ReaderTab` 或 `MobileReader`,共用条目行在 `readerSharedRows.jsx`,设置面板首次打开才按需加载);图表(recharts)只随运维台懒加载,
+Markdown / KaTeX 只经 `components/ReaderMarkdown`(轻入口,按阅读意图拉 `ReaderMarkdownView`:深链进入、桌面 150ms 悬停预热[省流量 / 2G 不预取]、显式打开正文或发起问答时与数据请求并行加载,不再做挂载 5 秒后无条件空闲预取),
 分享页自成 chunk(`SharedArticleEntry`)。新增重依赖照此走懒加载、不在入口静态 import;要「骨架不闪」的调用方用
 `useReaderMarkdownReady()` 把渲染器未就绪并进自己的加载态(同一个骨架元素接着画)。`vite.config.js` 的分组必须显式排优先级
-(rolldown 会把组内模块的依赖递归并进组,同级时 react 会被 recharts 拖进 `vendor-charts`);入口闭包由 `test/chunkSplit.test.mjs`
+(rolldown 会把组内模块的依赖递归并进组,同级时 react 会被 recharts 拖进 `vendor-charts`);入口与双壳闭包由 `test/chunkSplit.test.mjs`
 对真实构建产物守。
 
 **字号刻度**:手机壳只用 8 档——`--m-fs-xs` 12 元信息 · `--m-fs-sm` 13 次要 / 胶囊 / 眉头 · `--m-fs-md` 14 摘要 ·

@@ -17,7 +17,7 @@ import ShareMenu from '../ShareMenu';
 import PodcastExperiencePanel from '../PodcastExperiencePanel';
 import ListenEntries from '../player/ListenEntries';
 import AnalysisTagChip from '../AnalysisTagChip';
-import { PaneBodySkeleton } from '../ReaderTab';
+import { PaneBodySkeleton } from '../readerSharedRows';
 import { formatPublishDate, formatPublishDateTime } from '../../utils/datetime';
 import { formatPodcastDuration } from '../../utils/podcast';
 import {

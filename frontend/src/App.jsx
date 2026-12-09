@@ -1,4 +1,4 @@
-import { useCallback, useState, useEffect, useMemo, useRef, lazy, Suspense } from 'react';
+import { Component, useCallback, useState, useEffect, useMemo, useRef, lazy, Suspense } from 'react';
 import {
   BookOpen,
   Bot,
@@ -14,7 +14,6 @@ import {
   Sun,
 } from 'lucide-react';
 import Toast from './components/Toast';
-import SettingsModal from './components/SettingsModal';
 import LoginScreen from './components/LoginScreen';
 import LoginPrompt from './components/LoginPrompt';
 import LayerPage from './components/layer/LayerPage';
@@ -35,6 +34,7 @@ import { clearPlayerSession } from './utils/playerCore';
 import { LOGIN_REQUIRED_EVENT } from './utils/loginPrompt';
 import { authQueue, decideAuthExpired } from './utils/authSession';
 import { TitlePreferenceContext, useTitlePreferenceState } from './hooks/useTitlePreference';
+import { createDualLazyLoader } from './utils/readerTrimHelpers';
 
 // Tab 组件按路由惰性加载：各自独立 chunk，登录页与读者态不再下载用不到的重依赖
 // （AdminOpsTab→recharts、ReaderTab→react-markdown）。每个 Tab 挂在独立
@@ -46,8 +46,45 @@ const GenerationFlowsTab = lazy(() => import('./components/GenerationFlowsTab'))
 const AdminOpsTab = lazy(() => import('./components/AdminOpsTab'));
 const TaxonomyReviewPanel = lazy(() => import('./components/admin/TaxonomyReviewPanel'));
 const ReaderWorkspace = lazy(() => import('./components/ReaderWorkspace'));
-// 移动设置栈(Wave3):桌面 880×576 设置柜的页面栈翻译,分区组件同源(components/settings/)。
-const MobileSettings = lazy(() => import('./components/mobile/MobileSettings'));
+
+// 设置面板按需加载(issue #358 Wave P1):未打开设置的会话零下载十个设置分区模块;
+// 失败记录在单次抛给 SettingsErrorBoundary 后清空,既避免 Suspense 死循环、又允许网络恢复后再次点开重试而不拖垮主界面(Codex P1-2)。
+const settingsLoader = createDualLazyLoader({
+  desktop: () => import('./components/SettingsModal'),
+  mobile: () => import('./components/mobile/MobileSettings'),
+});
+
+function LazySettingsHost({ isMobile, ...props }) {
+  const key = isMobile ? 'mobile' : 'desktop';
+  const err = settingsLoader.readError(key);
+  if (err) throw err;
+  const Panel = settingsLoader.cache[key];
+  if (!Panel) throw settingsLoader.load(isMobile);
+  return <Panel {...props} />;
+}
+
+class SettingsErrorBoundary extends Component {
+  state = { hasError: false };
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error) {
+    this.props.onLoadError?.(error);
+  }
+
+  componentDidUpdate(prevProps) {
+    if (this.state.hasError && !prevProps.open && this.props.open) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  render() {
+    if (this.state.hasError) return null;
+    return this.props.children;
+  }
+}
 
 // Tab chunk 加载期的占位（与顶层 checking-state 同语汇，克制不喧宾夺主）。
 function TabFallback() {
@@ -178,11 +215,14 @@ export default function App() {
   const activeTab = nav.tab;
   const { theme, setTheme, toggleTheme, effective } = useTheme();
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsEverOpened, setSettingsEverOpened] = useState(false);
+  if (settingsOpen && !settingsEverOpened) setSettingsEverOpened(true);
   // 设置柜深链:读者头像菜单「接入集成」直落聚合接口分区;常规入口落账户区。
   const [settingsSection, setSettingsSection] = useState('account');
   // 手机设置页的资料卡读数(issue #230:「我的」并进设置页,订阅数由阅读器在点头像时带过来)
   const [settingsMeta, setSettingsMeta] = useState(null);
   const openSettings = useCallback((section = 'account', meta = null) => {
+    settingsLoader.clearAllFailures();
     setSettingsSection(section);
     setSettingsMeta(meta);
     setSettingsOpen(true);
@@ -510,18 +550,28 @@ export default function App() {
       // 拉取途中 Cookie 换过身份(续期与登录交错,检视 R2 观察项)就丢弃旧身份的能力位、按新身份重拉,
       // 免得晚到的旧 runtime 盖住新会话。代次只在认证队列里推进,换身份是有限次的,循环必然收敛。
       let runtime;
+      let gen;
       for (;;) {
-        const gen = authGeneration();
+        gen = authGeneration();
         runtime = await fetchRuntimeInfo();
         if (gen === authGeneration()) break;
       }
       setRuntimeInfo(runtime);
+      // 能力位就绪即放行主界面渲染(issue #358 Wave P1):避免落读者面的 admin 多等一轮跨境 /api/fetchers RTT。
+      setRuntimeLoaded(true);
       if (runtime.collector_enabled) {
         // 模板节点(is_template:generic_* 参数驱动通用抓取器)只在后端保留——
         // 作 source-configs/source_builder 执行底座与新节点开发模板;目录一律不显现
         // (新增源的正道 = 写代码固化质量有保障的 preset)。
-        const fetchers = await fetchFetchers();
-        setAvailableFetchers(fetchers.filter(f => !f.is_template));
+        fetchFetchers()
+          .then((fetchers) => {
+            if (gen !== authGeneration()) return;
+            setAvailableFetchers(fetchers.filter((f) => !f.is_template));
+          })
+          .catch((error) => {
+            if (gen !== authGeneration()) return;
+            if (!quiet) showToast(error.message || '网络连接异常，无法获取后端数据。', 'error');
+          });
       } else {
         setAvailableFetchers([]);
       }
@@ -799,7 +849,6 @@ export default function App() {
 
   // readerView:布局分叉(导轨隐藏/阅读器整页)。读者角色恒为阅读器;admin 由 surfaceMode 决定。
   const readerView = isMobile || isReaderRole || (isAdminRole && surfaceMode === 'reader');
-  const SettingsPanel = isMobile ? MobileSettings : SettingsModal;
   const tabs = useMemo(() => [
     // short = 导轨图标下的常显微标签(可发现性波 v3.45,两字短名);label 全名留 tooltip 与页头
     { id: 'reader', icon: BookOpen, label: '阅读器', short: '阅读', onlyReader: true },
@@ -1090,30 +1139,45 @@ export default function App() {
         />
       )}
 
-      <Suspense fallback={null}>
-        <SettingsPanel
+      {(settingsEverOpened || settingsOpen) && (
+        <SettingsErrorBoundary
           open={settingsOpen}
-          initialSection={settingsSection}
-          subscribedCount={settingsMeta?.subscribedCount ?? null}
-          onClose={() => setSettingsOpen(false)}
-          theme={theme}
-          onThemeChange={setTheme}
-          runtimeInfo={runtimeInfo}
-          readerSurface={readerView}
-          username={authState.user?.username}
-          avatar={authState.user?.avatar}
-          onUserUpdated={handleUserUpdated}
-          onLogout={() => { setSettingsOpen(false); handleLogout(); }}
-          showToast={showToast}
-          onArticlesChanged={markArticlesDirty}
-          feedbackUnread={feedbackUnread}
-          onFeedbackSeen={handleFeedbackSeen}
-          onOpenAdminPodcast={openAdminPodcastQuota}
-          onOpenAdminSync={openAdminSyncLink}
-          onOpenAdminXQuota={openAdminXQuota}
-          onGuestLogin={() => { setSettingsOpen(false); openGuestLogin(); }}
-        />
-      </Suspense>
+          onLoadError={() => {
+            settingsLoader.clearAllFailures();
+            setSettingsOpen(false);
+            setSettingsEverOpened(false);
+            showToast('设置面板加载失败，请重试或刷新页面', 'error', {
+              action: { label: '刷新页面', onClick: () => window.location.reload() },
+            });
+          }}
+        >
+          <Suspense fallback={null}>
+            <LazySettingsHost
+              isMobile={isMobile}
+              open={settingsOpen}
+              initialSection={settingsSection}
+              subscribedCount={settingsMeta?.subscribedCount ?? null}
+              onClose={() => setSettingsOpen(false)}
+              theme={theme}
+              onThemeChange={setTheme}
+              runtimeInfo={runtimeInfo}
+              readerSurface={readerView}
+              username={authState.user?.username}
+              avatar={authState.user?.avatar}
+              onUserUpdated={handleUserUpdated}
+              onLogout={() => { setSettingsOpen(false); handleLogout(); }}
+              showToast={showToast}
+              onArticlesChanged={markArticlesDirty}
+              feedbackUnread={feedbackUnread}
+              onFeedbackSeen={handleFeedbackSeen}
+              onOpenAdminPodcast={openAdminPodcastQuota}
+              onOpenAdminSync={openAdminSyncLink}
+              onOpenAdminXQuota={openAdminXQuota}
+              onGuestLogin={() => { setSettingsOpen(false); openGuestLogin(); }}
+            />
+          </Suspense>
+        </SettingsErrorBoundary>
+      )}
 
       <main
         className={`${readerView ? '' : 'ml-[var(--rail-w)] '}px-5 pt-[22px] pb-9 sm:px-7`}

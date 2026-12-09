@@ -81,11 +81,10 @@ test('长按动作单一律是浮动圆角卡(样页 sheet 屏;批 3c 的 is-flo
 });
 
 test('收藏星(M-02 / M-35):条目行里不再有嵌在 <button> 里的 span[role=button](星与「+ 订阅」)', () => {
-  const row = read('components/ReaderTab.jsx');
+  const row = read('components/readerSharedRows.jsx');
   const start = row.indexOf('export const ArticleRow');
-  const end = row.indexOf('export default function ReaderTab');
-  const body = row.slice(start, end);
-  assert.ok(start > 0 && end > start);
+  const body = row.slice(start);
+  assert.ok(start > 0 && body.length > 0);
   // 收藏星与「+ 订阅」都不再是 role=button / tabIndex(点到它们由整行的点击分流)
   assert.doesNotMatch(body, /role="button"/);
   assert.doesNotMatch(body, /tabIndex=\{0\}/);

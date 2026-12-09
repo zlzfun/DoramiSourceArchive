@@ -1,5 +1,6 @@
 import { Component } from 'react';
 import { CircleAlert, RefreshCw } from 'lucide-react';
+import { resetAllDualLazyLoaders } from '../utils/readerTrimHelpers';
 
 // Tab 级错误边界:懒加载 chunk 拉取失败或子树渲染抛错时,把白屏收敛为本页内的
 // 降级提示,不波及其它已挂载 Tab。渲染类错误重置边界即可恢复;chunk 加载失败时
@@ -20,6 +21,8 @@ export default class TabErrorBoundary extends Component {
       window.location.reload();
       return;
     }
+    resetAllDualLazyLoaders();
+    this.props.onRetry?.();
     this.setState({ error: null, retried: true });
   };
 
