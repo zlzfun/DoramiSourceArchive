@@ -386,7 +386,10 @@ export default function ReaderAiPanel({ aiEnabled, activeArticle, showToast, onO
       }, 600);
     }
     try {
-      const data = await askReaderAi({ question: q, scope, articleId, history, askId });
+      const [data] = await Promise.all([
+        askReaderAi({ question: q, scope, articleId, history, askId }),
+        loadReaderMarkdownView().catch(() => null),
+      ]);
       setQaThread((prev) => prev.map((m, i) => (
         i === prev.length - 1 ? { q, a: data.answer, sources: data.sources || [], answerMode: data.answer_mode,
           refinementQuestions: data.refinement_questions || [], scope, articleId, historyReset, fresh: true } : m

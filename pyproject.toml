@@ -1,6 +1,6 @@
 [project]
 name = "doramisourcearchive"
-version = "3.70.6"
+version = "3.70.7"
 description = "Add your description here"
 requires-python = ">=3.10"
 dependencies = [

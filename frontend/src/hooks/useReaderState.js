@@ -50,6 +50,7 @@ import { usePolling } from './usePolling';
 import { useDebouncedValue } from './useDebouncedValue';
 import { useTitlePreference } from './useTitlePreference';
 import { useListLoader, useListWindow } from './useArticleList';
+import { loadReaderMarkdownView, prefetchReaderMarkdownSpeculative } from '../utils/readerMarkdownLoader';
 import {
   fetchReaderSources,
   fetchReaderCollections,
@@ -378,7 +379,8 @@ export function useReaderState({
   const activeIdRef = useRef(null);
   // hover 预取(体验二波 A4):悬停 150ms 即预拉正文进缓存,点击零等待——「丝滑」的实质。
   const prefetchTimerRef = useRef(null);
-  const prefetchingIdsRef = useRef(new Set());
+  const prefetchPromisesRef = useRef(new Map());
+  const collectionsLoadedKeyRef = useRef('');
 
   const revokeArticleAccess = useCallback((id) => {
     bodyCacheRef.current.delete(id); summaryCacheRef.current.delete(id);
@@ -419,15 +421,20 @@ export function useReaderState({
     return () => { state.seq += 1; };
   }, [loadSources]);
 
-  // 合集目录(策展注册表直出,低频变化):挂载拉一次;失败静默——合集是发现页的
-  // 增强视图,目录取不到时「源」视图完整可用,不值得打断。
+  // 合集目录(策展注册表直出,低频变化):仅发现页「合集」视图消费,推迟至首次打开发现页再拉取(issue #358 Wave P1);
+  // 失败不记已载入,下次再开可重试。
   useEffect(() => {
+    if (!discover || collectionsLoadedKeyRef.current === sessionKey) return undefined;
     let cancelled = false;
     fetchReaderCollections()
-      .then((data) => { if (!cancelled) setCollections(data.collections || []); })
+      .then((data) => {
+        if (cancelled) return;
+        collectionsLoadedKeyRef.current = sessionKey;
+        setCollections(data.collections || []);
+      })
       .catch(() => { /* 非关键路径,静默 */ });
     return () => { cancelled = true; };
-  }, []);
+  }, [discover, sessionKey]);
 
   // 离开发现页即退出合集详情(下次进入回到发现页默认视图)
   useEffect(() => {
@@ -593,26 +600,40 @@ export function useReaderState({
     }
   }, []);
 
+  const fetchArticleShared = useCallback((id) => {
+    const existing = prefetchPromisesRef.current.get(id);
+    if (existing) return existing;
+    const tracked = fetchArticle(id, { withInterest: true })
+      .then((data) => {
+        bodyCacheRef.current.set(id, data?.content || '');
+        return data;
+      });
+    tracked
+      .catch(() => { /* 独立预取分支静默:selectArticle / openArticleById 自己在调用链 catch */ })
+      .finally(() => {
+        if (prefetchPromisesRef.current.get(id) === tracked) prefetchPromisesRef.current.delete(id);
+      });
+    prefetchPromisesRef.current.set(id, tracked);
+    return tracked;
+  }, []);
+
   const schedulePrefetch = useCallback((article) => {
     const id = article?.id;
-    if (!id || article.content != null) return;
-    if (bodyCacheRef.current.has(id) || prefetchingIdsRef.current.has(id)) return;
+    if (!id) return;
     cancelPrefetch();
     prefetchTimerRef.current = setTimeout(() => {
       prefetchTimerRef.current = null;
-      if (bodyCacheRef.current.has(id) || prefetchingIdsRef.current.has(id)) return;
-      prefetchingIdsRef.current.add(id);
-      fetchArticle(id, { withInterest: true })
-        .then((data) => { bodyCacheRef.current.set(id, data?.content || ''); })
-        .catch(() => { /* 预取失败静默:点击时正常路径兜底 */ })
-        .finally(() => { prefetchingIdsRef.current.delete(id); });
+      prefetchReaderMarkdownSpeculative();
+      if (id === activeIdRef.current || article.content != null || bodyCacheRef.current.has(id) || prefetchPromisesRef.current.has(id)) return;
+      fetchArticleShared(id);
     }, 150);
-  }, [cancelPrefetch]);
+  }, [cancelPrefetch, fetchArticleShared]);
 
   // ── 选中文章 → 按需拉全文 ──
   // 列表项已不含正文（include_content=false），正文缓存先渲染，详情仍回读最新状态；
-  // 回来时比对最新选中 id，丢弃过期响应。
-  const selectArticle = useCallback((article) => {
+  // 回来时比对最新选中 id，丢弃过期响应。freshDetail=true 表示调用方(openArticleById)刚拉完完整详情,免二次重复 GET。
+  const selectArticle = useCallback((article, { freshDetail = false } = {}) => {
+    cancelPrefetch();
     supersedePendingOpen();
     const prevId = activeIdRef.current;
     setActiveArticle(article);
@@ -620,6 +641,7 @@ export function useReaderState({
 
     const id = article?.id || null;
     activeIdRef.current = id;
+    if (id) loadReaderMarkdownView().catch(() => {});
     // 主动打开一篇新文章即记一次阅读（同篇连点不重复计；fire-and-forget）。
     // 后端同一请求里双写计量+逐篇已读状态;此处同步做乐观清点:标题即转已读态、未读数-1。
     if (id && id !== prevId) {
@@ -648,12 +670,23 @@ export function useReaderState({
       article.summary_zh,
     ) : null);
     if (!id) { setActiveBody(null); setActiveBodyLoading(false); return; }
+    if (freshDetail) {
+      const freshBody = article.content || '';
+      bodyCacheRef.current.set(id, freshBody);
+      setArticles((prev) => prev.map((item) => (
+        item.id === id ? withFreshAnalysis(item, article) : item
+      )));
+      listRegistry.patch(id, (item) => withFreshAnalysis(item, article));
+      setActiveBody(freshBody);
+      setActiveBodyLoading(false);
+      return;
+    }
     const cached = bodyCacheRef.current.get(id);
     const knownBody = article.content ?? cached;
     setActiveBody(knownBody ?? null);
     setActiveBodyLoading(knownBody === undefined);
-    // 正文缓存不代表导读状态仍新鲜:换篇再回来也必须回读详情。
-    fetchArticle(id, { withInterest: true })
+    // 正文缓存不代表导读状态仍新鲜:换篇再回来也必须回读详情;与 hover / 按 id 打开共用同一在途登记防 <150ms 竞态双发(Codex P2-1)。
+    fetchArticleShared(id)
       .then((data) => {
         const body = data?.content || '';
         bodyCacheRef.current.set(id, body);
@@ -690,7 +723,7 @@ export function useReaderState({
           showToast(error.message || (knownBody === undefined ? '获取文章正文失败' : '状态刷新失败，请稍后重试'), 'error');
         }
       });
-  }, [showToast, supersedePendingOpen, setArticles, listRegistry, revokeArticleAccess]);
+  }, [showToast, cancelPrefetch, supersedePendingOpen, fetchArticleShared, setArticles, listRegistry, revokeArticleAccess]);
 
   // ── AI · 要点摘要(结果双层缓存:服务端 extensions_json + 本会话 Map)──
   const handleSummarize = useCallback(async () => {
@@ -1430,8 +1463,9 @@ export function useReaderState({
   const openArticleById = useCallback(async (articleId, { silent = false } = {}) => {
     if (!articleId) return false;
     const seq = ++openSeqRef.current;
+    loadReaderMarkdownView().catch(() => {});
     try {
-      const article = await fetchArticle(articleId, { withInterest: true });
+      const article = await fetchArticleShared(articleId);
       if (seq !== openSeqRef.current) return null;
       if (!article?.id) throw new Error('empty');
       const ctx = deepLinkCtxRef.current;
@@ -1447,14 +1481,14 @@ export function useReaderState({
       // 按 id 打开 = 导航到一篇具体文章:临时进入来源轴且放开收藏(否则该源列表可能不含这篇);
       // 不落盘,回聚合即恢复
       setScopeState({ axis: 'subscribed', favorite: false });
-      ctx.selectArticle(article);
+      ctx.selectArticle(article, { freshDetail: true });
       return true;
     } catch {
       if (seq !== openSeqRef.current) return null;
       if (!silent) showToast('这条内容已不在库中', 'error');
       return false;
     }
-  }, [onBeforeOpenArticle, showToast, setKindChoice]);
+  }, [onBeforeOpenArticle, showToast, setKindChoice, fetchArticleShared]);
   // doneRef 存「已启动消费的 id」而非布尔:同一 id 在消费在途时 deps 重建重跑 effect
   // 不会双跳;消费完成后 App 清空 initialArticleId,这里同步清 doneRef——运行时深链
   // (粘进已开 tab,经 App 的 onPop 再次设值,含同一篇重复粘贴)才能再次落地。

@@ -5,7 +5,7 @@ import { CheckCheck, Circle, CircleDot, CloudOff, Inbox, Loader2, Star, Tags } f
 import LayerPage from '../layer/LayerPage';
 import LogoMark from '../LogoMark';
 import SocialFlow from '../SocialFlow';
-import { ArticleRow, ArticleCardsSkeleton } from '../ReaderTab';
+import { ArticleRow, ArticleCardsSkeleton } from '../readerSharedRows';
 import { HeadBack, MobileHeader, TitleDial } from './MobileHeader';
 import { useArticleList } from '../../hooks/useArticleList';
 import { buildListPlan } from '../../utils/listPlan';

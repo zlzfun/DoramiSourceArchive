@@ -213,15 +213,27 @@ test('字体随构建同源发出:不引外部字体域名,宋体样式表与 ng
   for (const text of [html, css]) {
     assert.doesNotMatch(text, /fonts\.(googleapis|gstatic)\.com|fonts\.loli\.net|cdn\.jsdelivr\.net\/[^"']*font/);
   }
-  assert.match(html, /href="\/fonts\/dorami-serif-v1\/dorami-serif\.css"/);
-  const fontCss = read('../public/fonts/dorami-serif-v1/dorami-serif.css');
+  assert.match(html, /href="\/fonts\/dorami-serif-v1\/dorami-serif-v2\.css"/);
+  const fontCss = read('../public/fonts/dorami-serif-v1/dorami-serif-v2.css');
   assert.match(fontCss, /font-family:\s*"Dorami Serif"/);
   assert.match(fontCss, /font-weight:\s*600/);
   assert.match(fontCss, /font-weight:\s*900/);
-  // 分片一律同目录相对引用(./dorami-serif-<字重>-<序号>.woff2),没有任何外部地址
+  // 分片一律同目录相对引用(./dorami-serif-<字重>-<序号>.woff2),没有任何外部地址;
+  // 同一分片的 (600, 900) 相邻输出以命中 DEFLATE 32 KiB 窗口(issue #358 Wave P1)
   const urls = [...fontCss.matchAll(/url\(([^)]+)\)/g)].map((m) => m[1].replace(/["']/g, ''));
   assert.ok(urls.length >= 200);
   assert.deepEqual(urls.filter((url) => !/^\.\/dorami-serif-(600|900)-\d{3}\.woff2$/.test(url)), []);
+  for (let i = 0; i + 1 < urls.length; i += 2) {
+    const slice = String(i / 2).padStart(3, '0');
+    assert.equal(urls[i], `./dorami-serif-600-${slice}.woff2`);
+    assert.equal(urls[i + 1], `./dorami-serif-900-${slice}.woff2`);
+  }
+  // 兼容旧标签页与预览页的 dorami-serif.css 保留在位,且重跑生成脚本会一并重建两份样式表(Codex P2-5)
+  const legacyFontCss = read('../public/fonts/dorami-serif-v1/dorami-serif.css');
+  assert.ok(legacyFontCss.includes('font-family:"Dorami Serif"'));
+  const buildScript = read('../../scripts/build_dorami_serif.py');
+  assert.match(buildScript, /LEGACY_CSS_FILE = OUT_DIR \/ f"\{SLUG\}\.css"/);
+  assert.match(buildScript, /LEGACY_CSS_FILE\.write_text\(/);
   for (const conf of ['../../docker/nginx.conf', '../../deploy.sh']) {
     // deploy.sh 在 heredoc 里写 nginx 配置,$uri 转义成 \$uri
     assert.match(read(conf), /location \/fonts\/ \{\s*\n\s*expires 1y;\s*\n\s*try_files \\?\$uri =404;/);

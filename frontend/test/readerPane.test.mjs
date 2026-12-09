@@ -9,6 +9,7 @@ import path from 'node:path';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const read = (rel) => readFileSync(path.join(here, rel), 'utf8');
 const desktop = read('../src/components/ReaderTab.jsx');
+const sharedRows = read('../src/components/readerSharedRows.jsx');
 const card = read('../src/components/AiReadingCard.jsx');
 const css = read('../src/index.css');
 const mobileDir = path.join(here, '../src/components/mobile');
@@ -64,7 +65,7 @@ test('来源栏可收起:记住选择;首行「全部订阅 / 全部兴趣」;�
 });
 
 test('日期:桌面条目行与署名行不写连字符日期;手机卡片保持原写法', () => {
-  assert.match(desktop, /formatRelativeTime\(article\.publish_date \|\| article\.fetched_date, '', \{ cn: !card \}\)/);
+  assert.match(sharedRows, /formatRelativeTime\(article\.publish_date \|\| article\.fetched_date, '', \{ cn: !card \}\)/);
   assert.match(desktop, /\{formatReaderDate\(activeArticle\.publish_date\)\}/);
   assert.ok(!desktop.includes('formatPublishDate('), '署名行不再用连字符写法');
 });

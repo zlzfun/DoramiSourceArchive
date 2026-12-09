@@ -9,7 +9,7 @@ issue #184(含 #176 W0b):标题与分数用自托管宋体,字体随前端构建
 2. 用 fontTools 实例化出静态字重(默认 600 与 900);
 3. 按 scripts/fonts/noto_serif_sc_ranges.json 的 101 组 unicode-range(按字频分片)切 WOFF2,
    覆盖字库全部字符,浏览器只下载页面实际用到的分片;
-4. 写出同目录的 dorami-serif.css(每片一条 @font-face + unicode-range)。
+4. 写出同目录的 dorami-serif-v2.css(每片按字重相邻输出 @font-face + unicode-range)。
 
 产物在 frontend/public/fonts/dorami-serif-<版本>/,Vite 原样拷进 dist,index.html 直接引用;
 目录名带版本号,nginx 对 /fonts/ 给长缓存——换字体或字重时把 FONT_VERSION 加一。
@@ -43,7 +43,8 @@ FONT_VERSION = "v1"
 DEFAULT_WEIGHTS = (600, 900)
 RANGES_FILE = ROOT / "scripts" / "fonts" / "noto_serif_sc_ranges.json"
 OUT_DIR = ROOT / "frontend" / "public" / "fonts" / f"{SLUG}-{FONT_VERSION}"
-CSS_FILE = OUT_DIR / f"{SLUG}.css"
+CSS_FILE = OUT_DIR / f"{SLUG}-v2.css"
+LEGACY_CSS_FILE = OUT_DIR / f"{SLUG}.css"
 CACHE_DIR = Path(tempfile.gettempdir()) / "dorami-font-build"
 
 
@@ -112,15 +113,23 @@ def main() -> int:
     fetch(LICENSE_URL, license_path)
 
     faces: list[str] = []
-    totals: dict[int, tuple[int, int]] = {}
+    faces_by_weight: dict[int, list[str]] = {weight: [] for weight in weights}
+    totals: dict[int, tuple[int, int]] = {weight: (0, 0) for weight in weights}
+    static_fonts: dict[int, tuple[Path, set[int]]] = {}
     for weight in weights:
         static = instancer.instantiateVariableFont(TTFont(source), {"wght": weight}, updateFontNames=True)
         static_path = CACHE_DIR / f"{SLUG}-{weight}.ttf"
         static_path.parent.mkdir(parents=True, exist_ok=True)
         static.save(static_path)
-        cmap = set(static.getBestCmap())
-        count = size = 0
-        for index, text in enumerate(ranges):
+        static_fonts[weight] = (static_path, set(static.getBestCmap()))
+
+    # 同一 unicode-range 分片跨字重相邻输出(issue #358 Wave P1):
+    # 各字重内仍保持 101 片字频顺序不变,而相邻两条 @font-face 共享完全相同的 unicode-range 文本,
+    # 落在 DEFLATE 32 KiB 滑动窗口内,Gzip 传输体积减半(约 63 KB → 33 KB);
+    # 同时一并重建旧路径 dorami-serif.css(按字重分组序),保证重跑脚本不会让已开旧标签页或预览页 404(Codex P2-5)。
+    for index, text in enumerate(ranges):
+        for weight in weights:
+            static_path, cmap = static_fonts[weight]
             unicodes = sorted(parse_range(text) & cmap)
             if not unicodes:
                 continue
@@ -137,13 +146,14 @@ def main() -> int:
             name = f"{SLUG}-{weight}-{index:03d}.woff2"
             font.flavor = "woff2"
             font.save(OUT_DIR / name)
-            count += 1
-            size += (OUT_DIR / name).stat().st_size
-            faces.append(
+            prev_count, prev_size = totals[weight]
+            totals[weight] = (prev_count + 1, prev_size + (OUT_DIR / name).stat().st_size)
+            rule = (
                 f'@font-face{{font-family:"{FAMILY}";font-style:normal;font-weight:{weight};font-display:swap;'
                 f'src:url("./{name}") format("woff2");unicode-range:{text};}}'
             )
-        totals[weight] = (count, size)
+            faces.append(rule)
+            faces_by_weight[weight].append(rule)
 
     header = [
         "/* 自动生成,勿手改:scripts/build_dorami_serif.py(issue #184,含 #176 W0b)。",
@@ -153,9 +163,11 @@ def main() -> int:
         "   同源发出、不请求外部字体域名;浏览器只下载页面实际用到的分片。 */",
     ]
     CSS_FILE.write_text("\n".join(header + faces) + "\n", encoding="utf-8")
+    legacy_faces = [rule for weight in weights for rule in faces_by_weight[weight]]
+    LEGACY_CSS_FILE.write_text("\n".join(header + legacy_faces) + "\n", encoding="utf-8")
     for weight, (count, size) in totals.items():
         print(f"{weight}: {count} 片,{size / 1024 / 1024:.2f} MB")
-    print(f"写出 {CSS_FILE.relative_to(ROOT)}")
+    print(f"写出 {CSS_FILE.relative_to(ROOT)} 与 {LEGACY_CSS_FILE.relative_to(ROOT)}")
     return 0
 
 
