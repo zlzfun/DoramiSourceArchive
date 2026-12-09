@@ -62,7 +62,7 @@ test('分包:入口(登录页 / 读者首屏)的静态闭包不含图表与 Mark
 
 test('分包:阅读器与分享页的静态闭包不含 Markdown / 图表;图表只随运维台、Markdown 只随 ReaderMarkdownView', async () => {
   const chunks = await chunksOnce();
-  for (const rel of ['components/ReaderWorkspace.jsx', 'components/SharedArticlePage.jsx']) {
+  for (const rel of ['components/ReaderWorkspace.jsx', 'components/ReaderTab.jsx', 'components/mobile/MobileReader.jsx', 'components/SharedArticlePage.jsx']) {
     const chunk = byModule(chunks, rel);
     assert.ok(chunk, `${rel} 应是独立的懒加载 chunk`);
     assert.ok(!chunk.isEntry);
@@ -72,6 +72,29 @@ test('分包:阅读器与分享页的静态闭包不含 Markdown / 图表;图表
   assert.ok(view && closure(chunks, view).some((chunk) => /vendor-markdown/.test(chunk.fileName)), 'ReaderMarkdownView 才带 vendor-markdown');
   const ops = byModule(chunks, 'components/AdminOpsTab.jsx');
   assert.ok(ops && closure(chunks, ops).some((chunk) => /vendor-charts/.test(chunk.fileName)), '运维台才带 vendor-charts');
+});
+
+test('分包(issue #358 Wave P1):设置面板脱离首屏入口,桌面与移动阅读壳互不静态拉入', async () => {
+  const chunks = await chunksOnce();
+  const entry = chunks.find((chunk) => chunk.isEntry);
+  assert.ok(entry);
+  const entryModules = closure(chunks, entry).flatMap((chunk) => chunk.moduleIds);
+  assert.ok(!entryModules.some((id) => id.endsWith('components/SettingsModal.jsx')), '入口闭包不应含 SettingsModal');
+
+  const ws = byModule(chunks, 'components/ReaderWorkspace.jsx');
+  const desktop = byModule(chunks, 'components/ReaderTab.jsx');
+  const mobile = byModule(chunks, 'components/mobile/MobileReader.jsx');
+  assert.ok(ws && desktop && mobile, 'ReaderWorkspace / ReaderTab / MobileReader 均应是独立懒加载 chunk');
+
+  const wsModules = closure(chunks, ws).flatMap((chunk) => chunk.moduleIds);
+  assert.ok(!wsModules.some((id) => id.endsWith('components/ReaderTab.jsx')), 'ReaderWorkspace 不静态拉入 ReaderTab');
+  assert.ok(!wsModules.some((id) => id.endsWith('components/mobile/MobileReader.jsx')), 'ReaderWorkspace 不静态拉入 MobileReader');
+
+  const desktopModules = closure(chunks, desktop).flatMap((chunk) => chunk.moduleIds);
+  assert.ok(!desktopModules.some((id) => id.endsWith('components/mobile/MobileReader.jsx')), '桌面壳不拉入移动壳');
+
+  const mobileModules = closure(chunks, mobile).flatMap((chunk) => chunk.moduleIds);
+  assert.ok(!mobileModules.some((id) => id.endsWith('components/ReaderTab.jsx')), '移动壳不拉入桌面壳');
 });
 
 function walk(dir) {

@@ -1,5 +1,6 @@
 import { Component, memo, useEffect, useMemo, useRef, useState } from 'react';
 import ReaderMarkdown, { useReaderMarkdownReady } from './ReaderMarkdown';
+import { loadedReaderMarkdownView } from '../utils/readerMarkdownLoader';
 import TranslationSkeleton from './TranslationSkeleton';
 import { useCopyMetrics } from '../hooks/useCopyMetrics';
 import { latinLang } from '../utils/readerText';
@@ -79,8 +80,8 @@ function TranslationFoot({ status, job, active, onResume, onRestart }) {
 }
 
 // 同一段文字不重复解析:进行中 SSE 无变化也每 2 秒推一次快照,长文 / 公式整篇重渲很贵
-const MarkdownBlock = memo(function MarkdownBlock({ text, sourceUrl }) {
-  return <ReaderMarkdown sourceUrl={sourceUrl}>{text}</ReaderMarkdown>;
+const MarkdownBlock = memo(function MarkdownBlock({ text, sourceUrl, eagerFirstImage = true }) {
+  return <ReaderMarkdown sourceUrl={sourceUrl} eagerFirstImage={eagerFirstImage}>{text}</ReaderMarkdown>;
 });
 
 // 首块是与标题同名的标题块时整块不画——原文视图同样剥掉了它(stripDuplicateLeadingHeading)
@@ -185,13 +186,17 @@ export default function ArticleCopy({
   } else if (preview) {
     const blocks = duplicatesTitle(preview.blocks[0], title) ? preview.blocks.slice(1) : preview.blocks;
     const firstPending = blocks.findIndex((block) => block.translation == null);
+    const detectImg = loadedReaderMarkdownView()?.hasRenderedImage;
+    const firstImageIdx = typeof detectImg === 'function'
+      ? blocks.findIndex((block) => block.translation != null && detectImg(block.translation))
+      : -1;
     const seen = entry?.ids;
     content = blocks.map((block, index) => {
       if (block.translation != null) {
         return (
           <div key={block.id} className="reader-tr-block" data-tr-block={block.id}>
             <div key="zh" className={!seen || seen.has(block.id) ? 'reader-tr-block-body' : 'reader-tr-block-body is-fresh'}>
-              <MarkdownBlock text={block.translation} sourceUrl={sourceUrl} />
+              <MarkdownBlock text={block.translation} sourceUrl={sourceUrl} eagerFirstImage={index === firstImageIdx} />
             </div>
           </div>
         );

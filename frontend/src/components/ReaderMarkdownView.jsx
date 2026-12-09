@@ -2,6 +2,9 @@ import { createContext, useCallback, useContext, useId, useMemo, useRef, useStat
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+import { unified } from 'unified';
+import remarkParse from 'remark-parse';
+import remarkRehype from 'remark-rehype';
 import remarkGfm from 'remark-gfm';
 import remarkBreaks from 'remark-breaks';
 import remarkMath from 'remark-math';
@@ -50,7 +53,49 @@ function remarkCurrencyRangeGuard() {
 }
 
 const MARKDOWN_PLUGINS = [remarkGfm, remarkBreaks, remarkMath, remarkCurrencyRangeGuard, remarkPaperLayout];
-const REHYPE_PLUGINS = [rehypeKatex];
+
+const IMAGE_DETECT_PROCESSOR = unified()
+  .use(remarkParse)
+  .use(remarkGfm)
+  .use(remarkBreaks)
+  .use(remarkMath)
+  .use(remarkCurrencyRangeGuard)
+  .use(remarkPaperLayout)
+  .use(remarkRehype);
+
+function hastContainsImg(node) {
+  if (!node) return false;
+  if (node.type === 'element' && node.tagName === 'img') return true;
+  return Array.isArray(node.children) && node.children.some(hastContainsImg);
+}
+
+// 供分块译文在渲染器已就绪后按真实 Markdown→HAST 解析结果判定哪一块首次实际产出 <img>(Codex 复检 P3-1:
+// 准确排除围栏/四空格缩进代码块与未定义引用,同时识别快捷引用 ![cover] + [cover]: url)。
+function hasRenderedImage(text) {
+  if (typeof text !== 'string' || !text.includes('![')) return false;
+  try {
+    const hast = IMAGE_DETECT_PROCESSOR.runSync(IMAGE_DETECT_PROCESSOR.parse(text));
+    return hastContainsImg(hast);
+  } catch {
+    return false;
+  }
+}
+
+// 首张正文图即时加载以稳住首屏,后续长文附图走原生懒加载,避免多图文章一打开就占满小带宽出口(issue #358 Wave P1)。
+function rehypeImageLoading({ eagerFirst = true } = {}) {
+  return (tree) => {
+    let seen = 0;
+    const visit = (node) => {
+      if (node?.type === 'element' && node.tagName === 'img') {
+        node.properties ||= {};
+        node.properties.loading = eagerFirst && seen === 0 ? 'eager' : 'lazy';
+        seen += 1;
+      }
+      if (Array.isArray(node?.children)) node.children.forEach(visit);
+    };
+    visit(tree);
+  };
+}
 
 // 灯箱开关注入：img 组件是模块级常量（避免 react-markdown 每次渲染重解析），
 // 故用 Context 把「放大」回调下传给 MarkdownImage，而非重建 components 表。
@@ -64,7 +109,7 @@ const ImageSrcContext = createContext(mediaProxyUrl);
 // 正文图（图床波 v3.11 推翻早前「外链直连、不代理」决策）：统一经后端媒体库代理取图
 // （命中本地缓存回文件；未命中后端即时下载；后端失败 302 回源）。代理自身加载失败时
 // 前端再回退原链直连一次，仍失败才落裂图占位——三层降级保证可用性只增不减。
-function MarkdownImage({ node, alt, ...props }) {
+function MarkdownImage({ node, alt, loading, ...props }) {
   const resolveSrc = useContext(ImageSrcContext);
   const [failed, setFailed] = useState(false);
   const labelId = useId();
@@ -119,7 +164,7 @@ function MarkdownImage({ node, alt, ...props }) {
         src={src}
         ref={imgRef}
         alt={alt || ''}
-        loading="eager"
+        loading={loading || 'lazy'}
         decoding="async"
         referrerPolicy="no-referrer"
         className={loaded ? 'is-loaded' : ''}
@@ -307,10 +352,14 @@ function ImageLightbox({ src, alt, onClose }) {
 // 传入方需保证引用稳定（useCallback），否则每次渲染都会打散图片组件的 state。
 // citations（可选，AI 问答）：{ titleFor(n) → 标题, onCite(n) } —— 激活行内引用 chip 渲染；
 // 同样要求引用稳定（useMemo/useCallback）。
-export default function ReaderMarkdown({ children, resolveImageSrc, citations, sourceUrl }) {
+export default function ReaderMarkdown({ children, resolveImageSrc, citations, sourceUrl, eagerFirstImage = true }) {
   const markdownPlugins = useMemo(
     () => [...MARKDOWN_PLUGINS, [remarkArticleImages, { sourceUrl }]],
     [sourceUrl],
+  );
+  const rehypePlugins = useMemo(
+    () => [rehypeKatex, [rehypeImageLoading, { eagerFirst: eagerFirstImage }]],
+    [eagerFirstImage],
   );
   const [lightbox, setLightbox] = useState(null); // { src, alt } | null
   const triggerRef = useRef(null); // 触发放大的 button，关闭后焦点归还
@@ -332,7 +381,7 @@ export default function ReaderMarkdown({ children, resolveImageSrc, citations, s
     <ImageSrcContext.Provider value={resolveImageSrc || mediaProxyUrl}>
       <CitationContext.Provider value={citations || null}>
         <LightboxContext.Provider value={openLightbox}>
-          <ReactMarkdown remarkPlugins={markdownPlugins} rehypePlugins={REHYPE_PLUGINS} components={MARKDOWN_COMPONENTS}>
+          <ReactMarkdown remarkPlugins={markdownPlugins} rehypePlugins={rehypePlugins} components={MARKDOWN_COMPONENTS}>
             {children || ''}
           </ReactMarkdown>
           {lightbox ? (
@@ -343,3 +392,5 @@ export default function ReaderMarkdown({ children, resolveImageSrc, citations, s
     </ImageSrcContext.Provider>
   );
 }
+
+ReaderMarkdown.hasRenderedImage = hasRenderedImage;

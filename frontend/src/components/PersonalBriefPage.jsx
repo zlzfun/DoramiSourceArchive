@@ -32,6 +32,7 @@ import { interestSelectionLabel, normalizeInterestMatches } from '../utils/inter
 import { qualityScoreText, scoreTierClass, scoreDisclaimer, SCORE_DIMENSION_LABELS } from '../utils/analysis';
 import { scoreDimensionOf, scoreOf } from '../utils/briefScore';
 import { enterBrief, leaveBrief, swapInBrief } from '../utils/spatialMotion';
+import { historyMatchesToday } from '../utils/readerTrimHelpers';
 
 // ── 我的早报 ──
 // issue #184「夜航」版式(样页 docs/design/visual-refine-final/brief.html;用户拍板:保留左轨、取消日期中栏、
@@ -501,15 +502,62 @@ export default function PersonalBriefPage({
     target.scrollIntoView({ behavior: scrollBehavior(), block: 'start' });
   }, []);
 
-  const loadHistory = useCallback(() => (
-    fetchPersonalBriefs(HISTORY_LIMIT)
-      .then((data) => setHistory(data.items || []))
-      .catch(() => { /* 历史是辅助信息,失败不覆盖今日主状态 */ })
-  ), []);
+  const historyItemsRef = useRef(null);
+  const historyInFlightRef = useRef(null);
+  const historyNeedsRecheckRef = useRef(false);
+  const historyFailedRef = useRef(false);
+  const todayRef = useRef(null);
+
+  const loadHistory = useCallback(() => {
+    const runFetch = (allowQueuedRetryOnFailure = true) => {
+      if (historyInFlightRef.current) {
+        historyNeedsRecheckRef.current = true;
+        return historyInFlightRef.current;
+      }
+      historyNeedsRecheckRef.current = false;
+      let succeeded = false;
+      const req = fetchPersonalBriefs(HISTORY_LIMIT)
+        .then((data) => {
+          const items = data.items || [];
+          succeeded = true;
+          historyFailedRef.current = false;
+          historyItemsRef.current = items;
+          setHistory(items);
+          return items;
+        })
+        .catch(() => {
+          /* 历史是辅助信息,失败不覆盖今日主状态;记下失败以便打开「往期」时补拉(Codex P2-3) */
+          historyFailedRef.current = true;
+        })
+        .finally(() => {
+          historyInFlightRef.current = null;
+          const queued = historyNeedsRecheckRef.current;
+          historyNeedsRecheckRef.current = false;
+          if (!queued) return;
+          const cur = todayRef.current;
+          if (!TERMINAL.has(cur?.status) || historyMatchesToday(historyItemsRef.current, cur)) return;
+          if (succeeded) {
+            runFetch(true);
+          } else if (allowQueuedRetryOnFailure) {
+            // 首次挂载 GET 遇瞬时错误而今日响应期间排过复核:仅消费一次重试预算,绝不无限自循环(Codex P2-3)。
+            runFetch(false);
+          }
+        });
+      historyInFlightRef.current = req;
+      return req;
+    };
+    return runFetch(true);
+  }, []);
+
+  // 打开「往期」月历时若历史曾拉取失败或尚未就绪,按需补拉一次(Codex P2-3)。
+  useEffect(() => {
+    if (histOpen && (historyFailedRef.current || historyItemsRef.current === null)) {
+      loadHistory();
+    }
+  }, [histOpen, loadHistory]);
 
   // 今天的早报由系统自动换版(issue #343:新内容落地 / 读者改了兴趣或订阅 / 失败后重试),读者不操作。
   // 取到新的一版时:读者正往下读今天这版 → 先留着(heldTodayRef),回到页首或切回页面再换;其余情况直接放上版面。
-  const todayRef = useRef(null);
   const heldTodayRef = useRef(null);
   const readingRef = useRef(false);
   const usesTodayRef = useRef(true);   // 眼前看的是不是今天这一版(看往期时版面不归这里换)
@@ -525,7 +573,7 @@ export default function PersonalBriefPage({
     setToday(data);
     // 带着版本号看今天(从正文返回留的位置)时,今天这一版换了,选择跟着换——否则眼前仍是被换下的那一版
     setSel((sel) => followToday(sel, prev, data));
-    if (TERMINAL.has(data?.status)) loadHistory();
+    if (TERMINAL.has(data?.status) && !historyMatchesToday(historyItemsRef.current, data)) loadHistory();
   }, [loadHistory]);
   // soft:后台换上来的(轮询、切回页面、放下留着的那一版)——版面真的变了才演;首次载入与读者自己触发的直接放。
   // 旧版面正在淡出时不管哪一种都排进去,免得淡完又被先前那一份盖回来
@@ -717,12 +765,19 @@ export default function PersonalBriefPage({
   useEffect(() => { selRef.current = sel; });
   const progressRef = useRef(0);
   const recordProgress = (event) => {
-    if (compactLayoutMatches() !== mobile) return;
+    const allowed = typeof placeKeeper?.canRecordScroll === 'function'
+      ? placeKeeper.canRecordScroll()
+      : compactLayoutMatches() === mobile;
+    if (!allowed) return;
     const sheet = event.currentTarget;
     progressRef.current = sheet.scrollTop / Math.max(1, sheet.scrollHeight - sheet.clientHeight);
   };
   useLayoutEffect(() => () => {
-    if (!placeKeeper || compactLayoutMatches() === mobile) return;
+    if (!placeKeeper) return;
+    const swapping = typeof placeKeeper.isSwapping === 'function'
+      ? placeKeeper.isSwapping(mobile)
+      : compactLayoutMatches() !== mobile;
+    if (!swapping) return;
     placeKeeper.keep({ date: selRef.current.date, revision: selRef.current.revision, progress: progressRef.current });
   }, [placeKeeper, mobile]);
 
