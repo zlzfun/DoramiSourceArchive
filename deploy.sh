@@ -236,6 +236,43 @@ render_nginx_site_config() {
     local backend_upstream="http://${backend_host}:${backend_port}"
     local ssl_enabled="false"
     local hsts_header=""
+    local nginx_v=""
+    local gzip_dyn="true"
+    local gzip_static_line=""
+    local gzip_off_line="        gzip off;"
+    local ssl_http2_inline=""
+    local ssl_http2_directive=""
+    if command -v nginx >/dev/null 2>&1; then
+        nginx_v="$(nginx -V 2>&1 || true)"
+    fi
+    case "$nginx_v" in
+        *--without-http_gzip_module*)
+            gzip_dyn="false"
+            gzip_off_line=""
+            ;;
+    esac
+    case "$nginx_v" in
+        *--with-http_gzip_static_module*)
+            gzip_static_line='    gzip_static on;'
+            ;;
+    esac
+    case "$nginx_v" in
+        *--with-http_v2_module*)
+            local ver_str="" maj=0 min=0 pat=0
+            ver_str="$(printf '%s\n' "$nginx_v" | sed -n 's/.*nginx version: nginx\/\([0-9][0-9.]*\).*/\1/p' | head -n 1)"
+            if [ -n "$ver_str" ]; then
+                IFS=. read -r maj min pat <<EOF_VER
+${ver_str}
+EOF_VER
+                pat="${pat%%[^0-9]*}"
+                if [ "${maj:-0}" -gt 1 ] || { [ "${maj:-0}" -eq 1 ] && [ "${min:-0}" -gt 25 ]; } || { [ "${maj:-0}" -eq 1 ] && [ "${min:-0}" -eq 25 ] && [ "${pat:-0}" -ge 1 ]; }; then
+                    ssl_http2_directive='    http2 on;'
+                else
+                    ssl_http2_inline=' http2'
+                fi
+            fi
+            ;;
+    esac
     # Exact paths: a missing worker/manifest must be 404, never the SPA HTML.
     # expires preserves inherited security headers (unlike location add_header).
     local pwa_locations='    location = /sw.js {
@@ -256,9 +293,75 @@ render_nginx_site_config() {
         fi
     fi
 
-    # 三种形态共用的 location 集合(/api 反代 + /mcp Host 改写 + SPA 入口禁缓存 + PWA 精确路径 + try_files)
+    local compression_block=""
+    if [ "$gzip_dyn" = "true" ]; then
+        compression_block="$(cat <<EOF
+    # 传输压缩(issue #358 Wave P0):前端构建已生成 .gz 旁文件,模块存在即开 gzip_static;
+    # 动态文本与 JSON 开 gzip,流式端点(SSE/MCP)与同步二进制/媒体端点在下方显式关闭。
+    gzip on;
+${gzip_static_line:+${gzip_static_line}
+}    gzip_vary on;
+    gzip_proxied any;
+    gzip_comp_level 5;
+    gzip_min_length 1024;
+    gzip_types
+        text/plain
+        text/css
+        text/javascript
+        application/javascript
+        application/json
+        application/manifest+json
+        application/atom+xml
+        application/rss+xml
+        application/xml
+        image/svg+xml;
+EOF
+)"
+    elif [ -n "$gzip_static_line" ]; then
+        # --without-http_gzip_module 下 ngx_http_gzip_filter_module 未编译,gzip_vary 指令不存在,
+        # 若裸开 gzip_static 会产出缺少 Vary: Accept-Encoding 的响应;故仅在动态模块在场时一并启用。
+        compression_block=""
+    fi
+
+    # 三种形态共用的 location 集合(SSE/同步流保护 + /api 反代 + /mcp Host 改写 + 入口与哈希资产缓存 + try_files)
     local common_locations
     common_locations="$(cat <<EOF
+    location = /api/reader/ai/translation-jobs/events {
+${gzip_off_line:+${gzip_off_line}
+}        proxy_buffering off;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 300s;
+        proxy_pass ${backend_upstream};
+    }
+
+    location ^~ /api/archive/v2/media/ {
+${gzip_off_line:+${gzip_off_line}
+}        proxy_buffering off;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 300s;
+        proxy_pass ${backend_upstream};
+    }
+
+    location ^~ /api/archive/v2/podcast-audio/ {
+${gzip_off_line:+${gzip_off_line}
+}        proxy_buffering off;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 300s;
+        proxy_pass ${backend_upstream};
+    }
+
     location /api/ {
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
@@ -276,7 +379,8 @@ render_nginx_site_config() {
     }
 
     location /mcp {
-        proxy_http_version 1.1;
+${gzip_off_line:+${gzip_off_line}
+}        proxy_http_version 1.1;
         # MCP python SDK 的 DNS-rebinding 防护只认 localhost 形态的 Host,
         # 经域名/EIP 反代进来会被 421 Invalid Host header 拒绝(2026-08-19 内网
         # bot 接入实锤);服务端对服务端的可信反代在边缘改写 Host 即可,与
@@ -301,6 +405,12 @@ render_nginx_site_config() {
     }
 
 ${pwa_locations}
+    # Vite 构建产物(issue #358):文件名带哈希,长缓存且保留 server 级安全头;缺件回 404。
+    location /assets/ {
+        expires 1y;
+        try_files \$uri =404;
+    }
+
     # 自托管字体(issue #184):目录名带版本号,内容不变即长缓存;缺文件给 404,不回落成 SPA 页面
     location /fonts/ {
         expires 1y;
@@ -343,12 +453,14 @@ server {
 }
 
 server {
-    listen ${NGINX_SSL_LISTEN_PORT} ssl${NGINX_LISTEN_OPTIONS:+ ${NGINX_LISTEN_OPTIONS}};
-    server_name ${NGINX_SERVER_NAME};
+    listen ${NGINX_SSL_LISTEN_PORT} ssl${ssl_http2_inline}${NGINX_LISTEN_OPTIONS:+ ${NGINX_LISTEN_OPTIONS}};
+${ssl_http2_directive:+${ssl_http2_directive}
+}    server_name ${NGINX_SERVER_NAME};
 
 ${ssl_block}
 ${hsts_header}
-
+${compression_block:+${compression_block}
+}
     root ${NGINX_HTML_DIR};
     index index.html;
     client_max_body_size 100m;
@@ -360,11 +472,13 @@ EOF
             cat <<EOF
 server {
     listen ${NGINX_LISTEN_PORT}${NGINX_LISTEN_OPTIONS:+ ${NGINX_LISTEN_OPTIONS}};
-    listen ${NGINX_SSL_LISTEN_PORT} ssl${NGINX_LISTEN_OPTIONS:+ ${NGINX_LISTEN_OPTIONS}};
-    server_name ${NGINX_SERVER_NAME};
+    listen ${NGINX_SSL_LISTEN_PORT} ssl${ssl_http2_inline}${NGINX_LISTEN_OPTIONS:+ ${NGINX_LISTEN_OPTIONS}};
+${ssl_http2_directive:+${ssl_http2_directive}
+}    server_name ${NGINX_SERVER_NAME};
 
 ${ssl_block}
-
+${compression_block:+${compression_block}
+}
     root ${NGINX_HTML_DIR};
     index index.html;
     client_max_body_size 100m;
@@ -378,6 +492,8 @@ EOF
 server {
     listen ${NGINX_LISTEN_PORT}${NGINX_LISTEN_OPTIONS:+ ${NGINX_LISTEN_OPTIONS}};
     server_name ${NGINX_SERVER_NAME};
+${compression_block:+
+${compression_block}}
 
     root ${NGINX_HTML_DIR};
     index index.html;

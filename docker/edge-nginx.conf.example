@@ -1,10 +1,13 @@
 # 宿主 TLS 边缘 Nginx 模板(与容器栈配套;生产实例:/etc/nginx/sites-available/dorami-docker,
-# 域名 www.dorami.cloud)。职责只有一件:443 终止 TLS 后全站反代到容器栈
-# (DORAMI_HTTP_LISTEN=127.0.0.1:8080,见项目根 .env)。静态资产/API 反代/安全响应头
-# 均由容器内 nginx 承担,宿主只补 HSTS。
+# 域名 www.dorami.cloud)。职责只有一件:443 终止 TLS(含 HTTP/2)后全站反代到容器栈
+# (DORAMI_HTTP_LISTEN=127.0.0.1:8080,见项目根 .env)。静态资产/压缩/API 反代/安全响应头
+# 均由容器内 nginx 承担,宿主显式关闭二次压缩并对流式端点关闭代理缓冲,只补 HSTS。
 #
 # 用法:替换 your.domain.com 与证书路径 → 放入 sites-available → ln -s 到 sites-enabled
 #       → nginx -t && nginx -s reload。证书更换/续期不动容器栈。
+# 注:按 `nginx -v` 实际版本号选 HTTP/2 写法——1.25.1+(如 nginx.org / PPA 的 1.28.x)使用下方独立
+#     `http2 on;`;更早版本(如 Ubuntu 24.04 官方源的 1.24.0)将已有监听行改为
+#     `listen 443 ssl http2 default_server;` 并删除独立的 `http2 on;` 行(勿新增第二条 listen 443)。
 map $http_upgrade $connection_upgrade {
     default upgrade;
     ""      close;
@@ -21,6 +24,7 @@ server {
 
 server {
     listen 443 ssl default_server;
+    http2 on;
     server_name your.domain.com;
 
     ssl_certificate /etc/nginx/ssl/your.domain.com.pem;
@@ -30,9 +34,37 @@ server {
     ssl_session_timeout 1d;
     ssl_session_tickets off;
 
+    # 压缩统一由容器内 nginx 负责(gzip_static + 动态 API 压缩),边缘不重复压缩。
+    gzip off;
+
     add_header Strict-Transport-Security "max-age=15552000" always;
 
     client_max_body_size 100m;
+
+    # 容器内 nginx 已消费上游 X-Accel-Buffering,外层边缘须显式对 SSE 与 MCP 关闭代理缓冲。
+    location = /api/reader/ai/translation-jobs/events {
+        gzip off;
+        proxy_buffering off;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    location /mcp {
+        gzip off;
+        proxy_buffering off;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;
+        proxy_pass http://127.0.0.1:8080;
+    }
 
     location / {
         proxy_http_version 1.1;
