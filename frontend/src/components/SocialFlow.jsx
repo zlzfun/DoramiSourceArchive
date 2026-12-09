@@ -14,7 +14,7 @@ import { socialClampCandidate, socialMoreVisible } from '../utils/socialClamp';
 import { useClampCut } from '../hooks/useClampCut';
 import { useOverlayScrollbar } from '../hooks/useOverlayScrollbar';
 import { useTitlePreference } from '../hooks/useTitlePreference';
-import { mediaProxyUrl } from '../api';
+import { mediaProxyUrl, readerMediaProxyUrl } from '../api';
 
 /* 社交媒体流 —— 阅读器第三容器(shape=social)的呈现形态。
    按 docs/design/dorami-social-quiet.html 样页复刻;设计决策见
@@ -61,15 +61,26 @@ function SocialMedia({ urls }) {
 }
 
 function SocialMediaItem({ url }) {
-  const [src, setSrc] = useState(() => mediaProxyUrl(url));
+  const primarySrc = readerMediaProxyUrl(url);
+  const rawProxySrc = mediaProxyUrl(url);
+  const [prevPrimary, setPrevPrimary] = useState(primarySrc);
+  const [src, setSrc] = useState(primarySrc);
   const [failed, setFailed] = useState(false);
+  if (primarySrc !== prevPrimary) {
+    setPrevPrimary(primarySrc);
+    setSrc(primarySrc);
+    setFailed(false);
+  }
   const handleError = useCallback(() => {
     setSrc((current) => {
+      if (current === primarySrc && rawProxySrc && rawProxySrc !== current && rawProxySrc !== url) {
+        return rawProxySrc; // 衍生图异常 → 回退本地原图代理
+      }
       if (current !== url && url) return url; // 代理失败 → 原链直连
       setFailed(true);
       return current;
     });
-  }, [url]);
+  }, [primarySrc, rawProxySrc, url]);
   if (failed) return <span className="social-media-item is-failed" aria-hidden="true" />;
   return (
     <span className="social-media-item">

@@ -12,7 +12,7 @@
 （兼容测试 monkeypatch）。
 """
 
-from api.storage_response import StorageFileResponse
+import asyncio
 import datetime
 import importlib
 import logging
@@ -26,6 +26,11 @@ from sqlmodel import Session, func, select
 
 from models.db import ArticleRecord
 from services import jobs as jobs_service
+from services.media_derivatives import (
+    enqueue_for_articles,
+    serve_media_asset,
+    try_serve_ready_derived,
+)
 from services.media_store import extract_image_urls
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -39,41 +44,74 @@ def _app():
     return importlib.import_module("api.app")
 
 
-def _redirect_to_origin(url: str) -> RedirectResponse:
+def _redirect_to_origin(url: str, *, private: bool = False) -> RedirectResponse:
     # 失败/停用时的降级：让浏览器直连原图。禁止缓存重定向，
     # 下次访问仍回代理（源站恢复/缓存补全后即切回本地供给）。
-    return RedirectResponse(url, status_code=302, headers={"Cache-Control": "no-store"})
+    cache_control = "private, no-store" if private else "no-store"
+    return RedirectResponse(url, status_code=302, headers={"Cache-Control": cache_control})
 
 
-@router.get("/api/media/proxy")
-async def media_proxy(request: Request, url: str = Query(..., description="原始图片 URL")):
+async def _serve_media_for_request(
+    request: Request,
+    *,
+    url: str,
+    variant: Optional[str],
+):
     target = (url or "").strip()
     if not target.lower().startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="仅支持 http/https 图片 URL")
+    has_variant = bool((variant or "").strip())
+    redirect = lambda: _redirect_to_origin(target, private=has_variant)  # noqa: E731
     app = _app()
     store = app.media_store
     if store is None:
-        return _redirect_to_origin(target)
-    # 游客(issue #213)只取已缓存的图,未命中直接回源——服务端不替公网访客去任意地址下载。
-    if app.is_guest_session(app.current_auth_session(request)):
+        return redirect()
+    # 本地衍生 WebP 已就绪时直接响应，不触发已被 OSS 回收的原图整图拉回（Codex P2-3）。
+    ready = await try_serve_ready_derived(
+        store,
+        target,
+        variant=variant,
+        missing_response=redirect,
+    )
+    if ready is not None:
+        return ready
+    # 游客(issue #213)只取已缓存的图,未命中直接回源——服务端不替公网访客去任意地址下载,也不为其触发后台转码。
+    is_guest = app.is_guest_session(app.current_auth_session(request))
+    if is_guest:
         record = await store.get_cached(target)
     else:
         record = await store.get_or_fetch(target)
     if record is None:
-        return _redirect_to_origin(target)
+        return redirect()
     path = store.file_path_for(record)
     if not getattr(getattr(store, "object_storage", None), "enabled", False) and not path.is_file():
-        return _redirect_to_origin(target)
-    # 缓存按 URL 内容冻结（归档语义），可长缓存;url_hash 寻址天然免疫参数注入
-    return StorageFileResponse(
-        store, record,
-        missing_response=lambda: _redirect_to_origin(target),
-        media_type=record.mime or "application/octet-stream",
-        headers={
-            "Cache-Control": "public, max-age=31536000, immutable",
-            "X-Content-Type-Options": "nosniff",
-        },
+        return redirect()
+    return await serve_media_asset(
+        store,
+        record,
+        missing_response=redirect,
+        variant=variant,
+        allow_enqueue=not is_guest,
     )
+
+
+@router.get("/api/media/proxy")
+async def media_proxy(
+    request: Request,
+    url: str = Query(..., description="原始图片 URL"),
+    variant: Optional[str] = Query(None, description="可选显示衍生规格（如 reader-v1）"),
+):
+    return await _serve_media_for_request(request, url=url, variant=variant)
+
+
+@router.get("/api/media/derived/{variant}")
+async def media_derived(
+    variant: str,
+    request: Request,
+    url: str = Query(..., description="原始图片 URL"),
+):
+    """独立衍生图路径（Codex P2-1）：后端回滚到旧版时已打开标签页收到 404 即刻回退原图代理，永不污染 1 年 immutable 缓存。"""
+    return await _serve_media_for_request(request, url=url, variant=variant)
 
 
 @router.get("/api/admin/media/stats")
@@ -231,6 +269,8 @@ async def media_article_prefetch(article_id: str):
     counts = await store.prefetch_articles(
         [article_id], concurrency=app_module.settings.media.prefetch_concurrency, force=True
     )
+    if counts.get("cached"):
+        await asyncio.to_thread(enqueue_for_articles, store, [article_id])
     images = _article_url_statuses(
         store, [(article.id, article.content, article.extensions_json, article.source_url)]
     )[article_id]

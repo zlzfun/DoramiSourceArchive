@@ -5,6 +5,10 @@
 > `docs/frontend/conventions.md` / `docs/sources/curation_policy.md` 等活跃文档。
 > 按「故事」分组索引;文内常含 ☐/☑ 进度符,均为当时状态。
 
+## 外网跨境与小带宽接入加速(2026-12,issue #358)
+
+- [issue-358-cross-border-acceleration.md](./issue-358-cross-border-acceleration.md) — 零新购服务器、零付费 CDN 约束下外网新加坡节点的大陆接入提速三波闭环:现网双路径分段实测与 1 Mbps 出口限速归因(§1)、双窗口混版本防线(同步媒体/音频 identity 保护 `Content-Length` + 衍生图 `/api/runtime` 能力协商防 1 年 `immutable` 缓存污染;§2)、Wave P0 `v3.70.6`(构建期 `.gz` 旁文件 + `gzip_static` + `/assets/` 长缓存 + 双跳 SSE/MCP 流式透传,4 路核心包 `7.945s → 1.216s`)、Wave P1 `v3.70.7`(`dorami-serif-v2.css` 跨字重交错 `-47.3%`、撤除 +5s 无条件 Markdown 预拉、早报与详情单飞去重、`SettingsModal` 与桌面/移动双壳按需分包,4 路核心包 `224.9 KB / 922.2ms`,较基线快 `8.62×`)、Wave P2(`variant=reader-v1` 独立 `derived/` 有界 WebP 衍生图与单线程后台队列 + 详情页 `run_in_threadpool` 单 `Session` 与非播客查询裁剪;§3),以及方案与逐波 Codex(`gpt-6.2-astra` `xhigh`)交叉检视记录(§4)。
+
 ## 生成流程:公共日报成为多个流程之一(2026-11–12,issue #72 / #356)
 
 - [issue-356-trending-picks-polish.md](./issue-356-trending-picks-polish.md) — 原「GitHub Trending 精读」补充验收与用户目检后的周刊化重构:改名「GitHub 本周精选」并拟当期动态焦点标题、默认每周一 `30 9 * * mon` 直接实时抓取 GitHub Trending 周榜并按 ISO 周次幂等(解除对观察期日榜任务的依赖)、首屏 README 并发补抓、移除「为什么值得看」与 AI 套话的单段平实技术说明、泳道 `cadence=weekly` 近 7 周圆点自适应与外链入口(§1–§5),以及 Codex 两轮检视闭环(§6)。

@@ -40,6 +40,7 @@ GUEST_ALLOWED_ROUTES: FrozenSet[Tuple[str, str]] = frozenset({
     ("GET", "/api/reader/articles/{article_id}/listen-audio"),
     ("GET", "/api/reader/podcast-artifacts/{artifact_id}/audio"),
     ("GET", "/api/media/proxy"),                 # 游客只取已缓存图片(routers/media.py)
+    ("GET", "/api/media/derived/{variant}"),     # 游客只消费已缓存/已生成衍生阅读图(issue #358)
     # 早报(共享游客版;重编不在此列)
     ("GET", "/api/reader/briefs"),
     ("GET", "/api/reader/briefs/today"),
