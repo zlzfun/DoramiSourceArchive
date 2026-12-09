@@ -81,8 +81,8 @@ class DatabaseStorage(BaseStorage):
         mem_cleanup: Optional[Any] = None
         if is_sqlite:
             if db_url == "sqlite:///:memory:":
-                # 保留 engine.url.database == ":memory:" 与 QueuePool 语义，同时用自动清理的私有临时库
-                # 承接底层连接，使跨工作线程（run_in_threadpool）访问同一数据库且并发 Session 拥有独立事务隔离。
+                # 保留 engine.url.database == ":memory:"、journal_mode=MEMORY 与 QueuePool 语义，同时用自动清理的
+                # 私有临时库承接底层连接，使跨工作线程（run_in_threadpool）访问同一数据库且并发 Session 拥有独立事务隔离。
                 # Windows 上必须先关闭池中全部 sqlite3 连接句柄再 rmtree（硬规则 7 / Codex 二次复检 P2-2）。
                 mem_tmpdir = tempfile.mkdtemp(prefix="dorami-memdb-")
                 mem_db_file = os.path.join(mem_tmpdir, "memory.sqlite3")
@@ -126,7 +126,7 @@ class DatabaseStorage(BaseStorage):
         if is_sqlite:
             self._enable_sqlite_pragmas(
                 self.engine,
-                enable_wal=True,
+                enable_wal=db_url != "sqlite:///:memory:",
             )
         SQLModel.metadata.create_all(self.engine)
         self._ensure_compatible_schema()
@@ -188,6 +188,8 @@ class DatabaseStorage(BaseStorage):
                 cursor.execute("PRAGMA foreign_keys=ON")
                 if enable_wal:
                     cursor.execute("PRAGMA journal_mode=WAL")
+                else:
+                    cursor.execute("PRAGMA journal_mode=MEMORY")
                 cursor.execute("PRAGMA busy_timeout=5000")
             finally:
                 cursor.close()

@@ -95,6 +95,6 @@
   - `P2-6`(含 `tRNS` 透明色的 RGB/灰度 PNG 缩放后变不透明):在 `LANCZOS` 缩放前统一检查 `"transparency" in work.info` 并先转 `RGBA`;
   - `P2-7`(正文灯箱放大也被限制在 `1280px` 降采样图):`ImageLightbox` 先以已加载预览图零等待显示,打开后后台请求原图代理升级高清,失败时保留预览图;
   - `P2-8`(临时读盘 `OSError` 被转为 `None` 误写永久 `.passthrough`):先将完整原图读入内存再转码,任何磁盘读/写 `OSError` 或长度截断均返回 `skipped_io_error` 不落 `.passthrough`;
-  - `P2-10`(`DatabaseStorage("sqlite:///:memory:")` 默认 `SingletonThreadPool` 在 `run_in_threadpool` 工作线程拿到空库):内存 SQLite 保留 `QueuePool` 与 `:memory:` URL 语义,底层改由自动清理的私有 WAL 临时库承接,兼顾跨工作线程共享与并发 `Session` 独立事务隔离;
+  - `P2-10`(`DatabaseStorage("sqlite:///:memory:")` 默认 `SingletonThreadPool` 在 `run_in_threadpool` 工作线程拿到空库):内存 SQLite 保留 `QueuePool`、`:memory:` URL 与 `journal_mode=MEMORY` 语义,底层改由自动清理的私有临时库承接,兼顾跨工作线程共享与并发 `Session` 独立事务隔离;
   - `P3-1`(衍生请求 302 回源响应头统一为 `Cache-Control: private, no-store`);
   - **限定复检收口**:首轮复检 7 项通过,并指出 GIF 首帧扩展画布预检、`DerivedFileResponse` 协程取消时 `finally` 内 `await run_in_threadpool(release)` 泄漏计数、16 位灰度 `tRNS` PNG 透明键丢失及 `StaticPool` 共用单连接事务污染 4 处边界;二次复检确认无 P0/P1 阻塞项,进一步闭合 `acquire_if_exists` 同步获取(消除获取与 `try/finally` 之间的可取消挂起点)、Windows 下 `:memory:` 临时库 `rmtree` 前显式关闭池内 `sqlite3.Connection` 句柄及发布前扣除 `len(encoded)` 余盘底线精确单测,全部复检项验证收口。
