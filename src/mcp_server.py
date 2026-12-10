@@ -45,6 +45,7 @@ from services import (
     source_visibility,
     user_sources,
 )
+from services.article_time import parse_article_time
 from services.daily_brief import DAILY_BRIEF_SOURCE_ID
 from services.paper_content import delivery_body, delivery_metadata
 from services.source_naming import friendly_source_name, friendly_source_names
@@ -115,7 +116,7 @@ _SQL_IN_CHUNK = 500
 _MAX_QUERY_GROUPS = 16
 _MAX_WORDS_PER_QUERY = 16
 _MAX_TAG_FILTERS = 20
-_SQL_WS_CHARS = " \t\n\r\x0b\x0c"
+_SQL_WS_CHARS = content_classification.UNICODE_WHITESPACE
 _VALID_BROWSE_SORTS = frozenset({"recent", "score"})
 _VALID_SEARCH_SORTS = frozenset({"relevance", "recent", "score"})
 
@@ -195,15 +196,79 @@ def _has_nul(*values: Any) -> bool:
     return False
 
 
+def _source_ids_filter_clause(unique_ids: list[str], param_name: str = "scoped_sources_json"):
+    """将任意规模的来源集合打包为单个 JSON 绑定参数（经 SQLite ``json_each`` 展开），
+    避免多分支 ``UNION ALL`` 重复展开大 ``IN (...)`` 触碰 SQLite 32,766 绑定变量上限。"""
+    param = bindparam(param_name, json.dumps(unique_ids, ensure_ascii=False))
+    subq = select(literal_column("value")).select_from(func.json_each(param))
+    return ArticleRecord.source_id.in_(subq)
+
+
+def _sql_utc_timestamp_expr(col):
+    """将列内混合格式的 ISO-8601 时间戳（含 Z、显式偏移或旧版上海本地无时区串）归一为 UTC 毫秒串。"""
+    trimmed = func.trim(func.coalesce(col, ""), _SQL_WS_CHARS)
+    tail = func.substr(trimmed, 11)
+    has_tz = or_(
+        trimmed.like("%Z"),
+        trimmed.like("%z"),
+        tail.like("%+%"),
+        tail.like("%-%"),
+    )
+    normalized_input = case(
+        (trimmed == "", None),
+        (has_tz, trimmed),
+        (func.length(trimmed) == 10, trimmed.op("||")("T00:00:00+08:00")),
+        else_=trimmed.op("||")("+08:00"),
+    )
+    return func.strftime("%Y-%m-%dT%H:%M:%fZ", normalized_input)
+
+
+def _format_utc_ms(utc_dt: dt.datetime) -> str:
+    ms = utc_dt.microsecond // 1000
+    return (
+        f"{utc_dt.year:04d}-{utc_dt.month:02d}-{utc_dt.day:02d}"
+        f"T{utc_dt.hour:02d}:{utc_dt.minute:02d}:{utc_dt.second:02d}.{ms:03d}Z"
+    )
+
+
+def _parse_utc_instant_safe(val: str) -> Optional[dt.datetime]:
+    try:
+        return parse_article_time(val)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _date_lower_condition(col, raw_start: str):
+    """日期下界过滤：纯日期按日历前缀 ``>=``；完整时间戳统一换算为 UTC 时刻比较（兼容跨时区偏移）。"""
+    val = str(raw_start).strip()
+    if "T" in val or " " in val:
+        utc_dt = _parse_utc_instant_safe(val)
+        if utc_dt is not None:
+            return _sql_utc_timestamp_expr(col) >= _format_utc_ms(utc_dt)
+    return col >= val
+
+
 def _date_upper_condition(col, raw_end: str):
-    """日期上界过滤：纯日期 ``YYYY-MM-DD`` 采用严格小于次日零点（兼容末秒小数/时区后缀），完整时间戳保持 ``<=``。"""
+    """日期上界过滤：
+    - 纯日期 ``YYYY-MM-DD`` 采用严格小于次日零点（``9999-12-31`` 防溢出改用 ``< '9999-12-31~'``）；
+    - 完整时间戳统一换算为 UTC 时刻比较（如 ``15:00:00Z`` 与 ``23:00:00+08:00`` 等价命中）。
+    """
     val = str(raw_end).strip()
-    if len(val) == 10 and "T" not in val:
+    if len(val) == 10 and "T" not in val and " " not in val:
         try:
-            next_day = (dt.date.fromisoformat(val) + dt.timedelta(days=1)).isoformat()
-            return col < next_day
+            parsed_date = dt.date.fromisoformat(val)
         except ValueError:
-            pass
+            parsed_date = None
+        if parsed_date is not None:
+            try:
+                next_day = (parsed_date + dt.timedelta(days=1)).isoformat()
+                return col < next_day
+            except OverflowError:
+                return col < f"{val}~"
+    if "T" in val or " " in val:
+        utc_dt = _parse_utc_instant_safe(val)
+        if utc_dt is not None:
+            return _sql_utc_timestamp_expr(col) <= _format_utc_ms(utc_dt)
     end = val if "T" in val else f"{val}T23:59:59"
     return col <= end
 
@@ -313,12 +378,15 @@ def _validate_search_params(
     publish_date_gte: Optional[str] = None,
     publish_date_lte: Optional[str] = None,
     context_separator: str = "",
+    max_chars: Optional[int] = None,
 ) -> Optional[str]:
     if _has_nul(
         query, queries, source_id, content_type, kind, tag_code,
         sort_by, publish_date_gte, publish_date_lte, context_separator,
     ):
         return "参数中不得包含空字符 (NUL)"
+    if max_chars is not None and int(max_chars) < 0:
+        return "max_chars 不能小于 0"
     _, kind_err = _parse_kinds_or_error(kind)
     if kind_err:
         return kind_err
@@ -703,7 +771,7 @@ def _browse_articles_impl(
             q = q.outerjoin(analysis_alias, analysis_alias.article_id == ArticleRecord.id)
 
         if clean_scope is not None:
-            q = q.where(ArticleRecord.source_id.in_(clean_scope))
+            q = q.where(_source_ids_filter_clause(clean_scope))
         if source_id:
             q = q.where(ArticleRecord.source_id == source_id.strip())
         if content_type:
@@ -715,7 +783,7 @@ def _browse_articles_impl(
         if min_score is not None and p_score is not None:
             q = q.where(p_score.is_not(None), p_score >= float(min_score))
         if publish_date_start:
-            q = q.where(ArticleRecord.publish_date >= publish_date_start)
+            q = q.where(_date_lower_condition(ArticleRecord.publish_date, publish_date_start))
         if publish_date_end:
             q = q.where(_date_upper_condition(ArticleRecord.publish_date, publish_date_end))
         if has_content is True:
@@ -869,11 +937,13 @@ def _fts_hit_records(
 
     with Session(db_sink.engine) as session:
         base_filters = []
+        source_scope_clause = None
         if source_ids is not None:
             unique_ids = [sid for sid in dict.fromkeys(source_ids) if sid]
             if not unique_ids:
                 return []
-            base_filters.append(ArticleRecord.source_id.in_(unique_ids))
+            source_scope_clause = _source_ids_filter_clause(unique_ids)
+            base_filters.append(source_scope_clause)
         if source_id:
             base_filters.append(ArticleRecord.source_id == source_id.strip())
         if content_type:
@@ -883,7 +953,7 @@ def _fts_hit_records(
         if tag_tokens:
             base_filters.append(_tag_filter_condition(tag_tokens))
         if publish_date_gte:
-            base_filters.append(ArticleRecord.publish_date >= publish_date_gte)
+            base_filters.append(_date_lower_condition(ArticleRecord.publish_date, publish_date_gte))
         if publish_date_lte:
             base_filters.append(_date_upper_condition(ArticleRecord.publish_date, publish_date_lte))
 
@@ -953,14 +1023,27 @@ def _fts_hit_records(
             return list(session.exec(q.limit(effective_top_k)).all())
 
         def _build_branch(term: str, idx: int, *, allow_fts: bool):
-            """为多词组 UNION ALL 构建单个候选子查询分支，输出 (rid, tier, bscore)。"""
+            """为多词组 UNION ALL 构建单个轻量候选分支 (rid, tier, bscore)。
+            公共元数据过滤（base_filters / min_score）提取至外层 JOIN 单次执行，不随分支重复展开。"""
             words = [w for w in term.split() if w]
             if not words:
                 return None
             fts_match, short_words = build_search_components(term) if allow_fts else (None, words)
+            scope_preds = [source_scope_clause] if source_scope_clause is not None else []
             if fts_match is not None:
                 pname = f"fts_q_{idx}"
-                q = (
+                match_pred = text(f"{FTS_TABLE} MATCH :{pname}").bindparams(bindparam(pname, fts_match))
+                if not short_words and not scope_preds:
+                    return (
+                        select(
+                            literal_column(f"{FTS_TABLE}.rowid").label("rid"),
+                            literal(0).label("tier"),
+                            bm25_col.label("bscore"),
+                        )
+                        .select_from(fts_tbl)
+                        .where(match_pred)
+                    )
+                return (
                     select(
                         rowid_col.label("rid"),
                         literal(0).label("tier"),
@@ -968,32 +1051,26 @@ def _fts_hit_records(
                     )
                     .select_from(ArticleRecord)
                     .join(fts_tbl, literal_column(f"{FTS_TABLE}.rowid") == rowid_col)
+                    .where(
+                        *scope_preds,
+                        match_pred,
+                        *[_short_word_condition(w) for w in short_words],
+                    )
                 )
-                if min_score is not None:
-                    q = q.outerjoin(analysis_alias, analysis_alias.article_id == ArticleRecord.id)
-                q = q.where(
-                    *base_filters,
-                    text(f"{FTS_TABLE} MATCH :{pname}").bindparams(bindparam(pname, fts_match)),
-                    *[_short_word_condition(w) for w in short_words],
-                )
-            else:
-                target_words = short_words or words
-                tier_expr, must_match = _short_words_tier_and_match(target_words)
-                q = select(
+            target_words = short_words or words
+            tier_expr, must_match = _short_words_tier_and_match(target_words)
+            return (
+                select(
                     rowid_col.label("rid"),
                     tier_expr.label("tier"),
                     literal(0.0).label("bscore"),
-                ).select_from(ArticleRecord)
-                if min_score is not None:
-                    q = q.outerjoin(analysis_alias, analysis_alias.article_id == ArticleRecord.id)
-                q = q.where(*base_filters, *must_match)
-
-            if min_score is not None:
-                q = q.where(p_score.is_not(None), p_score >= float(min_score))
-            return q
+                )
+                .select_from(ArticleRecord)
+                .where(*scope_preds, *must_match)
+            )
 
         def _run_multi_terms_sql(active_terms: list[str], *, allow_fts: bool) -> list[str]:
-            """多词组并集 SQL 下推：UNION ALL → GROUP BY rid 聚合命中组数与最佳等级 → ORDER BY → LIMIT。"""
+            """多词组并集 SQL 下推：UNION ALL → 单次联接 base_filters/min_score → GROUP BY rid → ORDER BY → LIMIT。"""
             if len(active_terms) == 1:
                 return _run_single_term_sql(active_terms[0], allow_fts=allow_fts)
             branches = []
@@ -1007,7 +1084,9 @@ def _fts_hit_records(
                 return _run_single_term_sql(active_terms[0], allow_fts=allow_fts)
 
             unioned = union_all(*branches).subquery("cand")
-            agg = (
+            agg_analysis = aliased(ArticleAnalysisRecord)
+            agg_pscore = _primary_score_expr(agg_analysis, source_kinds)
+            agg_q = (
                 select(
                     unioned.c.rid.label("rid"),
                     func.count().label("hits"),
@@ -1017,9 +1096,16 @@ def _fts_hit_records(
                         0.0,
                     ).label("best_bscore"),
                 )
-                .group_by(unioned.c.rid)
-                .subquery("agg")
+                .select_from(unioned)
+                .join(ArticleRecord, rowid_col == unioned.c.rid)
             )
+            if min_score is not None:
+                agg_q = agg_q.outerjoin(agg_analysis, agg_analysis.article_id == ArticleRecord.id)
+            if base_filters:
+                agg_q = agg_q.where(*base_filters)
+            if min_score is not None:
+                agg_q = agg_q.where(agg_pscore.is_not(None), agg_pscore >= float(min_score))
+            agg = agg_q.group_by(unioned.c.rid).subquery("agg")
             outer = (
                 select(ArticleRecord.id)
                 .select_from(agg)
@@ -1188,13 +1274,17 @@ def _rag_context_parts(
         query=query, queries=queries, source_id=source_id, content_type=content_type,
         kind=kind, tag_code=tag_code, publish_date_gte=publish_date_gte,
         publish_date_lte=publish_date_lte, context_separator=context_separator,
+        max_chars=max_chars,
     ) is not None:
+        return []
+    raw_max_chars = int(max_chars)
+    if raw_max_chars <= 0:
         return []
     terms = _collect_search_terms(query, queries)
     if not terms:
         return []
     effective_top_k = min(max(int(top_k), 1), 50)
-    safe_max_chars = min(max(int(max_chars), 200), 32000)
+    safe_max_chars = min(raw_max_chars, 32000)
     sep_len = len(context_separator)
 
     records = _fts_hit_records(
@@ -1623,7 +1713,7 @@ def build_mcp_app(
                 query=query, queries=queries, source_id=source_id,
                 content_type=content_type, kind=kind, tag_code=tag_code,
                 publish_date_gte=publish_date_gte, publish_date_lte=publish_date_lte,
-                context_separator=context_separator,
+                context_separator=context_separator, max_chars=max_chars,
             )
             if err:
                 return f"ERROR: {err}"

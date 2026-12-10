@@ -416,6 +416,13 @@ def _tool_json(call_result):
     return out
 
 
+def _tool_text(call_result) -> str:
+    blocks = call_result[0] if isinstance(call_result, tuple) else call_result
+    if not blocks:
+        return ""
+    return "".join(getattr(b, "text", "") for b in blocks)
+
+
 def test_mcp_manifest_matches_registered_tools_and_readonly_annotations():
     from mcp_server import MCP_TOOLS_MANIFEST, build_mcp_app
 
@@ -1712,4 +1719,201 @@ def test_wave1_r1_f5_f6_f12_large_out_of_scope_and_sql_pushdown_and_batch_names(
     mcp = build_mcp_app(db, subscription_resolver=lambda _t: ["cfg_blog_1"])
     for tool_obj in mcp._tool_manager.list_tools():
         assert tool_obj.is_async is True, f"Tool {tool_obj.name} must be async"
+
+
+def test_wave1_r2_f6_f13_f14_f15_f16_remaining_gaps(monkeypatch, tmp_path):
+    """覆盖 Codex R2 指出的 5 项剩余缺口：
+    F6: 16 个合法词组 × 2500 个来源经 json_each 单参数打包，绑定参数远低于 32766；
+    F13: 全角空格 '\\u3000tutorial\\u3000' 与不换行空格 'podcast_episode\\u00a0' SQL/Python 评分 100% 一致；
+    F14: get_rag_context 在 max_chars=80/0/-1 下严格遵守预算与参数校验（不强抬 200）；
+    F15: 跨时区等价时刻 '15:00:00Z' vs '23:00:00+08:00' 命中，纯日期 '9999-12-31' 不触发 OverflowError；
+    F16: HTTP vector/search 遇到 NUL 或超限分词返回 400 且不记成功调用。"""
+    import datetime as dt
+    from dataclasses import replace
+    from sqlalchemy import event
+    from sqlmodel import select as sql_select
+    from api import delivery_metering
+    from config import RuntimeConfig
+    from llm.article_analysis_prompt import CONTENT_VALUE_SCORING_VERSION
+    from models.db import ArticleAnalysisRecord, ArticleRecord, TokenDeliveryUsageRecord
+    from mcp_server import (
+        _browse_articles_impl,
+        _get_rag_context_impl,
+        _search_articles_impl,
+        build_mcp_app,
+    )
+
+    db = make_db_sink()
+    today = dt.date.today().isoformat()
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+
+    with Session(db.engine) as session:
+        # F13 + F15: 全角空格 '\u3000tutorial\u3000' + '+08:00' 时间戳；不换行空格 'podcast_episode\u00a0'
+        session.add(ArticleRecord(
+            id="u_ws_tut",
+            title="Unicode Space Tutorial",
+            source_id="src_target_2047",
+            content_type="rss_article",
+            source_url="https://example.test/utut",
+            publish_date=f"{today}T23:00:00+08:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="Deep dive into distributed_consensus_xyz and AI architecture." * 10,
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="u_ws_pod",
+            title="NBSP Podcast",
+            source_id="src_target_2047",
+            content_type="podcast_episode\u00a0",
+            source_url="https://example.test/upod",
+            publish_date=f"{today}T22:00:00+08:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="Podcast discussion on distributed_consensus_xyz.",
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="max_date_art",
+            title="Far Future Archive Entry",
+            source_id="src_target_2047",
+            content_type="rss_article",
+            source_url="https://example.test/maxd",
+            publish_date="9999-12-31T23:59:59.500Z",
+            fetched_date=now_iso,
+            has_content=True,
+            content="Max calendar date test distributed_consensus_xyz.",
+            extensions_json="{}",
+        ))
+        session.flush()
+        session.add(ArticleAnalysisRecord(
+            article_id="u_ws_tut",
+            status="succeeded",
+            quality_score=6.0,
+            content_value=9.0,
+            content_value_version=CONTENT_VALUE_SCORING_VERSION,
+            content_kind="\u3000tutorial\u3000",
+            summary="详尽的全角空白测试摘要。" * 5,
+            analyzed_at=now_iso,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.add(ArticleAnalysisRecord(
+            article_id="u_ws_pod",
+            status="succeeded",
+            quality_score=None,
+            content_value=8.8,
+            content_value_version=CONTENT_VALUE_SCORING_VERSION,
+            analyzed_at=now_iso,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.commit()
+
+    # F6: 16 个合法词组 × 2500 个来源，记录实际 SQLite 绑定参数上限
+    large_sources = [f"src_target_{i}" for i in range(2500)]
+    sixteen_queries = [f"distributed_consensus_xyz term_{i}" for i in range(15)] + ["AI distributed_consensus_xyz"]
+    max_bind_count = 0
+
+    def _count_params(_conn, _cursor, _stmt, params, _ctx, _many):
+        nonlocal max_bind_count
+        if isinstance(params, (tuple, list, dict)):
+            max_bind_count = max(max_bind_count, len(params))
+
+    event.listen(db.engine, "before_cursor_execute", _count_params)
+    try:
+        f6_hits = run(_search_articles_impl(
+            db,
+            queries=sixteen_queries,
+            source_ids=large_sources,
+            min_score=8.0,
+            top_k=10,
+        ))
+    finally:
+        event.remove(db.engine, "before_cursor_execute", _count_params)
+    assert [r["id"] for r in f6_hits] == ["u_ws_tut"]
+    assert f6_hits[0]["primary_score"] == 9.0
+    assert 0 < max_bind_count < 1000  # 远低于 SQLite 32766 上限
+
+    # F13: 浏览侧同样验证全角空格 tutorial 入选（主分 9.0），不换行空格播客（主分 None）被 min_score=8 排除
+    f13_browse = _browse_articles_impl(db, source_ids=["src_target_2047"], min_score=8.0)
+    assert [r["id"] for r in f13_browse] == ["u_ws_tut"]
+
+    # F15: '23:00:00+08:00' 与 UTC '15:00:00Z' 为同一时刻，上界 '15:00:00Z' 必须命中，'14:59:59Z' 必须排除；
+    # 纯日期 '9999-12-31' 不抛 OverflowError
+    tz_hit = _browse_articles_impl(
+        db,
+        source_ids=["src_target_2047"],
+        publish_date_start=f"{today}T15:00:00Z",
+        publish_date_end=f"{today}T15:00:00Z",
+    )
+    assert [r["id"] for r in tz_hit] == ["u_ws_tut"]
+    tz_miss = _browse_articles_impl(
+        db,
+        source_ids=["src_target_2047"],
+        publish_date_end=f"{today}T14:59:59Z",
+    )
+    assert "u_ws_tut" not in [r["id"] for r in tz_miss]
+    tz_search = run(_search_articles_impl(
+        db,
+        query="distributed_consensus_xyz",
+        source_ids=["src_target_2047"],
+        publish_date_gte=f"{today}T15:00:00Z",
+        publish_date_lte=f"{today}T15:00:00Z",
+    ))
+    assert [r["id"] for r in tz_search] == ["u_ws_tut"]
+    max_date_hits = _browse_articles_impl(
+        db,
+        source_ids=["src_target_2047"],
+        publish_date_start="9999-12-31",
+        publish_date_end="9999-12-31",
+    )
+    assert [r["id"] for r in max_date_hits] == ["max_date_art"]
+
+    # F14: max_chars=80 返回 <=80 字符；max_chars=0 返回空串且 items=0；max_chars=-1 报错且不计调用
+    ctx_80 = run(_get_rag_context_impl(db, query="distributed_consensus_xyz", source_ids=["src_target_2047"], max_chars=80))
+    assert 0 < len(ctx_80) <= 80
+    ctx_0 = run(_get_rag_context_impl(db, query="distributed_consensus_xyz", source_ids=["src_target_2047"], max_chars=0))
+    assert ctx_0 == ""
+
+    rag_metered: list[tuple] = []
+    mcp = build_mcp_app(
+        db,
+        subscription_resolver=lambda tok: ["src_target_2047"] if tok == "ok" else None,
+        usage_identity=lambda tok: tok,
+        usage_recorder=lambda _t, _i, tool, items, ok: rag_metered.append((tool, items, ok)),
+    )
+    res_neg = _tool_text(run(mcp.call_tool("get_rag_context", {"query": "AI", "max_chars": -1, "subscription_token": "ok"})))
+    assert res_neg.startswith("ERROR:")
+    assert rag_metered == []
+    res_zero = _tool_text(run(mcp.call_tool("get_rag_context", {"query": "AI", "max_chars": 0, "subscription_token": "ok"})))
+    assert res_zero == ""
+    assert rag_metered == [("get_rag_context", 0, True)]
+
+    # F16: HTTP vector/search 传 NUL 或 >16 词时回 400，且不落成功调用计量
+    app_module = __import__("api.app", fromlist=["app"])
+    http_sink = DatabaseStorage(db_url=f"sqlite:///{tmp_path / 'r2_f16.db'}")
+    monkeypatch.setattr(app_module, "db_sink", http_sink)
+    monkeypatch.setattr(
+        app_module, "settings", replace(app_module.settings, runtime=RuntimeConfig(role="all"))
+    )
+    set_test_auth_accounts(monkeypatch, app_module)
+    with TestClient(app_module.app) as client:
+        login_test_user(client)
+        sub = client.post("/api/subscriptions", json={
+            "name": "F16 Sub",
+            "filters": {"source_id": "src_target_2047"},
+        }).json()
+        client.cookies.clear()
+        headers = {"Authorization": f"Bearer {sub['token']}"}
+        url = f"/api/public/subscriptions/{sub['id']}/vector/search"
+        resp_nul = client.post(url, headers=headers, json={"query": "\x00"})
+        assert resp_nul.status_code == 400
+        resp_words = client.post(url, headers=headers, json={"query": " ".join(f"word_{i}" for i in range(17))})
+        assert resp_words.status_code == 400
+        assert delivery_metering.flush()
+        with Session(http_sink.engine) as session:
+            usage_rows = session.exec(sql_select(TokenDeliveryUsageRecord)).all()
+            assert usage_rows == []
+
 

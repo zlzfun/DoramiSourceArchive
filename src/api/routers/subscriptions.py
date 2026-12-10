@@ -526,7 +526,7 @@ async def public_subscription_vector_search(
     v3.31 检索扶正/退役清仓:向量检索退役,同路径换 FTS5 全文检索芯(标题+正文,
     中英文子串匹配,按发布日期倒序)——与 MCP search_articles 同源实现。
     """
-    from mcp_server import _search_articles_impl
+    from mcp_server import _search_articles_impl, _validate_search_params
     from services import source_visibility as source_visibility_service
 
     token = read_bearer_or_query_token(request)
@@ -551,6 +551,17 @@ async def public_subscription_vector_search(
 
             source_ids = resolve_all_visible_source_ids(session)
         sub_id, sub_name = subscription.id, subscription.name
+
+    param_err = _validate_search_params(
+        query=body.query,
+        queries=None,
+        source_id=None,
+        content_type=filters.get("content_type"),
+        kind=None,
+        tag_code=None,
+    )
+    if param_err is not None:
+        raise HTTPException(status_code=400, detail=param_err)
 
     if body.top_k <= 0:
         results = []

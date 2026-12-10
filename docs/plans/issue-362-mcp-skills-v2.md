@@ -82,3 +82,11 @@
 - **F13(P3,评分与类型 SQL 空白修剪)**:`content_classification.kind_expr` 对 `content_kind`/`content_genre`、`mcp_server._primary_score_expr` 对 `content_type` 在与 Python 相同的判定点执行 `func.trim`,消除存量带空白文本的 SQL/Python 主分偏差。
 - **F14(P3,`get_rag_context` 严格字符预算)**:首块、AI 摘要与块间 `context_separator` 统一纳入 `max_chars` 剩余预算裁剪,并按实际写入块数计量。
 - **F15(P3,纯日期上界末秒精度)**:`YYYY-MM-DD` 纯日期上界统一改为严格小于次日零点(`< next_day`),兼容带毫秒或时区后缀的当日末秒时间戳。
+
+### Wave 1 · R2(`codex exec` `gpt-6.2-astra` `xhigh`,复检 `601fca97..c25626b3`,11/16 通过、3 项 P1 全关闭,补齐余下 5 项边界)
+
+- **F6(P2,多分支大来源集绑定变量上限)**:将 `source_ids` 过滤统一改为单 JSON 绑定参数 + SQLite `json_each` 子查询(`_source_ids_filter_clause`),使 16 词组 × 2,500+ 来源的 SQLite 位置参数总数压至 `< 1,000`(远低于 32,766 上限)。
+- **F13(P3,Unicode 空白修剪全覆盖)**:`UNICODE_WHITESPACE` 涵盖 Python `str.isspace()` 全部 29 个 Unicode 空白字符(含全角空格 `\u3000` 与不换行空格 `\u00a0`),SQL `func.trim` 与 Python `.strip()` 100% 等价。
+- **F14(P3,`<200` 字符预算与零/负预算语义)**:移除 `max(..., 200)` 隐式抬升——`max_chars < 0` 前置校验报错且不落成功账;`max_chars == 0` 返回空串(`items=0`);`1 <= max_chars < 200` 严格按传入预算裁剪。
+- **F15(P3,跨时区完整时间戳等价时刻与 `9999-12-31` 防溢出)**:完整时间戳上下界统一经 `parse_article_time` 与 SQLite `strftime('%Y-%m-%dT%H:%M:%fZ', ...)` 换算为 UTC 时刻比较(`15:00:00Z` 与 `23:00:00+08:00` 等价命中),纯日期 `9999-12-31` 捕获 `OverflowError` 改用 `< '9999-12-31~'`。
+- **F16(P3,HTTP `vector/search` 非法参数 400 与零成功计量)**:`api/routers/subscriptions.py` 在检索与 `meter_call` 前调用 `_validate_search_params`,含 NUL 或超限分词时直接抛 `HTTP 400` 且不记成功调用。
