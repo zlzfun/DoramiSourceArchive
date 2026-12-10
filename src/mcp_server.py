@@ -3,7 +3,9 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
-from typing import Any, Optional
+import math
+from itertools import zip_longest
+from typing import Any, Iterable, Optional
 
 from mcp.server.fastmcp import FastMCP
 # 内部模块路径:mcp 顶层与 mcp.server.fastmcp 都不导出 TransportSecuritySettings。
@@ -29,24 +31,40 @@ from sqlmodel import Session, select
 from starlette.concurrency import run_in_threadpool
 
 from llm.article_analysis_prompt import CONTENT_VALUE_SCORING_VERSION
+from models.analysis_contracts import PersonalDigestStatus, SelectionLane
 from models.db import (
     ArticleAnalysisRecord,
     ArticleRecord,
     ArticleTagAssignmentRecord,
     CmsTagAliasRecord,
     CmsTagRecord,
+    PersonalDigestEditionRecord,
+    PodcastQaIndexRecord,
+    PodcastTextArtifactRecord,
+    PodcastTextPublicationRecord,
+    ReaderFavoriteRecord,
+    ReaderSubscriptionRecord,
     SourceConfigRecord,
     SourceStateRecord,
+    UserInterestTagRecord,
+    UserRecord,
 )
 from services import (
     content_classification,
+    custom_interests,
+    digest_selection,
     event_board,
+    generation_flows,
+    podcast_qa,
+    reader_interests,
     source_catalog,
     source_visibility,
+    trending_picks,
     user_sources,
 )
-from services.article_time import parse_article_time
+from services.article_time import SHANGHAI, parse_article_time
 from services.daily_brief import DAILY_BRIEF_SOURCE_ID
+from services.interest_relevance import public_interest_predicate, public_interest_qualifies
 from services.paper_content import delivery_body, delivery_metadata
 from services.source_naming import friendly_source_name, friendly_source_names
 from services.title_cache import cached_title
@@ -110,15 +128,62 @@ MCP_TOOLS_MANIFEST: list[dict[str, str]] = [
         "name": "get_event_detail",
         "description": "按 event_id 获取单个热点事件的全部可见报道、前序脉络与后续进展（需 dfeed_ 个人聚合令牌）",
     },
+    {
+        "name": "get_my_preferences",
+        "description": "读取当前用户的订阅来源清单、规范兴趣标签、自定义语义兴趣与今日个人早报就绪状态（需 dfeed_ 个人聚合令牌）",
+    },
+    {
+        "name": "get_personal_brief",
+        "description": "读取指定日期（默认今日）已编排的个人定制早报（支持按板块或通道过滤，纯只读不触发生成；需 dfeed_ 个人聚合令牌）",
+    },
+    {
+        "name": "query_interest_matches",
+        "description": "跨全站公开可见源检索近期命中当前用户兴趣标签与自定义兴趣的高相关度内容（附命中原因与证据摘录；需 dfeed_ 个人聚合令牌）",
+    },
+    {
+        "name": "get_curated_digest",
+        "description": "读取平台精选栏目期次（公共日报 daily_brief 或 GitHub 本周精选 trending_picks；需 dfeed_ 个人聚合令牌）",
+    },
+    {
+        "name": "search_podcast_transcripts",
+        "description": "在订阅域已发布的播客原稿（来源逐字稿 / ASR 逐字稿）中检索受限片段窗口并附 AI 速读（零音频下载与付费转写）",
+    },
+    {
+        "name": "list_favorites",
+        "description": "按内容形态、来源或关键词浏览与检索当前用户的个人收藏夹（需 dfeed_ 个人聚合令牌）",
+    },
+]
+
+MCP_PROMPTS_MANIFEST: list[dict[str, str]] = [
+    {
+        "name": "what_i_care_about",
+        "description": "读取你的兴趣标签、自定义兴趣与今日个人早报，汇总近期最值得你关注的 AI 资讯",
+    },
+    {
+        "name": "today_brief",
+        "description": "获取今日（或指定日期）的个人定制早报、公共精选日报与重大事件简报",
+    },
+    {
+        "name": "hot_events",
+        "description": "盘点近期全站多源印证的 AI 热点事件榜、演进脉络与代表报道",
+    },
+    {
+        "name": "topic_deep_dive",
+        "description": "围绕指定技术专题联合检索高分文章、学术论文、热点事件与播客逐字稿片段",
+    },
 ]
 
 _SQL_IN_CHUNK = 500
 _MAX_QUERY_GROUPS = 16
 _MAX_WORDS_PER_QUERY = 16
 _MAX_TAG_FILTERS = 20
+_PODCAST_SNIPPET_MAX_PER_EPISODE = 3
+_PODCAST_SNIPPET_MAX_CHARS = 800
 _SQL_WS_CHARS = content_classification.UNICODE_WHITESPACE
 _VALID_BROWSE_SORTS = frozenset({"recent", "score"})
 _VALID_SEARCH_SORTS = frozenset({"relevance", "recent", "score"})
+_VALID_BRIEF_SECTIONS = frozenset(digest_selection.SECTION_ORDER)
+_VALID_BRIEF_LANES = frozenset(lane.value for lane in SelectionLane)
 
 
 # ── Helper functions (testable independently) ─────────────────────────────────
@@ -202,6 +267,87 @@ def _source_ids_filter_clause(unique_ids: list[str], param_name: str = "scoped_s
     param = bindparam(param_name, json.dumps(unique_ids, ensure_ascii=False))
     subq = select(literal_column("value")).select_from(func.json_each(param))
     return ArticleRecord.source_id.in_(subq)
+
+
+def _article_ids_filter_clause(unique_ids: list[str], param_name: str = "scoped_articles_json"):
+    """将任意规模的文章 ID 集合打包为单个 JSON 绑定参数（经 SQLite ``json_each`` 展开）。"""
+    param = bindparam(param_name, json.dumps(unique_ids, ensure_ascii=False))
+    subq = select(literal_column("value")).select_from(func.json_each(param))
+    return ArticleRecord.id.in_(subq)
+
+
+def _identity_username(identity: Any) -> Optional[str]:
+    if identity is None:
+        return None
+    if isinstance(identity, str):
+        return identity.strip() or None
+    if isinstance(identity, dict):
+        val = identity.get("username") or identity.get("sub")
+        return (str(val).strip() or None) if val else None
+    val = getattr(identity, "username", None)
+    return (str(val).strip() or None) if val else None
+
+
+def _default_token_owner(db_sink: DatabaseStorage, token: Optional[str]) -> Optional[str]:
+    """解析任意有效读取令牌的归属用户名；无归属旧 ``dsub_`` 返回 ``""``，无法识别返回 ``None``。"""
+    from api.feed_service import resolve_feed_token_owner
+    from api.tokens import hash_subscription_token
+
+    if not token:
+        return None
+    token_hash = hash_subscription_token(token)
+    with Session(db_sink.engine) as session:
+        record = session.exec(
+            select(ReaderSubscriptionRecord).where(
+                ReaderSubscriptionRecord.token_hash == token_hash,
+                ReaderSubscriptionRecord.is_active == True,  # noqa: E712
+            )
+        ).first()
+        if record is not None:
+            return (record.owner_username or "").strip()
+        owner = resolve_feed_token_owner(session, token)
+        if owner is not None:
+            return owner.strip()
+    return None
+
+
+def _external_ai_allowed_sources_batch(session: Session, source_ids: Iterable[str]) -> list[str]:
+    """批量版 ``user_sources.external_ai_allowed_source_ids``：单次分块预载 ``SourceConfigRecord``，
+    剔除含签名/凭证的私有 feed 与无配置行的孤儿 ``user_rss_*``，杜绝 N+1 查询。"""
+    ordered = [
+        sid
+        for sid in dict.fromkeys(str(val or "").strip() for val in source_ids)
+        if sid
+    ]
+    if not ordered:
+        return []
+    configs: dict[str, SourceConfigRecord] = {}
+    for start in range(0, len(ordered), _SQL_IN_CHUNK):
+        chunk = ordered[start:start + _SQL_IN_CHUNK]
+        for row in session.exec(select(SourceConfigRecord).where(SourceConfigRecord.source_id.in_(chunk))).all():
+            configs[row.source_id] = row
+    allowed: list[str] = []
+    for sid in ordered:
+        cfg = configs.get(sid)
+        if cfg is None:
+            if not user_sources.is_user_source(sid):
+                allowed.append(sid)
+        elif not user_sources.source_is_credentialed(cfg):
+            allowed.append(sid)
+    return allowed
+
+
+def _validate_iso_date(raw: Optional[str], field_name: str = "report_date") -> tuple[Optional[str], Optional[str]]:
+    if raw is None or not str(raw).strip():
+        return None, None
+    val = str(raw).strip()
+    if len(val) != 10 or val[4] != "-" or val[7] != "-":
+        return None, f"{field_name} 必须为 YYYY-MM-DD 格式"
+    try:
+        dt.date.fromisoformat(val)
+    except ValueError:
+        return None, f"{field_name} 日期无效: {raw}（须为合法 YYYY-MM-DD）"
+    return val, None
 
 
 def _to_utc_micro_iso(raw: Optional[str]) -> Optional[str]:
@@ -335,6 +481,18 @@ def _parse_kinds_or_error(kind: Optional[str]) -> tuple[Optional[list[str]], Opt
     return parsed, None
 
 
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_min_score(min_score: Optional[float]) -> Optional[str]:
+    if min_score is None:
+        return None
+    if isinstance(min_score, bool) or not isinstance(min_score, (int, float)) or not math.isfinite(float(min_score)):
+        return "min_score 必须为有限数字"
+    return None
+
+
 def _validate_browse_params(
     *,
     source_id: Optional[str],
@@ -344,9 +502,13 @@ def _validate_browse_params(
     sort_by: str,
     publish_date_start: Optional[str],
     publish_date_end: Optional[str],
+    min_score: Optional[float] = None,
 ) -> Optional[str]:
     if _has_nul(source_id, content_type, kind, tag_code, sort_by, publish_date_start, publish_date_end):
         return "参数中不得包含空字符 (NUL)"
+    score_err = _validate_min_score(min_score)
+    if score_err:
+        return score_err
     _, kind_err = _parse_kinds_or_error(kind)
     if kind_err:
         return kind_err
@@ -372,13 +534,17 @@ def _validate_search_params(
     publish_date_lte: Optional[str] = None,
     context_separator: str = "",
     max_chars: Optional[int] = None,
+    min_score: Optional[float] = None,
 ) -> Optional[str]:
     if _has_nul(
         query, queries, source_id, content_type, kind, tag_code,
         sort_by, publish_date_gte, publish_date_lte, context_separator,
     ):
         return "参数中不得包含空字符 (NUL)"
-    if max_chars is not None and int(max_chars) < 0:
+    score_err = _validate_min_score(min_score)
+    if score_err:
+        return score_err
+    if max_chars is not None and (not _is_strict_int(max_chars) or int(max_chars) < 0):
         return "max_chars 不能小于 0"
     _, kind_err = _parse_kinds_or_error(kind)
     if kind_err:
@@ -738,6 +904,7 @@ def _browse_articles_impl(
         sort_by=sort_by,
         publish_date_start=publish_date_start,
         publish_date_end=publish_date_end,
+        min_score=min_score,
     )
     if err:
         return [{"error": err}]
@@ -912,6 +1079,7 @@ def _fts_hit_records(
         query=query, queries=queries, source_id=source_id, content_type=content_type,
         kind=kind, tag_code=tag_code, sort_by=sort_by,
         publish_date_gte=publish_date_gte, publish_date_lte=publish_date_lte,
+        min_score=min_score,
     ) is not None:
         return []
     terms = _collect_search_terms(query, queries)
@@ -1174,6 +1342,7 @@ def _search_articles_sync(
         query=query, queries=queries, source_id=source_id, content_type=content_type,
         kind=kind, tag_code=tag_code, sort_by=sort_by,
         publish_date_gte=publish_date_gte, publish_date_lte=publish_date_lte,
+        min_score=min_score,
     )
     if err:
         return [{"error": err}]
@@ -1271,7 +1440,7 @@ def _rag_context_parts(
         query=query, queries=queries, source_id=source_id, content_type=content_type,
         kind=kind, tag_code=tag_code, publish_date_gte=publish_date_gte,
         publish_date_lte=publish_date_lte, context_separator=context_separator,
-        max_chars=max_chars,
+        max_chars=max_chars, min_score=min_score,
     ) is not None:
         return []
     raw_max_chars = int(max_chars)
@@ -1438,6 +1607,1181 @@ def _get_event_detail_impl(
     return {"status": "success", "event": result}
 
 
+def _latest_ready_brief_date(session: Session, username: str) -> Optional[str]:
+    from services import personal_digest_refresh as digest_refresh
+
+    rows = session.exec(
+        select(PersonalDigestEditionRecord)
+        .where(
+            PersonalDigestEditionRecord.owner_username == username,
+            PersonalDigestEditionRecord.status.in_([
+                PersonalDigestStatus.READY.value,
+                PersonalDigestStatus.DEGRADED.value,
+            ]),
+        )
+        .order_by(
+            PersonalDigestEditionRecord.report_date.desc(),
+            PersonalDigestEditionRecord.revision.desc(),
+        )
+        .limit(10)
+    ).all()
+    for row in rows:
+        if not digest_refresh.is_empty_preferences_edition(session, row):
+            return row.report_date
+    return None
+
+
+def _get_my_preferences_impl(
+    db_sink: DatabaseStorage,
+    username: str,
+) -> dict[str, Any]:
+    from api.feed_service import resolve_subscribed_source_ids
+    from api.routers import personal_briefs as personal_briefs_router
+    from services import personal_digest_refresh as digest_refresh
+
+    preset_list = source_catalog.preset_metadata()
+    preset_by_id = {f["id"]: f for f in preset_list if not f.get("is_template")}
+    template_set = source_catalog.template_ids()
+    tombstones = set(source_catalog.tombstone_ids())
+    source_kinds = content_classification.source_default_kinds()
+
+    with Session(db_sink.engine) as session:
+        user = session.get(UserRecord, username)
+        is_admin = bool(user is not None and user.role == "admin")
+
+        raw_subs = resolve_subscribed_source_ids(session, username)
+        unauth = set(user_sources.unauthorized_user_source_ids(session, username, raw_subs))
+        scoped_subs = [sid for sid in raw_subs if sid and sid not in unauth and sid not in template_set and sid not in tombstones]
+        allowed_subs = _external_ai_allowed_sources_batch(session, scoped_subs)
+
+        configs: dict[str, SourceConfigRecord] = {}
+        for start in range(0, len(allowed_subs), _SQL_IN_CHUNK):
+            chunk = allowed_subs[start:start + _SQL_IN_CHUNK]
+            for cfg in session.exec(select(SourceConfigRecord).where(SourceConfigRecord.source_id.in_(chunk))).all():
+                configs[cfg.source_id] = cfg
+
+        active_subs = [
+            sid for sid in allowed_subs
+            if not (sid in configs and bool(configs[sid].retired_at))
+        ]
+        primary_ctypes: dict[str, str] = {}
+        if active_subs:
+            ctype_rows = session.exec(
+                select(
+                    ArticleRecord.source_id,
+                    ArticleRecord.content_type,
+                    func.count(ArticleRecord.id),
+                )
+                .where(_source_ids_filter_clause(active_subs, "pref_sub_sources_json"))
+                .group_by(ArticleRecord.source_id, ArticleRecord.content_type)
+            ).all()
+            best_counts: dict[str, int] = {}
+            for sid, ctype, cnt in ctype_rows:
+                n = int(cnt or 0)
+                if sid and n > best_counts.get(sid, -1):
+                    best_counts[sid] = n
+                    primary_ctypes[sid] = ctype or ""
+
+        subscribed_sources: list[dict[str, Any]] = []
+        for sid in active_subs:
+            preset = preset_by_id.get(sid)
+            cfg = configs.get(sid)
+            sys_meta = source_catalog.system_source_meta(sid)
+            ctype = (
+                primary_ctypes.get(sid)
+                or (preset and preset.get("content_type"))
+                or (sys_meta and sys_meta.get("content_type"))
+                or (source_catalog.binding_content_type(cfg.source_type, cfg.fetcher_id) if cfg is not None else "")
+                or ""
+            )
+            shape = _source_shape_for(
+                sid,
+                ctype,
+                preset_by_id,
+                cfg if (cfg and (cfg.origin or "") != "system") else None,
+            )
+            name = (
+                (preset and preset.get("name"))
+                or (sys_meta and sys_meta.get("name"))
+                or (cfg and cfg.name)
+                or friendly_source_name(sid)
+            )
+            subscribed_sources.append({
+                "source_id": sid,
+                "name": name,
+                "shape": shape,
+                "content_type": ctype,
+                "default_kind": content_classification.source_kind_prior(sid, ctype, source_kinds),
+            })
+
+        tag_rows = session.exec(
+            select(CmsTagRecord)
+            .join(UserInterestTagRecord, UserInterestTagRecord.tag_id == CmsTagRecord.id)
+            .where(
+                UserInterestTagRecord.owner_username == username,
+                CmsTagRecord.status == "active",
+            )
+            .order_by(CmsTagRecord.kind, CmsTagRecord.code)
+        ).all()
+        interest_tags = [
+            {
+                "code": tag.code,
+                "name_zh": tag.name_zh,
+                "name_en": tag.name_en,
+                "kind": tag.kind,
+            }
+            for tag in tag_rows
+        ]
+
+        custom_list = [
+            custom_interests.payload(row)
+            for row in custom_interests.list_conditions(session, username, active_only=False)
+        ]
+
+        brief_enabled = personal_briefs_router.personal_digest_enabled(session)
+        today = dt.datetime.now(SHANGHAI).date().isoformat()
+        latest_avail = None
+        if not brief_enabled:
+            today_status = "disabled"
+        else:
+            latest_avail = _latest_ready_brief_date(session, username)
+            today_ed = personal_briefs_router._latest_edition(session, username, today)
+            if today_ed is None:
+                today_status = "not_started"
+            elif digest_refresh.is_empty_preferences_edition(session, today_ed):
+                today_status = "empty_subscriptions"
+            else:
+                today_status = today_ed.status
+
+    return {
+        "status": "success",
+        "username": username,
+        "is_admin_full_archive": is_admin,
+        "subscribed_sources": subscribed_sources,
+        "interest_tags": interest_tags,
+        "custom_interests": custom_list,
+        "personal_brief": {
+            "enabled": brief_enabled,
+            "today_date": today,
+            "today_status": today_status,
+            "latest_available_date": latest_avail,
+        },
+    }
+
+
+def _validate_personal_brief_params(
+    *,
+    report_date: Optional[str],
+    section: Optional[str],
+) -> Optional[str]:
+    if _has_nul(report_date, section):
+        return "参数中不得包含空字符 (NUL)"
+    _, date_err = _validate_iso_date(report_date, "report_date")
+    if date_err:
+        return date_err
+    if section is not None and str(section).strip():
+        sec = str(section).strip()
+        if sec not in _VALID_BRIEF_SECTIONS and sec.lower() not in _VALID_BRIEF_LANES:
+            sections_str = ", ".join(digest_selection.SECTION_ORDER)
+            lanes_str = ", ".join(sorted(_VALID_BRIEF_LANES))
+            return f"section 取值无效: {section}（可选板块名: {sections_str}；或通道名: {lanes_str}）"
+    return None
+
+
+def _get_personal_brief_impl(
+    db_sink: DatabaseStorage,
+    username: str,
+    *,
+    report_date: Optional[str] = None,
+    section: Optional[str] = None,
+) -> dict[str, Any]:
+    """100% 纯只读读取个人早报：绝不调用 ``_ensure`` 或触发任何落库与标题 LLM 翻译。"""
+    from api.routers import personal_briefs as personal_briefs_router
+    from services import personal_digest_refresh as digest_refresh
+
+    err = _validate_personal_brief_params(report_date=report_date, section=section)
+    if err:
+        return {"error": err}
+
+    clean_date, _ = _validate_iso_date(report_date, "report_date")
+    clean_sec = str(section).strip() if (section is not None and str(section).strip()) else None
+    today = dt.datetime.now(SHANGHAI).date().isoformat()
+    target_date = clean_date or today
+
+    with Session(db_sink.engine) as session:
+        if not personal_briefs_router.personal_digest_enabled(session):
+            return {
+                "status": "disabled",
+                "report_date": target_date,
+                "count": 0,
+                "latest_available_date": None,
+                "edition": None,
+                "fallback_hint": (
+                    "当前节点未启用个人早报，请调用 query_interest_matches 获取跨全站兴趣命中内容，"
+                    "并搭配 get_hot_events 查看多源热点事件。"
+                ),
+            }
+
+        latest_avail = _latest_ready_brief_date(session, username)
+        edition_rec = personal_briefs_router._latest_edition(session, username, target_date)
+        if edition_rec is None:
+            return {
+                "status": "not_started",
+                "report_date": target_date,
+                "count": 0,
+                "latest_available_date": latest_avail,
+                "edition": None,
+                "fallback_hint": (
+                    "该日期的个人早报尚未编排（MCP 只读接口不触发后台生成）；"
+                    "可传 latest_available_date 查看最近一期，或直接调用 query_interest_matches + get_hot_events 获取最新内容。"
+                ),
+            }
+
+        if digest_refresh.is_empty_preferences_edition(session, edition_rec):
+            return {
+                "status": "empty_subscriptions",
+                "report_date": target_date,
+                "count": 0,
+                "latest_available_date": latest_avail,
+                "edition": None,
+                "fallback_hint": (
+                    "你尚未设置订阅来源或兴趣标签，因此当日早报为空；"
+                    "可调用 get_hot_events 或 get_curated_digest 查看全站精选与热点事件。"
+                ),
+            }
+
+        serialized = personal_briefs_router.serialize_edition(
+            session,
+            edition_rec,
+            include_items=True,
+            include_freshness=(target_date == today),
+        )
+
+        # 外部 AI 出口隔离：剔除含签名/凭证的私有 feed（含其可能带签名 URL 的默认名称、关联报道与兴趣回执计数）。
+        candidate_sids: list[str] = []
+        candidate_sids.extend(str(s) for s in (serialized.get("expected_source_ids") or []) if s)
+        candidate_sids.extend(str(s) for s in (serialized.get("due_source_ids") or []) if s)
+        readiness = serialized.get("readiness")
+        if isinstance(readiness, dict) and isinstance(readiness.get("sources"), dict):
+            for p in readiness["sources"].get("pending_sources") or []:
+                if isinstance(p, dict) and p.get("source_id"):
+                    candidate_sids.append(str(p["source_id"]))
+        for item in serialized.get("items") or []:
+            snap = item.get("snapshot") or {}
+            if snap.get("source_id"):
+                candidate_sids.append(str(snap["source_id"]))
+            for link in snap.get("related_sources") or []:
+                if isinstance(link, dict) and link.get("source_id"):
+                    candidate_sids.append(str(link["source_id"]))
+
+        allowed_ext = set(_external_ai_allowed_sources_batch(session, candidate_sids))
+        old_due = list(serialized.get("due_source_ids") or [])
+        serialized["expected_source_ids"] = [s for s in (serialized.get("expected_source_ids") or []) if s in allowed_ext]
+        serialized["due_source_ids"] = [s for s in old_due if s in allowed_ext]
+
+        if isinstance(readiness, dict) and isinstance(readiness.get("sources"), dict):
+            src_ready = dict(readiness["sources"])
+            old_pending_list = list(src_ready.get("pending_sources") or [])
+            new_pending_list = [
+                p for p in old_pending_list
+                if isinstance(p, dict) and p.get("source_id") in allowed_ext
+            ]
+            removed_due = len(old_due) - len(serialized["due_source_ids"])
+            new_total = max(0, int(src_ready.get("total") or 0) - removed_due)
+            src_ready["pending_sources"] = new_pending_list
+            src_ready["total"] = new_total
+            src_ready["pending"] = len(new_pending_list)
+            src_ready["completed"] = max(0, new_total - len(new_pending_list))
+            serialized["readiness"] = {**readiness, "sources": src_ready}
+
+        filtered_items: list[dict[str, Any]] = []
+        removed_any_item = False
+        for item in serialized.get("items") or []:
+            snap = dict(item.get("snapshot") or {})
+            sid = str(snap.get("source_id") or "")
+            if not sid or sid not in allowed_ext:
+                removed_any_item = True
+                continue
+            if "related_sources" in snap and isinstance(snap["related_sources"], list):
+                snap["related_sources"] = [
+                    link for link in snap["related_sources"]
+                    if isinstance(link, dict) and link.get("source_id") in allowed_ext
+                ]
+            filtered_items.append({**item, "snapshot": snap})
+
+        if removed_any_item and "custom_interest_summary" in serialized:
+            try:
+                frozen = json.loads(edition_rec.interest_snapshot_json or "[]")
+            except (TypeError, ValueError):
+                frozen = []
+            proj_ctx = reader_interests.frozen_context(session, edition_rec.owner_username)
+            recomputed = reader_interests.frozen_custom_summary(frozen, filtered_items, proj_ctx)
+            if recomputed:
+                serialized["custom_interest_summary"] = recomputed
+            else:
+                serialized.pop("custom_interest_summary", None)
+
+        if clean_sec is not None:
+            if clean_sec.lower() in _VALID_BRIEF_LANES:
+                lane_target = clean_sec.lower()
+                filtered_items = [it for it in filtered_items if it.get("selection_lane") == lane_target]
+            else:
+                filtered_items = [it for it in filtered_items if it.get("section") == clean_sec]
+
+        serialized["items"] = filtered_items
+
+    return {
+        "status": edition_rec.status,
+        "report_date": target_date,
+        "latest_available_date": latest_avail,
+        "count": len(serialized["items"]),
+        "edition": serialized,
+    }
+
+
+def _validate_interest_query_params(
+    *,
+    tag_codes: Optional[list[str]],
+    days: int,
+    sort_by: str,
+    limit: int,
+    min_score: Optional[float] = None,
+) -> Optional[str]:
+    if _has_nul(tag_codes, sort_by):
+        return "参数中不得包含空字符 (NUL)"
+    score_err = _validate_min_score(min_score)
+    if score_err:
+        return score_err
+    if tag_codes is not None:
+        if not isinstance(tag_codes, (list, tuple)) or any(not isinstance(x, str) for x in tag_codes):
+            return "tag_codes 必须为字符串列表"
+        clean_tokens = list(dict.fromkeys(t.strip().casefold() for t in tag_codes if t.strip()))
+        if len(clean_tokens) > _MAX_TAG_FILTERS:
+            return f"tag_codes 最多支持 {_MAX_TAG_FILTERS} 个标签"
+    if not _is_strict_int(days) or not 1 <= int(days) <= 90:
+        return "days 须在 1 到 90 天之间"
+    if not _is_strict_int(limit) or not 1 <= int(limit) <= 100:
+        return "limit 须在 1 到 100 之间"
+    sort_mode = (sort_by or "recent").strip().lower()
+    if sort_mode not in _VALID_BROWSE_SORTS:
+        return f"sort_by 取值无效: {sort_by}（可选值: recent, score）"
+    return None
+
+
+def _resolve_active_tags_for_tokens(
+    session: Session,
+    raw_tokens: list[str],
+) -> tuple[dict[int, CmsTagRecord], list[str]]:
+    """按 code / 中英文名 / 别名解析启用中的规范标签，返回 ``(matched_tags_by_id, unmatched_tokens)``。"""
+    lowered_map = {tok.casefold(): tok for tok in raw_tokens if tok.strip()}
+    lowered_list = list(lowered_map)
+    if not lowered_list:
+        return {}, []
+    direct_rows = session.exec(
+        select(CmsTagRecord).where(
+            CmsTagRecord.status == "active",
+            or_(
+                func.lower(CmsTagRecord.code).in_(lowered_list),
+                func.lower(CmsTagRecord.name_zh).in_(lowered_list),
+                func.lower(CmsTagRecord.name_en).in_(lowered_list),
+            ),
+        )
+    ).all()
+    alias_rows = session.exec(
+        select(CmsTagRecord, CmsTagAliasRecord.alias)
+        .join(CmsTagAliasRecord, CmsTagAliasRecord.tag_id == CmsTagRecord.id)
+        .where(
+            CmsTagRecord.status == "active",
+            func.lower(CmsTagAliasRecord.alias).in_(lowered_list),
+        )
+    ).all()
+
+    matched_by_id: dict[int, CmsTagRecord] = {}
+    covered_tokens: set[str] = set()
+    for tag in direct_rows:
+        if tag.id is not None:
+            matched_by_id[int(tag.id)] = tag
+        for val in (tag.code, tag.name_zh, tag.name_en):
+            if val and val.casefold() in lowered_map:
+                covered_tokens.add(val.casefold())
+    for tag, alias in alias_rows:
+        if tag.id is not None:
+            matched_by_id[int(tag.id)] = tag
+        if alias and alias.casefold() in lowered_map:
+            covered_tokens.add(alias.casefold())
+
+    unmatched = [orig for low, orig in lowered_map.items() if low not in covered_tokens]
+    return matched_by_id, unmatched
+
+
+def _query_interest_matches_impl(
+    db_sink: DatabaseStorage,
+    username: str,
+    *,
+    tag_codes: Optional[list[str]] = None,
+    include_custom: bool = True,
+    days: int = 7,
+    min_score: Optional[float] = None,
+    sort_by: str = "recent",
+    limit: int = 20,
+) -> dict[str, Any]:
+    err = _validate_interest_query_params(
+        tag_codes=tag_codes,
+        days=days,
+        sort_by=sort_by,
+        limit=limit,
+        min_score=min_score,
+    )
+    if err:
+        return {"error": err}
+
+    safe_days = int(days)
+    safe_limit = int(limit)
+    sort_mode = (sort_by or "recent").strip().lower()
+    source_kinds = content_classification.source_default_kinds()
+
+    with Session(db_sink.engine) as session:
+        readable = custom_interests.all_readable_source_ids(session, username)
+        allowed_sources = _external_ai_allowed_sources_batch(session, sorted(readable))
+        allowed_set = set(allowed_sources)
+
+        unmatched_tag_codes: list[str] = []
+        if tag_codes is None:
+            followed_rows = session.exec(
+                select(CmsTagRecord)
+                .join(UserInterestTagRecord, UserInterestTagRecord.tag_id == CmsTagRecord.id)
+                .where(
+                    UserInterestTagRecord.owner_username == username,
+                    CmsTagRecord.status == "active",
+                )
+            ).all()
+            target_tags = {int(t.id): t for t in followed_rows if t.id is not None}
+            use_custom = bool(include_custom)
+        else:
+            explicit_tokens = list(dict.fromkeys(t.strip() for t in tag_codes if isinstance(t, str) and t.strip()))
+            if explicit_tokens:
+                target_tags, unmatched_tag_codes = _resolve_active_tags_for_tokens(session, explicit_tokens)
+                # 显式指定 tag_codes 时严格按指定规范标签筛选，不混入无关自定义兴趣。
+                use_custom = False
+            else:
+                target_tags = {}
+                use_custom = bool(include_custom)
+
+        active_custom = (
+            custom_interests.list_conditions(session, username, active_only=True)
+            if use_custom
+            else []
+        )
+        if tag_codes is None and not target_tags and not active_custom:
+            return {
+                "status": "empty_interests",
+                "count": 0,
+                "days": safe_days,
+                "items": [],
+                "hint": (
+                    "你当前尚未设置兴趣标签或启用中的自定义兴趣；可在哆啦美阅读器添加兴趣标签，"
+                    "或在调用本工具时显式传入 tag_codes（例如 ['topic.agent']）按标签检索全站公开内容。"
+                ),
+            }
+
+        extra_meta = {"unmatched_tag_codes": unmatched_tag_codes} if unmatched_tag_codes else {}
+        if not allowed_sources:
+            return {"status": "success", "count": 0, "days": safe_days, "items": [], **extra_meta}
+
+        custom_by_article: dict[str, list[dict[str, Any]]] = {}
+        if use_custom and active_custom:
+            snap_cache: dict[Any, Any] = {}
+            for match, condition, article in custom_interests.current_matches(
+                session,
+                username,
+                limit=None,
+                snapshot_cache=snap_cache,
+            ):
+                if article.source_id not in allowed_set:
+                    continue
+                try:
+                    raw_ev = json.loads(match.evidence_json)
+                except (TypeError, ValueError):
+                    raw_ev = {}
+                method, safe_ev = reader_interests.safe_evidence(
+                    raw_ev,
+                    article,
+                    custom_interests.bound_evidence_snapshot(session, article, raw_ev, cache=snap_cache),
+                )
+                custom_by_article.setdefault(article.id, []).append({
+                    "kind": "custom",
+                    "id": str(condition.id),
+                    "name": condition.name,
+                    "revision": condition.revision,
+                    "method": method,
+                    "evidence": safe_ev,
+                })
+
+        match_preds = []
+        if target_tags:
+            tag_ids_param = bindparam(
+                "interest_tag_ids_json",
+                json.dumps(sorted(target_tags), ensure_ascii=False),
+            )
+            tag_ids_subq = select(literal_column("value")).select_from(func.json_each(tag_ids_param))
+            match_preds.append(
+                exists(
+                    select(1).where(
+                        ArticleTagAssignmentRecord.article_id == ArticleRecord.id,
+                        ArticleTagAssignmentRecord.tag_id.in_(tag_ids_subq),
+                        public_interest_predicate(),
+                    )
+                )
+            )
+        if custom_by_article:
+            match_preds.append(_article_ids_filter_clause(sorted(custom_by_article), "interest_custom_articles_json"))
+
+        if not match_preds:
+            return {"status": "success", "count": 0, "days": safe_days, "items": [], **extra_meta}
+
+        _ensure_sqlite_utc_fn(session)
+        cutoff_dt = dt.datetime.combine(
+            dt.datetime.now(SHANGHAI).date() - dt.timedelta(days=safe_days),
+            dt.time.min,
+            tzinfo=SHANGHAI,
+        )
+        cutoff_iso = cutoff_dt.isoformat()
+
+        q = select(ArticleRecord)
+        analysis_alias = aliased(ArticleAnalysisRecord)
+        needs_analysis = min_score is not None or sort_mode == "score"
+        p_score = _primary_score_expr(analysis_alias, source_kinds) if needs_analysis else None
+        if needs_analysis:
+            q = q.outerjoin(analysis_alias, analysis_alias.article_id == ArticleRecord.id)
+
+        q = q.where(
+            _source_ids_filter_clause(allowed_sources, "interest_allowed_sources_json"),
+            or_(*match_preds),
+            _date_lower_condition(ArticleRecord.publish_date, cutoff_iso),
+        )
+        if min_score is not None and p_score is not None:
+            q = q.where(p_score.is_not(None), p_score >= float(min_score))
+
+        if sort_mode == "score" and p_score is not None:
+            q = q.order_by(
+                case((p_score.is_(None), 1), else_=0).asc(),
+                p_score.desc(),
+                ArticleRecord.publish_date.desc(),
+            )
+        else:
+            q = q.order_by(ArticleRecord.publish_date.desc())
+
+        records = list(session.exec(q.limit(safe_limit)).all())
+        analyses, tags_by_id, _, source_names = _batch_load_intelligence(session, records)
+
+    target_codes = {tag.code for tag in target_tags.values()}
+    items: list[dict[str, Any]] = []
+    for rec in records:
+        item_tags = tags_by_id.get(rec.id, [])
+        serialized_item = _serialize_mcp_article_summary(
+            rec,
+            analysis=analyses.get(rec.id),
+            tags=item_tags,
+            source_kinds=source_kinds,
+            source_names=source_names,
+            include_snippet=True,
+        )
+        matched_list: list[dict[str, Any]] = []
+        for t in item_tags:
+            if t["code"] in target_codes and public_interest_qualifies(t["relevance"]):
+                matched_list.append({
+                    "kind": "tag",
+                    "code": t["code"],
+                    "name": t["name_zh"] or t["name_en"] or t["code"],
+                    "relevance": t["relevance"],
+                })
+        matched_list.extend(custom_by_article.get(rec.id, []))
+        serialized_item["matched_interests"] = matched_list
+        items.append(serialized_item)
+
+    return {
+        "status": "success",
+        "count": len(items),
+        "days": safe_days,
+        "items": items,
+        **extra_meta,
+    }
+
+
+def _validate_curated_digest_params(
+    *,
+    flow: str,
+    edition_key: Optional[str],
+) -> Optional[str]:
+    if _has_nul(flow, edition_key):
+        return "参数中不得包含空字符 (NUL)"
+    flow_id = (flow or "daily_brief").strip().lower()
+    if generation_flows.get_flow(flow_id) is None:
+        valid_ids = ", ".join(f.id for f in generation_flows.all_flows())
+        return f"flow 取值无效: {flow}（可选值: {valid_ids}）"
+    return None
+
+
+def _get_curated_digest_impl(
+    db_sink: DatabaseStorage,
+    *,
+    flow: str = "daily_brief",
+    edition_key: Optional[str] = None,
+) -> dict[str, Any]:
+    err = _validate_curated_digest_params(flow=flow, edition_key=edition_key)
+    if err:
+        return {"error": err}
+
+    flow_id = (flow or "daily_brief").strip().lower()
+    flow_obj = generation_flows.get_flow(flow_id)
+    assert flow_obj is not None
+    clean_key = str(edition_key).strip() if (edition_key is not None and str(edition_key).strip()) else None
+
+    with Session(db_sink.engine) as session:
+        if flow_obj.source_id in source_visibility.reader_unavailable_source_ids(session):
+            return {
+                "status": "not_found",
+                "flow": flow_obj.id,
+                "flow_name": flow_obj.name,
+                "edition": None,
+                "recent_editions": [],
+            }
+
+        recent_editions = generation_flows.list_periods(session, flow_obj, page=1, page_size=5)["items"]
+        base_q = select(ArticleRecord).where(ArticleRecord.source_id == flow_obj.source_id)
+        if clean_key is None:
+            record = session.exec(
+                base_q.order_by(ArticleRecord.publish_date.desc(), ArticleRecord.id.desc()).limit(1)
+            ).first()
+        else:
+            key_conds = [
+                ArticleRecord.id == clean_key,
+                ArticleRecord.id == f"{flow_obj.id}_{clean_key}",
+                func.substr(ArticleRecord.publish_date, 1, 10) == clean_key,
+            ]
+            if flow_obj.id == "trending_picks" and _validate_iso_date(clean_key)[0] is not None:
+                week_id, monday_iso, sunday_iso = trending_picks.week_bounds_of(clean_key)
+                key_conds.append(ArticleRecord.id == f"{flow_obj.id}_{week_id}")
+                key_conds.append(
+                    and_(
+                        func.substr(ArticleRecord.publish_date, 1, 10) >= monday_iso,
+                        func.substr(ArticleRecord.publish_date, 1, 10) <= sunday_iso,
+                    )
+                )
+            record = session.exec(
+                base_q.where(or_(*key_conds))
+                .order_by(ArticleRecord.publish_date.desc(), ArticleRecord.id.desc())
+                .limit(1)
+            ).first()
+
+        if record is None:
+            return {
+                "status": "not_found",
+                "flow": flow_obj.id,
+                "flow_name": flow_obj.name,
+                "edition": None,
+                "recent_editions": recent_editions,
+            }
+
+        ext = delivery_metadata(record)
+        short_summary, _ = flow_obj.period_summary(ext if isinstance(ext, dict) else {})
+        edition_payload = {
+            "id": record.id,
+            "title": record.title,
+            "title_zh": cached_title(record),
+            "source_id": record.source_id,
+            "source_name": flow_obj.name,
+            "publish_date": record.publish_date,
+            "generated_at": record.fetched_date or "",
+            "summary": short_summary,
+            "content": delivery_body(record),
+            "extensions": ext,
+        }
+
+    return {
+        "status": "success",
+        "flow": flow_obj.id,
+        "flow_name": flow_obj.name,
+        "edition": edition_payload,
+        "recent_editions": recent_editions,
+    }
+
+
+def _validate_podcast_search_params(
+    *,
+    query: Optional[str],
+    queries: Optional[list[str]],
+    source_id: Optional[str],
+    publish_date_gte: Optional[str],
+    publish_date_lte: Optional[str],
+    top_k: int,
+) -> Optional[str]:
+    err = _validate_search_params(
+        query=query,
+        queries=queries,
+        source_id=source_id,
+        content_type=None,
+        kind=None,
+        tag_code=None,
+        publish_date_gte=publish_date_gte,
+        publish_date_lte=publish_date_lte,
+    )
+    if err:
+        return err
+    if not _is_strict_int(top_k) or not 1 <= int(top_k) <= 20:
+        return "top_k 须在 1 到 20 之间"
+    if not _collect_search_terms(query, queries):
+        return "请提供搜索关键词（query 或 queries 不能为空）"
+    return None
+
+
+def _extract_podcast_snippets(
+    evidence_rows: list[dict[str, Any]],
+    terms: list[str],
+) -> tuple[str, list[dict[str, Any]]]:
+    """从单集命中的逐字稿分块中提取最多 3 段不重叠的 ≤ 800 字精确原文片段窗口。"""
+    import re
+
+    if not evidence_rows:
+        return "", []
+    # 同一单集若同时存在来源逐字稿与 ASR 逐字稿，优先选用来源逐字稿，避免跨稿种重复返回同一句话。
+    chosen_kind = (
+        "publisher_transcript"
+        if any(e.get("kind") == "publisher_transcript" for e in evidence_rows)
+        else str(evidence_rows[0].get("kind") or "normalized_transcript")
+    )
+    filtered = [e for e in evidence_rows if e.get("kind") == chosen_kind]
+    search_tokens: list[str] = []
+    for raw_term in terms:
+        for variant in (raw_term.strip(), (normalize_for_search(raw_term) or "").strip()):
+            if not variant:
+                continue
+            if variant not in search_tokens:
+                search_tokens.append(variant)
+            for sub in variant.split():
+                if sub and sub not in search_tokens:
+                    search_tokens.append(sub)
+
+    selected: list[dict[str, Any]] = []
+    for ev in filtered:
+        chunk_text = str(ev.get("text") or "")
+        if not chunk_text.strip():
+            continue
+        best_pos: Optional[int] = None
+        for tok in search_tokens:
+            m = re.search(re.escape(tok), chunk_text, re.IGNORECASE)
+            if m is not None and (best_pos is None or m.start() < best_pos):
+                best_pos = m.start()
+
+        if len(chunk_text) <= _PODCAST_SNIPPET_MAX_CHARS:
+            win_start, win_end = 0, len(chunk_text)
+        else:
+            lead = 160
+            win_start = max(0, (best_pos - lead) if best_pos is not None else 0)
+            win_start = min(win_start, len(chunk_text) - _PODCAST_SNIPPET_MAX_CHARS)
+            win_end = win_start + _PODCAST_SNIPPET_MAX_CHARS
+
+        base_offset = int(ev.get("range_start") or 0)
+        abs_start = base_offset + win_start
+        abs_end = base_offset + win_end
+        if any(
+            min(abs_end, prev["range_end"]) - max(abs_start, prev["range_start"]) > 160
+            for prev in selected
+        ):
+            continue
+
+        selected.append({
+            "kind": chosen_kind,
+            "kind_label": podcast_qa.LABELS.get(chosen_kind, chosen_kind),
+            "range_start": abs_start,
+            "range_end": abs_end,
+            "text": chunk_text[win_start:win_end],
+        })
+        if len(selected) >= _PODCAST_SNIPPET_MAX_PER_EPISODE:
+            break
+
+    return podcast_qa.LABELS.get(chosen_kind, chosen_kind), selected
+
+
+def _search_podcast_transcripts_impl(
+    db_sink: DatabaseStorage,
+    query: str = "",
+    *,
+    queries: Optional[list[str]] = None,
+    source_id: Optional[str] = None,
+    source_ids: Optional[list[str]] = None,
+    owner_username: Optional[str] = None,
+    publish_date_gte: Optional[str] = None,
+    publish_date_lte: Optional[str] = None,
+    top_k: int = 5,
+) -> list[dict[str, Any]]:
+    """检索订阅域内已发布的播客原稿片段（单集最多 3 段 × 800 字 + AI 速读；零音频下载、零付费转写）。"""
+    err = _validate_podcast_search_params(
+        query=query,
+        queries=queries,
+        source_id=source_id,
+        publish_date_gte=publish_date_gte,
+        publish_date_lte=publish_date_lte,
+        top_k=top_k,
+    )
+    if err:
+        return [{"error": err}]
+
+    terms = _collect_search_terms(query, queries)
+    safe_top_k = int(top_k)
+
+    if source_ids is not None:
+        clean_scope = [sid for sid in dict.fromkeys(source_ids) if sid]
+        if not clean_scope:
+            return []
+    else:
+        clean_scope = None
+
+    with Session(db_sink.engine) as session:
+        if clean_scope is not None:
+            cand_sources = list(clean_scope)
+        else:
+            cand_sources = [
+                str(s)
+                for s in session.exec(
+                    select(ArticleRecord.source_id)
+                    .where(
+                        ArticleRecord.content_type == "podcast_episode",
+                        ArticleRecord.source_id.is_not(None),
+                    )
+                    .distinct()
+                ).all()
+                if s
+            ]
+        if source_id and source_id.strip():
+            target_sid = source_id.strip()
+            cand_sources = [s for s in cand_sources if s == target_sid]
+        if not cand_sources:
+            return []
+
+        unavailable = source_visibility.reader_unavailable_source_ids(session)
+        cand_sources = [s for s in cand_sources if s not in unavailable]
+        if owner_username is not None:
+            unauth = set(user_sources.unauthorized_user_source_ids(session, owner_username, cand_sources))
+            cand_sources = [s for s in cand_sources if s not in unauth]
+        allowed_sources = _external_ai_allowed_sources_batch(session, cand_sources)
+        if not allowed_sources:
+            return []
+
+        if publish_date_gte or publish_date_lte:
+            _ensure_sqlite_utc_fn(session)
+
+        pub_ep_q = (
+            select(ArticleRecord.id, ArticleRecord.source_id)
+            .select_from(PodcastTextPublicationRecord)
+            .join(
+                PodcastTextArtifactRecord,
+                and_(
+                    PodcastTextArtifactRecord.id == PodcastTextPublicationRecord.artifact_id,
+                    PodcastTextArtifactRecord.episode_id == PodcastTextPublicationRecord.episode_id,
+                    PodcastTextArtifactRecord.kind == PodcastTextPublicationRecord.kind,
+                    PodcastTextArtifactRecord.authority_id == PodcastTextPublicationRecord.authority_id,
+                ),
+            )
+            .join(ArticleRecord, ArticleRecord.id == PodcastTextPublicationRecord.episode_id)
+            .where(
+                PodcastTextPublicationRecord.status == "published",
+                PodcastTextPublicationRecord.published_at.is_not(None),
+                PodcastTextPublicationRecord.kind.in_(podcast_qa.KINDS),
+                ArticleRecord.content_type == "podcast_episode",
+                _source_ids_filter_clause(allowed_sources, "podcast_allowed_sources_json"),
+            )
+        )
+        if publish_date_gte:
+            pub_ep_q = pub_ep_q.where(_date_lower_condition(ArticleRecord.publish_date, publish_date_gte))
+        if publish_date_lte:
+            pub_ep_q = pub_ep_q.where(_date_upper_condition(ArticleRecord.publish_date, publish_date_lte))
+
+        eligible_rows = list(session.exec(pub_ep_q.distinct()).all())
+        if not eligible_rows:
+            return []
+
+        eligible_ep_ids = [str(eid) for eid, _ in eligible_rows if eid]
+        eligible_ep_set = set(eligible_ep_ids)
+        podcast_sids = list(dict.fromkeys(str(sid) for _, sid in eligible_rows if sid))
+
+        missing_q = (
+            podcast_qa._published_query(podcast_sids)
+            .outerjoin(
+                PodcastQaIndexRecord,
+                PodcastQaIndexRecord.artifact_id == PodcastTextPublicationRecord.artifact_id,
+            )
+            .where(
+                or_(
+                    PodcastQaIndexRecord.artifact_id.is_(None),
+                    PodcastQaIndexRecord.content_hash != PodcastTextArtifactRecord.content_hash,
+                    PodcastQaIndexRecord.projection_version != podcast_qa.PROJECTION_VERSION,
+                )
+            )
+            .limit(1)
+        )
+        needs_index = session.exec(missing_q).first() is not None
+
+    if needs_index:
+        podcast_qa._ensure_indexes(db_sink.engine, source_ids=podcast_sids)
+
+    with Session(db_sink.engine) as session:
+        # 二次复核权限，防止索引构建间隙来源被隐藏或撤权。
+        rechecked = set(_external_ai_allowed_sources_batch(session, podcast_sids))
+        rechecked -= source_visibility.reader_unavailable_source_ids(session)
+        if owner_username is not None:
+            rechecked -= set(user_sources.unauthorized_user_source_ids(session, owner_username, sorted(rechecked)))
+        active_podcast_sids = [s for s in podcast_sids if s in rechecked]
+        if not active_podcast_sids:
+            return []
+
+        pass_ep_ids = (
+            eligible_ep_ids
+            if (publish_date_gte or publish_date_lte) and len(eligible_ep_ids) <= _SQL_IN_CHUNK
+            else None
+        )
+        chunk_limit = max(64, safe_top_k * 16)
+        # podcast_qa._search_chunks 单次最多消费 12 个关键词，分批轮询合并以完整覆盖最多 16 个查询词组。
+        term_batches = [terms[i:i + 12] for i in range(0, len(terms), 12)]
+        batch_results = [
+            podcast_qa._search_chunks(
+                session,
+                source_ids=active_podcast_sids,
+                keywords=batch,
+                episode_ids=pass_ep_ids,
+                limit=chunk_limit,
+            )
+            for batch in term_batches
+        ]
+        merged_rows = []
+        seen_chunk_ids: set[Any] = set()
+        for group in zip_longest(*batch_results):
+            for row in group:
+                if row is None:
+                    continue
+                cid = row[0].id
+                if cid in seen_chunk_ids:
+                    continue
+                if row[0].episode_id not in eligible_ep_set:
+                    continue
+                seen_chunk_ids.add(cid)
+                merged_rows.append(row)
+
+        if not merged_rows:
+            return []
+
+        grouped_ev: dict[str, list[dict[str, Any]]] = {}
+        episode_records: dict[str, ArticleRecord] = {}
+        for row in merged_rows:
+            ep_id = row[0].episode_id
+            if ep_id not in grouped_ev and len(grouped_ev) >= safe_top_k:
+                continue
+            grouped_ev.setdefault(ep_id, []).append(podcast_qa._evidence(row))
+            episode_records[ep_id] = row[3]
+
+        ordered_episodes = [episode_records[eid] for eid in grouped_ev]
+        analyses, tags_by_id, source_kinds, source_names = _batch_load_intelligence(session, ordered_episodes)
+
+    output: list[dict[str, Any]] = []
+    for ep_rec in ordered_episodes:
+        basis_label, snippets = _extract_podcast_snippets(grouped_ev[ep_rec.id], terms)
+        if not snippets:
+            continue
+        base_summary = _serialize_mcp_article_summary(
+            ep_rec,
+            analysis=analyses.get(ep_rec.id),
+            tags=tags_by_id.get(ep_rec.id, []),
+            source_kinds=source_kinds,
+            source_names=source_names,
+            include_snippet=False,
+        )
+        output.append({
+            **base_summary,
+            "transcript_basis": basis_label,
+            "snippets": snippets,
+        })
+    return output
+
+
+def _validate_favorites_params(
+    *,
+    shape: Optional[str],
+    source_id: Optional[str],
+    search: Optional[str],
+    limit: int,
+    skip: int,
+) -> Optional[str]:
+    if _has_nul(shape, source_id, search):
+        return "参数中不得包含空字符 (NUL)"
+    if not _is_strict_int(limit) or not 1 <= int(limit) <= 100:
+        return "limit 须在 1 到 100 之间"
+    if not _is_strict_int(skip) or int(skip) < 0:
+        return "skip 不能小于 0"
+    if shape is not None and str(shape).strip():
+        if not source_catalog.normalize_shape(shape):
+            return f"shape 取值无效: {shape}（可选值: article, social, podcast）"
+    if search is not None and str(search).strip():
+        err = _validate_search_params(
+            query=search,
+            queries=None,
+            source_id=source_id,
+            content_type=None,
+            kind=None,
+            tag_code=None,
+        )
+        if err:
+            return err
+    return None
+
+
+def _list_favorites_impl(
+    db_sink: DatabaseStorage,
+    username: str,
+    *,
+    shape: Optional[str] = None,
+    source_id: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: int = 20,
+    skip: int = 0,
+) -> dict[str, Any]:
+    from api.routers.articles import content_shape_condition
+
+    err = _validate_favorites_params(
+        shape=shape,
+        source_id=source_id,
+        search=search,
+        limit=limit,
+        skip=skip,
+    )
+    if err:
+        return {"error": err}
+
+    safe_limit = int(limit)
+    safe_skip = int(skip)
+    norm_shape = source_catalog.normalize_shape(shape) if (shape is not None and str(shape).strip()) else ""
+    clean_sid = source_id.strip() if (source_id is not None and source_id.strip()) else None
+    clean_search = search.strip() if (search is not None and search.strip()) else None
+
+    with Session(db_sink.engine) as session:
+        fav_sids = [
+            str(s)
+            for s in session.exec(
+                select(ArticleRecord.source_id)
+                .distinct()
+                .select_from(ReaderFavoriteRecord)
+                .join(ArticleRecord, ReaderFavoriteRecord.article_id == ArticleRecord.id)
+                .where(
+                    ReaderFavoriteRecord.owner_username == username,
+                    ArticleRecord.source_id.is_not(None),
+                )
+            ).all()
+            if s
+        ]
+        # 令牌化对外交付对所有账号（含管理员）一律排除隐藏源、未授权他人自定源与含凭证私有源。
+        unavailable = source_visibility.reader_unavailable_source_ids(session)
+        fav_sids = [s for s in fav_sids if s not in unavailable]
+        unauth = set(user_sources.unauthorized_user_source_ids(session, username, fav_sids))
+        fav_sids = [s for s in fav_sids if s not in unauth]
+        allowed_fav_sids = _external_ai_allowed_sources_batch(session, fav_sids)
+
+        if not allowed_fav_sids:
+            return {
+                "status": "success",
+                "total": 0,
+                "count": 0,
+                "skip": safe_skip,
+                "limit": safe_limit,
+                "next_skip": None,
+                "items": [],
+            }
+
+        def _exec_fav_query(*, allow_fts: bool):
+            filters = [
+                ReaderFavoriteRecord.owner_username == username,
+                _source_ids_filter_clause(allowed_fav_sids, "fav_allowed_sources_json"),
+            ]
+            if clean_sid:
+                filters.append(ArticleRecord.source_id == clean_sid)
+            if norm_shape:
+                filters.append(content_shape_condition(norm_shape, session))
+
+            q_rows = (
+                select(ArticleRecord, ReaderFavoriteRecord.created_at)
+                .select_from(ReaderFavoriteRecord)
+                .join(ArticleRecord, ReaderFavoriteRecord.article_id == ArticleRecord.id)
+            )
+            q_cnt = (
+                select(func.count())
+                .select_from(ReaderFavoriteRecord)
+                .join(ArticleRecord, ReaderFavoriteRecord.article_id == ArticleRecord.id)
+            )
+            if clean_search:
+                words = [w for w in clean_search.split() if w]
+                fts_match, short_words = build_search_components(clean_search) if allow_fts else (None, words)
+                if fts_match is not None:
+                    fts_tbl = table(FTS_TABLE, column("rowid"))
+                    rowid_col = literal_column("articles.rowid")
+                    q_rows = q_rows.join(fts_tbl, literal_column(f"{FTS_TABLE}.rowid") == rowid_col)
+                    q_cnt = q_cnt.join(fts_tbl, literal_column(f"{FTS_TABLE}.rowid") == rowid_col)
+                    filters.append(
+                        text(f"{FTS_TABLE} MATCH :fav_fts_q").bindparams(
+                            bindparam("fav_fts_q", fts_match)
+                        )
+                    )
+                    for w in short_words:
+                        filters.append(_short_word_condition(w))
+                else:
+                    for w in (short_words or words):
+                        filters.append(_short_word_condition(w))
+
+            total_val = int(session.exec(q_cnt.where(*filters)).one() or 0)
+            page_rows = list(
+                session.exec(
+                    q_rows.where(*filters)
+                    .order_by(ReaderFavoriteRecord.created_at.desc(), ArticleRecord.id.desc())
+                    .offset(safe_skip)
+                    .limit(safe_limit)
+                ).all()
+            )
+            return total_val, page_rows
+
+        use_fts = bool(clean_search and fts_available(session))
+        try:
+            total, rows = _exec_fav_query(allow_fts=use_fts)
+        except Exception as exc:  # noqa: BLE001
+            if not use_fts:
+                raise
+            logger.warning("MCP 收藏夹 FTS 查询失败，降级 LIKE：%s", exc)
+            total, rows = _exec_fav_query(allow_fts=False)
+
+        records = [rec for rec, _ in rows]
+        analyses, tags_by_id, source_kinds, source_names = _batch_load_intelligence(session, records)
+
+    items: list[dict[str, Any]] = []
+    for rec, fav_at in rows:
+        summary_item = _serialize_mcp_article_summary(
+            rec,
+            analysis=analyses.get(rec.id),
+            tags=tags_by_id.get(rec.id, []),
+            source_kinds=source_kinds,
+            source_names=source_names,
+            include_snippet=bool(clean_search),
+            search_terms=[clean_search] if clean_search else None,
+        )
+        summary_item["favorited_at"] = fav_at
+        items.append(summary_item)
+
+    return {
+        "status": "success",
+        "total": total,
+        "count": len(items),
+        "skip": safe_skip,
+        "limit": safe_limit,
+        "next_skip": (safe_skip + len(items)) if (safe_skip + len(items) < total) else None,
+        "items": items,
+    }
+
+
 # ── FastMCP server factory ────────────────────────────────────────────────────
 
 def build_mcp_app(
@@ -1452,9 +2796,11 @@ def build_mcp_app(
     mcp = FastMCP(
         "dorami-archive",
         instructions=(
-            "哆啦美·AI 资讯阅读与归档中枢 MCP Server —— 提供多源热点事件榜、"
-            "带双评分与 AI 摘要的文章检索浏览及上下文组装。若客户端已在请求头配置 "
-            "Authorization: Bearer dfeed_...，调用工具时无需显式传 subscription_token。"
+            "哆啦美·AI 资讯阅读与归档中枢 MCP Server —— 提供个人偏好与定制早报、"
+            "跨全站公开源兴趣命中、多源热点事件榜、公共日报/GitHub 本周精选、"
+            "已发布播客原稿片段检索、收藏夹及带双评分与 AI 摘要的文章检索浏览。"
+            "若客户端已在请求头配置 Authorization: Bearer dfeed_...，"
+            "调用工具时无需显式传 subscription_token，也无需向用户索要令牌。"
         ),
         streamable_http_path="/",
         # Public transport: content access is token-scoped, not trusted by Host.
@@ -1495,17 +2841,22 @@ def build_mcp_app(
         return None
 
     def _resolve_feed_identity(token: Optional[str]):
-        """仅接受 ``dfeed_`` 个人聚合令牌（热点事件榜等全站/用户级工具专用）。"""
-        if not token:
-            return False, None, None
+        """仅接受 ``dfeed_`` 个人聚合令牌（热点事件榜与个人偏好/早报/兴趣/收藏工具专用）。"""
+        if not token or _has_nul(token):
+            return False, token, None
         resolver = feed_identity_resolver or (lambda tok: _default_feed_identity(db_sink, tok))
         try:
             identity = resolver(token)
         except Exception:  # noqa: BLE001
             logger.warning("MCP 校验个人聚合令牌失败", exc_info=True)
             identity = None
-        if identity is None:
+        username = _identity_username(identity)
+        if identity is None or not username:
             return False, token, None
+        with Session(db_sink.engine) as session:
+            user = session.get(UserRecord, username)
+            if user is not None and (not user.is_active or user.role == "guest"):
+                return False, token, None
         return True, token, identity
 
     def _record_usage(token: Optional[str], identity, tool: str, items: int, ok: bool) -> None:
@@ -1575,6 +2926,7 @@ def build_mcp_app(
                 source_id=source_id, content_type=content_type, kind=kind,
                 tag_code=tag_code, sort_by=sort_by,
                 publish_date_start=publish_date_start, publish_date_end=publish_date_end,
+                min_score=min_score,
             )
             if err:
                 return [{"error": err}]
@@ -1652,6 +3004,7 @@ def build_mcp_app(
                 query=query, queries=queries, source_id=source_id,
                 content_type=content_type, kind=kind, tag_code=tag_code,
                 sort_by=sort_by, publish_date_gte=publish_date_gte, publish_date_lte=publish_date_lte,
+                min_score=min_score,
             )
             if err:
                 return [{"error": err}]
@@ -1711,6 +3064,7 @@ def build_mcp_app(
                 content_type=content_type, kind=kind, tag_code=tag_code,
                 publish_date_gte=publish_date_gte, publish_date_lte=publish_date_lte,
                 context_separator=context_separator, max_chars=max_chars,
+                min_score=min_score,
             )
             if err:
                 return f"ERROR: {err}"
@@ -1793,5 +3147,301 @@ def build_mcp_app(
             return payload
 
         return await run_in_threadpool(_work)
+
+    @mcp.tool(annotations=_READONLY_ANNOTATIONS)
+    async def get_my_preferences(subscription_token: Optional[str] = None) -> dict:
+        """读取当前令牌所属用户的阅读偏好画像：真实订阅来源清单、已关注的规范兴趣标签（Taxonomy）、
+        自定义语义兴趣条件，以及今日个人早报的启用与就绪状态。
+        回答「有哪些我关心的 AI 内容」时建议先调用本工具了解用户关注方向。需携带 dfeed_ 个人聚合令牌。
+        """
+        effective_token = subscription_token or _token_from_header()
+
+        def _work() -> dict:
+            ok, token, identity = _resolve_feed_identity(effective_token)
+            if not ok:
+                _record_usage(token, None, "get_my_preferences", 0, False)
+                return {"error": _FEED_TOKEN_REQUIRED_MSG}
+            username = _identity_username(identity)
+            assert username is not None
+            payload = _get_my_preferences_impl(db_sink, username)
+            if "error" not in payload:
+                _record_usage(token, identity, "get_my_preferences", 1, True)
+            return payload
+
+        return await run_in_threadpool(_work)
+
+    @mcp.tool(annotations=_READONLY_ANNOTATIONS)
+    async def get_personal_brief(
+        report_date: Optional[str] = None,
+        section: Optional[str] = None,
+        subscription_token: Optional[str] = None,
+    ) -> dict:
+        """纯只读获取指定日期（默认今日 YYYY-MM-DD）已编排落库的个人定制早报（含重大事件、各体裁新闻分区、深度阅读、播客精选）。
+        - report_date: 可选 YYYY-MM-DD；当日尚未生成时返回 status="not_started" 与 latest_available_date（绝不触发后台生成或模型调用）。
+        - section: 可选按板块名（如 "重大事件"、"学术论文"、"深度阅读"、"播客精选"）或通道名（breaking, interest, quality, read, listen）过滤。
+        - 鉴权：需携带 dfeed_ 个人聚合令牌。
+        """
+        effective_token = subscription_token or _token_from_header()
+
+        def _work() -> dict:
+            ok, token, identity = _resolve_feed_identity(effective_token)
+            if not ok:
+                _record_usage(token, None, "get_personal_brief", 0, False)
+                return {"error": _FEED_TOKEN_REQUIRED_MSG}
+            err = _validate_personal_brief_params(report_date=report_date, section=section)
+            if err:
+                return {"error": err}
+            username = _identity_username(identity)
+            assert username is not None
+            payload = _get_personal_brief_impl(
+                db_sink,
+                username,
+                report_date=report_date,
+                section=section,
+            )
+            if "error" not in payload:
+                _record_usage(token, identity, "get_personal_brief", int(payload.get("count", 0)), True)
+            return payload
+
+        return await run_in_threadpool(_work)
+
+    @mcp.tool(annotations=_READONLY_ANNOTATIONS)
+    async def query_interest_matches(
+        tag_codes: Optional[list[str]] = None,
+        include_custom: bool = True,
+        days: int = 7,
+        min_score: Optional[float] = None,
+        sort_by: str = "recent",
+        limit: int = 20,
+        subscription_token: Optional[str] = None,
+    ) -> dict:
+        """跨全站公开可见源（不局限于用户已订阅来源）检索近期命中用户兴趣的高相关度内容，附命中标签/自定义兴趣依据。
+        - tag_codes: 不传时默认查询当前用户已保存的规范兴趣标签（并按 include_custom 并入启用中的自定义兴趣）；
+          显式传入标签代码/中英文名/别名列表（如 ["topic.agent", "具身智能"]）时严格按指定规范标签检索。
+        - days: 回溯天数（1–90，默认 7）；min_score: 主分下限；sort_by: recent（默认）或 score；limit: 1–100。
+        - 鉴权：需携带 dfeed_ 个人聚合令牌。
+        """
+        effective_token = subscription_token or _token_from_header()
+
+        def _work() -> dict:
+            ok, token, identity = _resolve_feed_identity(effective_token)
+            if not ok:
+                _record_usage(token, None, "query_interest_matches", 0, False)
+                return {"error": _FEED_TOKEN_REQUIRED_MSG}
+            err = _validate_interest_query_params(
+                tag_codes=tag_codes,
+                days=days,
+                sort_by=sort_by,
+                limit=limit,
+                min_score=min_score,
+            )
+            if err:
+                return {"error": err}
+            username = _identity_username(identity)
+            assert username is not None
+            payload = _query_interest_matches_impl(
+                db_sink,
+                username,
+                tag_codes=tag_codes,
+                include_custom=include_custom,
+                days=days,
+                min_score=min_score,
+                sort_by=sort_by,
+                limit=limit,
+            )
+            if "error" not in payload:
+                _record_usage(token, identity, "query_interest_matches", int(payload.get("count", 0)), True)
+            return payload
+
+        return await run_in_threadpool(_work)
+
+    @mcp.tool(annotations=_READONLY_ANNOTATIONS)
+    async def get_curated_digest(
+        flow: str = "daily_brief",
+        edition_key: Optional[str] = None,
+        subscription_token: Optional[str] = None,
+    ) -> dict:
+        """读取平台官方精选栏目期次（无需单独订阅对应系统源，需携带 dfeed_ 个人聚合令牌）：
+        - flow: "daily_brief"（公共 AI 资讯日报，默认）或 "trending_picks"（GitHub 本周精选）。
+        - edition_key: 可选期次键；不传默认取最新一期，支持传日期 YYYY-MM-DD、ISO 周次 YYYY-Www 或完整文章 ID。
+        """
+        effective_token = subscription_token or _token_from_header()
+
+        def _work() -> dict:
+            ok, token, identity = _resolve_feed_identity(effective_token)
+            if not ok:
+                _record_usage(token, None, "get_curated_digest", 0, False)
+                return {"error": _FEED_TOKEN_REQUIRED_MSG}
+            err = _validate_curated_digest_params(flow=flow, edition_key=edition_key)
+            if err:
+                return {"error": err}
+            payload = _get_curated_digest_impl(db_sink, flow=flow, edition_key=edition_key)
+            if "error" not in payload:
+                metered = 1 if payload.get("edition") is not None else 0
+                _record_usage(token, identity, "get_curated_digest", metered, True)
+            return payload
+
+        return await run_in_threadpool(_work)
+
+    @mcp.tool(annotations=_READONLY_ANNOTATIONS)
+    async def search_podcast_transcripts(
+        query: str = "",
+        queries: Optional[list[str]] = None,
+        source_id: Optional[str] = None,
+        publish_date_gte: Optional[str] = None,
+        publish_date_lte: Optional[str] = None,
+        top_k: int = 5,
+        subscription_token: Optional[str] = None,
+    ) -> list[dict]:
+        """在订阅范围内已发布的播客原稿（来源逐字稿 publisher_transcript / ASR 逐字稿 normalized_transcript）中全文检索观点与讨论片段。
+        - 每集最多返回 3 段 ≤ 800 字的命中原文窗口（附精确字符区间）及该期 AI 速读与评分标签；不导出整篇逐字稿，也不触发音频下载或转写。
+        - 推荐传入 queries 中英文同义词列表；top_k 范围 1–20（默认 5）。
+        """
+        effective_token = subscription_token or _token_from_header()
+
+        def _work() -> list[dict]:
+            ok, scope_ids, token, identity = _resolve_subscription_scope(effective_token)
+            if not ok:
+                _record_usage(token, identity, "search_podcast_transcripts", 0, False)
+                return [{"error": _TOKEN_REQUIRED_MSG}]
+            err = _validate_podcast_search_params(
+                query=query,
+                queries=queries,
+                source_id=source_id,
+                publish_date_gte=publish_date_gte,
+                publish_date_lte=publish_date_lte,
+                top_k=top_k,
+            )
+            if err:
+                return [{"error": err}]
+            hint = _unsubscribed_public_source_hint(source_id, scope_ids)
+            if hint is not None:
+                _record_usage(token, identity, "search_podcast_transcripts", 0, True)
+                return [hint]
+            resolved_owner = _identity_username(identity)
+            if resolved_owner is None:
+                db_owner = _default_token_owner(db_sink, token)
+                resolved_owner = db_owner if db_owner is not None else ""
+            hits = _search_podcast_transcripts_impl(
+                db_sink,
+                query=query,
+                queries=queries,
+                source_id=source_id,
+                source_ids=scope_ids,
+                owner_username=resolved_owner,
+                publish_date_gte=publish_date_gte,
+                publish_date_lte=publish_date_lte,
+                top_k=top_k,
+            )
+            _record_usage(token, identity, "search_podcast_transcripts", _count_items(hits), True)
+            return hits
+
+        return await run_in_threadpool(_work)
+
+    @mcp.tool(annotations=_READONLY_ANNOTATIONS)
+    async def list_favorites(
+        shape: Optional[str] = None,
+        source_id: Optional[str] = None,
+        search: Optional[str] = None,
+        limit: int = 20,
+        skip: int = 0,
+        subscription_token: Optional[str] = None,
+    ) -> dict:
+        """浏览或搜索当前用户在哆啦美收藏的内容（按收藏时间倒序，含双评分、AI 摘要、中文译题与 favorited_at）。
+        - shape: 可选内容形态过滤（article, social, podcast）。
+        - source_id: 可选按特定来源过滤；search: 可选关键词全文搜索（支持 <3 字短词）。
+        - limit: 1–100（默认 20）；skip: 分页偏移（默认 0）。需携带 dfeed_ 个人聚合令牌。
+        """
+        effective_token = subscription_token or _token_from_header()
+
+        def _work() -> dict:
+            ok, token, identity = _resolve_feed_identity(effective_token)
+            if not ok:
+                _record_usage(token, None, "list_favorites", 0, False)
+                return {"error": _FEED_TOKEN_REQUIRED_MSG}
+            err = _validate_favorites_params(
+                shape=shape,
+                source_id=source_id,
+                search=search,
+                limit=limit,
+                skip=skip,
+            )
+            if err:
+                return {"error": err}
+            username = _identity_username(identity)
+            assert username is not None
+            payload = _list_favorites_impl(
+                db_sink,
+                username,
+                shape=shape,
+                source_id=source_id,
+                search=search,
+                limit=limit,
+                skip=skip,
+            )
+            if "error" not in payload:
+                _record_usage(token, identity, "list_favorites", int(payload.get("count", 0)), True)
+            return payload
+
+        return await run_in_threadpool(_work)
+
+    @mcp.prompt(
+        name="what_i_care_about",
+        title="我近期关心的 AI 资讯",
+        description="读取你的兴趣标签、自定义兴趣与今日个人早报，汇总近期最值得你关注的 AI 资讯",
+    )
+    def what_i_care_about(days: int = 7) -> str:
+        return (
+            f"请使用 dorami-archive MCP 工具帮我梳理近 {int(days)} 天最值得我关注的 AI 与科技动态（若客户端已配置请求头鉴权，请直接调用工具，不要向我索要令牌）：\n"
+            "1. 先调用 `get_my_preferences()` 查看我关注的规范兴趣标签、自定义语义兴趣以及今日个人早报状态；\n"
+            "2. 若今日个人早报已就绪（ready/degraded），调用 `get_personal_brief()` 读取今日定制早报；同时调用 "
+            f"`query_interest_matches(days={int(days)}, sort_by='score', limit=20)` 获取跨全站公开源的高分兴趣命中，"
+            "并调用 `get_hot_events(window_hours=48, limit=5)` 补充全站多源印证的重大事件；\n"
+            "3. 按我的兴趣主题分组呈现核心结论、主分、来源日期与原文链接；对最关键的 2–3 篇高价值内容可按需调用 `get_article` 补充细节。"
+        )
+
+    @mcp.prompt(
+        name="today_brief",
+        title="今日 AI 资讯早报",
+        description="获取今日（或指定日期）的个人定制早报、公共精选日报与重大事件简报",
+    )
+    def today_brief(report_date: str = "") -> str:
+        date_arg = f"report_date='{report_date.strip()}'" if report_date and report_date.strip() else ""
+        key_arg = f", edition_key='{report_date.strip()}'" if report_date and report_date.strip() else ""
+        target_label = report_date.strip() if report_date and report_date.strip() else "今日"
+        return (
+            f"请使用 dorami-archive MCP 工具为我生成 {target_label} 的 AI 资讯早报（直接调用工具，无需索要令牌）：\n"
+            f"1. 调用 `get_personal_brief({date_arg})` 获取我的个人定制早报；若尚未编排，改用 `query_interest_matches(days=2, sort_by='score', limit=15)`；\n"
+            f"2. 调用 `get_curated_digest(flow='daily_brief'{key_arg})` 与 `get_hot_events(window_hours=24, limit=5)` 对照全站重点与热点事件；\n"
+            "3. 去重归并后按「重大事件 / 核心看点 / 深度阅读与播客」输出结构化简报，保留来源名、评分与原文链接。"
+        )
+
+    @mcp.prompt(
+        name="hot_events",
+        title="近期 AI 圈重大事件榜",
+        description="盘点近期全站多源印证的 AI 热点事件榜、演进脉络与代表报道",
+    )
+    def hot_events(window_hours: int = 48) -> str:
+        return (
+            f"请调用 dorami-archive 的 `get_hot_events(window_hours={int(window_hours)}, limit=10, include_members=True)` "
+            f"盘点近 {int(window_hours)} 小时 AI 圈多源印证的重大事件（直接调用工具，无需索要令牌）：\n"
+            "1. 按事件重要度列出每件事的核心进展、报道来源数与代表稿摘要；\n"
+            "2. 对有前序脉络或争议焦点的重点事件，可调用 `get_event_detail(event_id=...)` 或 `get_article(article_id=...)` 深挖一手细节。"
+        )
+
+    @mcp.prompt(
+        name="topic_deep_dive",
+        title="专题深度调研（含论文与播客原稿）",
+        description="围绕指定技术专题联合检索高分文章、学术论文、热点事件与播客逐字稿片段",
+    )
+    def topic_deep_dive(topic: str, days: int = 30) -> str:
+        clean_topic = (topic or "").strip() or "AI Agent"
+        return (
+            f"请围绕专题「{clean_topic}」使用 dorami-archive MCP 工具做近 {int(days)} 天的深度调研（直接调用工具，无需索要令牌）：\n"
+            f"1. 将「{clean_topic}」扩展为 3–5 个中英文同义词/缩写列表 `queries=[...]`；\n"
+            "2. 并行调用 `search_articles(queries=..., sort_by='score', top_k=15)` 与 `search_podcast_transcripts(queries=..., top_k=5)` "
+            "（可按需加 `publish_date_gte` 限定时间窗口），同时检查 `get_hot_events(window_hours=168)` 中是否有相关重大事件；\n"
+            "3. 对评分最高的核心论文、技术博客或教程调用 `get_article(article_id=...)` 精读全文，区分「一手论文/官方事实」与「播客从业者观点」，输出带出处的深度综述。"
+        )
 
     return mcp

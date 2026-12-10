@@ -20,7 +20,7 @@
 
 ## 2. 拍板决策与红线
 
-1. **零向量、服务端零额外 LLM / 付费调用**:全部工具仅做 SQLite / FTS5 读取投影(个人早报首版 ensure 为纯确定性选篇,标题本地化仅走已有缓存或既有受控逻辑;播客工具绝不触发音频下载、ASR 或 TTS),检索规划与总结由客户端 Agent 自身承担。
+1. **零向量、服务端零额外 LLM / 付费调用**:全部工具仅做 SQLite / FTS5 读取投影(`get_personal_brief` 100% 纯只读、绝不调用 `_ensure` 或触发标题本地化模型翻译;播客工具绝不触发音频下载、ASR 或 TTS),检索规划与总结由客户端 Agent 自身承担。
 2. **作用域与安全单一咽喉**:
    - `browse_articles` / `search_articles` / `get_article` / `get_rag_context` 及 `/api/public/feed/articles` 保持严格订阅域契约不变(admin 令牌为全站公开可见源);
    - 新增的 `get_personal_brief` 与 `query_interest_matches` 对齐站内早报/兴趣透镜口径(允许覆盖全站公开可见源中的兴趣命中);
@@ -41,7 +41,7 @@
 
 ## 4. 分波实施范围
 
-### Wave 1:MCP 基础修缮、检索引擎提质、只读注解与热点事件工具(第一批)
+### Wave 1:MCP 基础修缮、检索引擎提质、只读注解与热点事件工具(第一批,PR #363 已合入 `main` `2feaeeee`)
 
 - 版本切开发版 `3.72.0-alpha`(`src/version.py` / `pyproject.toml` / `uv.lock`);
 - **修复 `browse_articles` 的 `source_id` 失效缺陷**:将 `_browse_articles_impl` 的 `elif source_id:` 修正为并列过滤;当 MCP 调用指定了合法公开可见来源但不在当前令牌订阅集内时,返回结构化 `source_not_subscribed` 提示(不泄露隐藏源与他人私有 `user_rss_*`);
@@ -54,11 +54,18 @@
 - **全面声明 `ToolAnnotations(readOnlyHint=True, ...)`** 并将 `MCP_TOOLS_MANIFEST` 收敛至 `src/mcp_server.py` 单点导出,补齐与 `FastMCP.list_tools()` 的对账单测;
 - **热点事件上云(推进 #223)**:新增 `get_hot_events` 与 `get_event_detail`(仅认 `dfeed_` 个人聚合令牌,复用 `services/event_board.read_board` / `read_event` 并接入 `token_delivery_usage` 计量)。
 
-### Wave 2:「我关心的内容」智能层工具、播客原稿片段检索、MCP Prompts 与技能包 v2(第二批,待开工)
+### Wave 2:「我关心的内容」智能层工具、播客原稿片段检索、MCP Prompts 与技能包 v2(第二批,实现完成待检视)
 
-- 新增 `get_my_preferences`、`get_personal_brief`、`query_interest_matches`、`get_curated_digest`、`search_podcast_transcripts`、`list_favorites`;
-- 注册 `@mcp.prompt()` 快捷交互提示词(`what_i_care_about`、`today_brief`、`hot_events`、`topic_deep_dive`);
-- 重构技能包为渐进式取数幕僚技能,修复 Header 鉴权误索令牌问题,并提供免 Cookie 公开下载端点 `/api/public/skill/daily-brief` 以支持终端一行安装。
+- 修复 `services/article_time.py` 小写 `'z'` RFC 3339 时间戳归一化(Wave 1 R4 观察项收口);
+- 新增 6 个纯只读智能工具(MCP 工具总数扩至 13 个,全部 `async` + `run_in_threadpool` + `_READONLY_ANNOTATIONS` + 前置参数/NUL 校验 + 含凭证私有源 `external_ai_allowed_source_ids` 统一剥离 + `token_delivery_usage` 计量):
+  - `get_my_preferences`(`dfeed_`):真实订阅清单(不含隐藏源、退役源与含凭证私有源,不透出 feed URL)、规范兴趣标签、自定义语义兴趣及今日个人早报就绪状态;
+  - `get_personal_brief`(`dfeed_`):100% 纯只读读取指定日期已落库的个人早报(不触发 `_ensure` 与标题翻译;未生成时返回 `not_started` + `latest_available_date` + `fallback_hint`),支持按中文板块名或 `SelectionLane` 通道名过滤,并彻底剥离含凭证私有源条目/关联来源/待就绪来源与自定义兴趣回执计数;
+  - `query_interest_matches`(`dfeed_`):跨全站公开可见源 + 本人非凭证自定源联合召回规范兴趣标签(`public_interest_predicate`,相关度 ≥ 0.8;支持显式传 `tag_codes` 代码/名称/别名)与当前有效自定义语义兴趣命中(`custom_interests.current_matches` + `safe_evidence`);
+  - `get_curated_digest`(`dfeed_`):免单独订阅直取 `daily_brief`(公共日报)或 `trending_picks`(GitHub 本周精选)最新期或指定 `YYYY-MM-DD` / `YYYY-Www` / 文章 ID 期次;
+  - `search_podcast_transcripts`(`dfeed_` / `dsub_`):仅检索订阅域内已发布的 `publisher_transcript` / `normalized_transcript` 分块(最多 16 词组轮询合并,未建索引前纯只读免写锁),单集最多返回 3 段 ≤ 800 字精确片段窗口 + AI 速读,零音频下载与零付费 ASR/TTS;
+  - `list_favorites`(`dfeed_`):按收藏时间倒序浏览/检索个人收藏夹(对管理员与普通用户一律无条件排除隐藏源、未授权 `user_rss_*` 与含凭证私有源),支持 `shape`、`source_id`、短词增强 `search` 与分页;
+- 注册 4 个 `@mcp.prompt()` 快捷交互提示词(`what_i_care_about`、`today_brief`、`hot_events`、`topic_deep_dive`)并导出 `MCP_PROMPTS_MANIFEST`;
+- 重构技能包 `src/skill_templates/dorami-daily-brief/SKILL.md` 为涵盖 13 个 MCP 2.0 工具的渐进式取数情报技能(明确禁止在 MCP 已由 Header 鉴权时盲目向用户索要明文令牌),并新增免 Cookie 公开下载端点 `GET /api/public/skill/daily-brief`(纳入 `READER_API_PREFIXES`,在 `role=collector` 下返回 403)。
 
 ### Wave 3:「设置 → 接入集成」桌面/编码 Agent 零摩擦接入与对账守卫(第三批,待开工)
 

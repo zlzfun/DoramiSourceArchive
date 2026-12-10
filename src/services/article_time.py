@@ -20,8 +20,9 @@ def parse_article_time(value: str | None) -> dt.datetime | None:
     raw = (value or "").strip()
     if not raw:
         return None
+    normalized = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
     try:
-        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        parsed = dt.datetime.fromisoformat(normalized)
     except ValueError:
         return None
     if parsed.tzinfo is None:

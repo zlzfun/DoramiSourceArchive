@@ -11,6 +11,7 @@ SKILL_NAME = "dorami-daily-brief"
 
 
 @router.get("/api/skill/daily-brief")
+@router.get("/api/public/skill/daily-brief")
 async def download_skill(request: Request):
     base_url = str(request.base_url).rstrip("/")
     skill_content = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")

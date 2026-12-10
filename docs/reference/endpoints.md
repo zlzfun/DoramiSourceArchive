@@ -44,7 +44,7 @@
 - `POST /api/daily-brief/generate` — submit a background digest job; returns `{status, job_id}` (poll `GET /api/jobs/{job_id}` for the result)
 - `GET /api/daily-brief/runs` — recent run history; `GET /api/daily-brief/progress` — live in-memory generation progress; `GET /api/daily-brief/pipeline` — stage/pipeline view
 - `GET /api/daily-brief/dedup-runs/{report_date}` — administrator-only, node-local cross-day decisions per published batch, newest first. Supports `limit` and exclusive `before_id`.
-- `GET /api/skill/daily-brief` — download the templated `dorami-daily-brief` Claude skill zip
+- `GET /api/skill/daily-brief` + `GET /api/public/skill/daily-brief` — download the templated `dorami-daily-brief` Agent skill zip (the `/api/public/*` alias is cookie-free under `READER_API_PREFIXES` for terminal CLI one-liners; issue #362)
 
 **Collection Jobs** (the single scheduling entity; see [Collection Jobs](../architecture/jobs-and-scheduling.md))
 - `GET/POST/PUT/DELETE /api/collection-jobs` — savable, schedulable multi-node job CRUD
@@ -87,7 +87,7 @@
 - `GET /api/public/feed/events` + `GET /api/public/feed/events/{event_id}` — token-auth (`dfeed_` only) pull of the site-wide hot events board and one event's detail; same data as `GET /api/reader/events[/{event_id}]` (session / guest), not subscription-scoped; `window_hours` (default 168, 1–336), `limit` (1–10), `include_members` (list: attach each event's reports). Contract: [`contracts/reader_subscription.md`](../contracts/reader_subscription.md) § Hot Events Board
 
 **MCP** (reader surface)
-- `/mcp` — FastMCP streamable-HTTP server (`build_mcp_app`); tools accept an optional `subscription_token` (`dsub_` or `dfeed_`) to scope results to that subscription / the user's whole subscription union
+- `/mcp` — FastMCP streamable-HTTP server (`build_mcp_app`, 13 read-only tools + 4 prompts); archive/transcript tools accept `dsub_` or `dfeed_` (`Authorization: Bearer` header or optional `subscription_token` arg), while site-wide hot events and personalized radar/brief/interest/digest/favorites tools require `dfeed_` (issue #362)
 
 **Reader AI Beta** (reader surface; gated by global master switch + per-account flag + LLM configured)
 - `POST /api/reader/ai/translate` — translate an article body to 简体中文 (cached in `extensions_json`)

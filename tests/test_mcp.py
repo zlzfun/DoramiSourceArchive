@@ -327,7 +327,7 @@ def test_mcp_status_returns_correct_structure(monkeypatch, tmp_path):
         assert "url" in data
         assert data["url"].endswith("/mcp")
         assert "tools" in data
-        assert len(data["tools"]) == 7
+        assert len(data["tools"]) == 13
         tool_names = {t["name"] for t in data["tools"]}
         assert tool_names == {
             "list_sources",
@@ -337,6 +337,12 @@ def test_mcp_status_returns_correct_structure(monkeypatch, tmp_path):
             "get_rag_context",
             "get_hot_events",
             "get_event_detail",
+            "get_my_preferences",
+            "get_personal_brief",
+            "query_interest_matches",
+            "get_curated_digest",
+            "search_podcast_transcripts",
+            "list_favorites",
         }
 
 
@@ -414,6 +420,13 @@ def _tool_json(call_result):
         except Exception:
             out.append(b.text)
     return out
+
+
+def _tool_list(call_result) -> list:
+    parsed = _tool_json(call_result)
+    if parsed == []:
+        return []
+    return parsed if isinstance(parsed, list) else [parsed]
 
 
 def _tool_text(call_result) -> str:
@@ -1956,5 +1969,1126 @@ def test_wave1_r2_f6_f13_f14_f15_f16_remaining_gaps(monkeypatch, tmp_path):
         with Session(http_sink.engine) as session:
             usage_rows = session.exec(sql_select(TokenDeliveryUsageRecord)).all()
             assert usage_rows == []
+
+
+# ── Issue #362 Wave 2: 个人偏好、定制早报、兴趣命中、公共精选、播客原稿片段、收藏夹与技能包 v2 ──
+
+
+def test_article_time_accepts_lowercase_z_and_sqlite_utc_microsecond():
+    """Wave 1 R4 观察项回归：RFC 3339 小写 'z' 与大写 'Z' 在 parse_article_time 及 SQLite dorami_utc_iso 中等价。"""
+    import datetime as dt
+    from services.article_time import parse_article_time
+    from mcp_server import _browse_articles_impl, _search_articles_impl
+
+    t_upper = parse_article_time("2026-12-10T15:00:00.123789Z")
+    t_lower = parse_article_time("2026-12-10T15:00:00.123789z")
+    assert t_upper is not None and t_upper == t_lower
+
+    db = make_db_sink()
+    today = dt.date.today().isoformat()
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+    with Session(db.engine) as session:
+        from models.db import ArticleRecord
+
+        session.add(ArticleRecord(
+            id="lower_z_art",
+            title="Lowercase z Timestamp",
+            source_id="src_z",
+            content_type="rss_article",
+            source_url="https://example.test/lz",
+            publish_date=f"{today}T15:00:00.123789z",
+            fetched_date=now_iso,
+            has_content=True,
+            content="lowercase_z_unique_token discussion.",
+            extensions_json="{}",
+        ))
+        session.commit()
+
+    bound_shanghai = f"{today}T23:00:00.123789+08:00"
+    assert [r["id"] for r in _browse_articles_impl(
+        db, source_ids=["src_z"], publish_date_start=bound_shanghai, publish_date_end=bound_shanghai,
+    )] == ["lower_z_art"]
+    assert [r["id"] for r in run(_search_articles_impl(
+        db, query="lowercase_z_unique_token", source_ids=["src_z"],
+        publish_date_gte=bound_shanghai, publish_date_lte=bound_shanghai,
+    ))] == ["lower_z_art"]
+
+
+def test_mcp_prompts_manifest_and_rendering():
+    """4 个快捷交互 Prompt 全部注册且渲染后明确指引直接调用工具（不盲目索要明文令牌）。"""
+    from mcp_server import MCP_PROMPTS_MANIFEST, build_mcp_app
+
+    db = make_db_sink()
+    mcp = build_mcp_app(db, subscription_resolver=lambda _t: ["src_a"])
+    prompts = run(mcp.list_prompts())
+    registered = [p.name for p in prompts]
+    manifest = [p["name"] for p in MCP_PROMPTS_MANIFEST]
+    assert set(registered) == set(manifest) == {
+        "what_i_care_about",
+        "today_brief",
+        "hot_events",
+        "topic_deep_dive",
+    }
+
+    res_care = run(mcp.get_prompt("what_i_care_about", {"days": "5"}))
+    care_text = res_care.messages[0].content.text
+    assert "get_my_preferences" in care_text and "query_interest_matches" in care_text
+    assert "days=5" in care_text
+
+    res_brief = run(mcp.get_prompt("today_brief", {"report_date": "2026-12-10"}))
+    brief_text = res_brief.messages[0].content.text
+    assert "report_date='2026-12-10'" in brief_text and "get_curated_digest" in brief_text
+
+    res_hot = run(mcp.get_prompt("hot_events", {"window_hours": "24"}))
+    assert "window_hours=24" in res_hot.messages[0].content.text
+
+    res_dive = run(mcp.get_prompt("topic_deep_dive", {"topic": "具身智能", "days": "14"}))
+    dive_text = res_dive.messages[0].content.text
+    assert "具身智能" in dive_text and "search_podcast_transcripts" in dive_text
+
+
+def test_get_my_preferences_and_get_personal_brief_readonly_and_credential_isolation(monkeypatch, tmp_path):
+    """验证 get_my_preferences 与 get_personal_brief：
+    1. 仅认 dfeed_，拒绝 dsub_ 与匿名；
+    2. get_my_preferences 返回真实订阅（不含隐藏源、退役源与含凭证私有 feed，绝不透出原始 URL）、兴趣标签与自定义兴趣；
+    3. get_personal_brief 100% 纯只读（not_started 时不建行、不触发 LLM），ready 时支持按板块名或通道名过滤，
+       并从条目、关联报道、expected/due/pending_sources 及 custom_interest_summary 中彻底剥离含凭证私有 feed；
+    4. 非法日期（如紧凑格式 '20261210'）与非法 section / NUL 前置报错且不计成功调用。"""
+    import datetime as dt
+    import json
+    from sqlmodel import select as sql_select
+    from api import delivery_metering
+    from api.routers import personal_briefs as personal_briefs_router
+    from models.db import (
+        AppSettingRecord,
+        ArticleAnalysisRecord,
+        ArticleRecord,
+        CmsTagRecord,
+        PersonalDigestEditionRecord,
+        PersonalDigestItemRecord,
+        ReaderSubscriptionRecord,
+        SourceConfigRecord,
+        SourceStateRecord,
+        TokenDeliveryUsageRecord,
+        UserInterestTagRecord,
+    )
+    from services import custom_interests, source_visibility
+    from services.article_time import SHANGHAI
+    from mcp_server import build_mcp_app
+
+    app_module = __import__("api.app", fromlist=["app"])
+    sink = DatabaseStorage(db_url=f"sqlite:///{tmp_path / 'wave2_brief.db'}")
+    monkeypatch.setattr(app_module, "db_sink", sink)
+    set_test_auth_accounts(monkeypatch, app_module)
+
+    today = dt.datetime.now(SHANGHAI).date().isoformat()
+    yesterday = (dt.datetime.now(SHANGHAI).date() - dt.timedelta(days=1)).isoformat()
+    now_iso = dt.datetime.now(SHANGHAI).isoformat()
+
+    with TestClient(app_module.app) as client:
+        login_test_user(client)
+        feed_token = client.post("/api/reader/feed-token/rotate").json()["token"]
+        dsub_token = client.post("/api/subscriptions", json={
+            "name": "Single Sub",
+            "filters": {"source_id": "pub_news"},
+        }).json()["token"]
+
+    with Session(sink.engine) as session:
+        # 清空默认播种订阅，精确构造用户真实订阅集合：公开源 + 普通自定源 + 含签名凭证私有源 + 隐藏源
+        for row in session.exec(
+            sql_select(ReaderSubscriptionRecord).where(ReaderSubscriptionRecord.owner_username == "user")
+        ).all():
+            if row.name != "Single Sub":
+                session.delete(row)
+        session.flush()
+
+        for sid, name, url, owner, cred in (
+            ("pub_news", "Public AI News", "https://news.example.test/rss", "", False),
+            ("user_rss_clean01", "My Clean Blog", "https://cleanblog.example.test/feed.xml", "user", False),
+            (
+                "user_rss_secret99",
+                "https://secret.example.test/feed?token=super_secret_key_999",
+                "https://secret.example.test/feed?token=super_secret_key_999",
+                "user",
+                True,
+            ),
+            ("pub_hidden", "Hidden Source", "https://hidden.example.test/rss", "", False),
+        ):
+            session.add(SourceConfigRecord(
+                source_id=sid,
+                name=name,
+                source_type="rss",
+                url=url,
+                fetcher_id="generic_rss",
+                owner_username=owner,
+                is_active=True,
+                params_json=json.dumps({"credentialed_private": cred}),
+                created_at=now_iso,
+                updated_at=now_iso,
+            ))
+        source_visibility.set_source_hidden(session, "pub_hidden", True)
+
+        for sid in ("user_rss_clean01", "user_rss_secret99", "pub_hidden"):
+            session.add(ReaderSubscriptionRecord(
+                owner_username="user",
+                name=f"Sub {sid}",
+                description="",
+                filters_json=json.dumps({"source_id": sid}),
+                delivery_policy_json="{}",
+                token_hash=f"hash_{sid}",
+                token_preview=f"dsub_...{sid[-4:]}",
+                is_active=True,
+                created_at=now_iso,
+                updated_at=now_iso,
+            ))
+
+        tag_agent = CmsTagRecord(
+            code="topic.agent",
+            name_zh="智能体",
+            name_en="AI Agent",
+            normalized_name="ai_agent",
+            kind="topic",
+            status="active",
+            activation_mode="manual",
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+        session.add(tag_agent)
+        session.flush()
+        session.add(UserInterestTagRecord(
+            owner_username="user",
+            tag_id=tag_agent.id,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        cond = custom_interests.save_condition(
+            session,
+            "user",
+            custom_interests.ConditionInput(
+                name="端侧推理优化",
+                description="关注端侧量化与推理引擎",
+                condition=custom_interests.ConditionAST(all_of=[{"any_of": ["edge", "端侧"]}]),
+            ),
+        )
+        session.add(AppSettingRecord(key="personal_digest_enabled", value="true"))
+        session.commit()
+        cond_id = int(cond.id)
+        cond_rev = int(cond.revision)
+
+    mcp = build_mcp_app(
+        sink,
+        subscription_resolver=app_module.resolve_subscription_sources_by_token,
+        subscribed_resolver=app_module.resolve_explicit_subscribed_sources_by_token,
+        usage_identity=app_module.resolve_mcp_identity,
+        usage_recorder=app_module.record_mcp_usage,
+    )
+
+    # dsub_ 必须拒绝
+    denied = _tool_json(run(mcp.call_tool("get_my_preferences", {"subscription_token": dsub_token})))
+    assert "dfeed_" in denied["error"]
+
+    # get_my_preferences：返回公开源 + 普通自定源，绝不包含隐藏源与含凭证源，且不泄露任何 URL
+    prefs = _tool_json(run(mcp.call_tool("get_my_preferences", {"subscription_token": feed_token})))
+    assert prefs["status"] == "success"
+    assert prefs["username"] == "user"
+    assert prefs["is_admin_full_archive"] is False
+    sub_sids = [s["source_id"] for s in prefs["subscribed_sources"]]
+    assert set(sub_sids) == {"pub_news", "user_rss_clean01"}
+    assert all("url" not in s and "super_secret_key_999" not in json.dumps(s) for s in prefs["subscribed_sources"])
+    assert [t["code"] for t in prefs["interest_tags"]] == ["topic.agent"]
+    assert [c["name"] for c in prefs["custom_interests"]] == ["端侧推理优化"]
+    assert prefs["personal_brief"]["today_status"] == "not_started"
+
+    # get_personal_brief 今日未生成时 100% 纯只读：返回 not_started，绝不落新 PersonalDigestEditionRecord 行，绝不调标题翻译
+    monkeypatch.setattr(
+        personal_briefs_router.digest_titles,
+        "localize_edition_titles",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("read-only MCP tool must never call localize_edition_titles")),
+    )
+    not_started = _tool_json(run(mcp.call_tool("get_personal_brief", {"subscription_token": feed_token})))
+    assert not_started["status"] == "not_started"
+    assert not_started["edition"] is None
+    assert "query_interest_matches" in not_started["fallback_hint"]
+    with Session(sink.engine) as session:
+        assert session.exec(sql_select(PersonalDigestEditionRecord)).all() == []
+
+    # 参数校验前置：紧凑日期 '20261210'、非法 section 与 NUL 报错且不增加调用计数
+    assert delivery_metering.flush()
+    with Session(sink.engine) as session:
+        calls_before = sum(
+            r.calls for r in session.exec(
+                sql_select(TokenDeliveryUsageRecord).where(TokenDeliveryUsageRecord.channel == "mcp:get_personal_brief")
+            ).all()
+        )
+    assert "error" in _tool_json(run(mcp.call_tool("get_personal_brief", {"report_date": "20261210", "subscription_token": feed_token})))
+    assert "error" in _tool_json(run(mcp.call_tool("get_personal_brief", {"section": "不存在的分区", "subscription_token": feed_token})))
+    assert "error" in _tool_json(run(mcp.call_tool("get_personal_brief", {"section": "重大\x00事件", "subscription_token": feed_token})))
+    assert delivery_metering.flush()
+    with Session(sink.engine) as session:
+        calls_after = sum(
+            r.calls for r in session.exec(
+                sql_select(TokenDeliveryUsageRecord).where(TokenDeliveryUsageRecord.channel == "mcp:get_personal_brief")
+            ).all()
+        )
+    assert calls_after == calls_before
+
+    # 种子化昨天 ready 版面（含 1 条公开重大事件、1 条普通自定源论文、1 条含凭证私有源条目 + 关联来源与自定义兴趣回执）
+    with Session(sink.engine) as session:
+        for aid, sid, title in (
+            ("br_pub_1", "pub_news", "Major Model Launch"),
+            ("br_clean_2", "user_rss_clean01", "Edge Inference Paper"),
+            ("br_secret_3", "user_rss_secret99", "Private Signed Feed Leak"),
+        ):
+            session.add(ArticleRecord(
+                id=aid,
+                title=title,
+                source_id=sid,
+                content_type="rss_article",
+                source_url=f"https://example.test/{aid}",
+                publish_date=f"{yesterday}T08:00:00+08:00",
+                fetched_date=now_iso,
+                has_content=True,
+                content=f"Body of {title} covering edge inference.",
+                extensions_json="{}",
+            ))
+            session.flush()
+            session.add(ArticleAnalysisRecord(
+                article_id=aid,
+                status="succeeded",
+                quality_score=8.5,
+                summary=f"{title} 摘要",
+                analyzed_at=now_iso,
+                created_at=now_iso,
+                updated_at=now_iso,
+            ))
+        session.add(SourceStateRecord(
+            source_id="pub_news",
+            fetcher_id="generic_rss",
+            status="healthy",
+            last_completed_at=now_iso,
+            updated_at=now_iso,
+        ))
+        ed = PersonalDigestEditionRecord(
+            owner_username="user",
+            report_date=yesterday,
+            revision=1,
+            status="ready",
+            check_after=now_iso,
+            cutoff_at=now_iso,
+            generated_at=now_iso,
+            expected_source_ids_json=json.dumps(["pub_news", "user_rss_clean01", "user_rss_secret99"]),
+            due_source_ids_json=json.dumps(["pub_news", "user_rss_secret99"]),
+            interest_snapshot_json=json.dumps([
+                {"custom_interest_id": cond_id, "revision": cond_rev, "name": "端侧推理优化"},
+            ]),
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+        session.add(ed)
+        session.flush()
+
+        secret_art = session.get(ArticleRecord, "br_secret_3")
+        secret_fp, _, _ = custom_interests.evidence_snapshot(session, secret_art, binding_version=2)
+
+        session.add(PersonalDigestItemRecord(
+            edition_id=ed.id,
+            article_id="br_pub_1",
+            position=0,
+            section="重大事件",
+            selection_lane="breaking",
+            quality_score_snapshot=9.2,
+            matched_interest_codes_json="[]",
+            selection_reason="corroborated",
+            ranking_features_json=json.dumps({"breaking": {"basis": "corroborated", "source_count": 3}}),
+            snapshot_json=json.dumps({
+                "article_id": "br_pub_1",
+                "title": "Major Model Launch",
+                "source_id": "pub_news",
+                "source_name": "Public AI News",
+                "source_url": "https://example.test/br_pub_1",
+                "summary": "重大发布摘要",
+                "related_sources": [
+                    {"source_id": "user_rss_clean01", "source_name": "My Clean Blog", "url": "https://example.test/c"},
+                    {"source_id": "user_rss_secret99", "source_name": "https://secret.example.test/feed?token=super_secret_key_999", "url": "https://example.test/s"},
+                ],
+            }, ensure_ascii=False),
+            created_at=now_iso,
+        ))
+        session.add(PersonalDigestItemRecord(
+            edition_id=ed.id,
+            article_id="br_clean_2",
+            position=1,
+            section="学术论文",
+            selection_lane="read",
+            quality_score_snapshot=8.4,
+            matched_interest_codes_json=json.dumps(["topic.agent"]),
+            selection_reason="content_value",
+            ranking_features_json="{}",
+            snapshot_json=json.dumps({
+                "article_id": "br_clean_2",
+                "title": "Edge Inference Paper",
+                "source_id": "user_rss_clean01",
+                "source_name": "My Clean Blog",
+                "source_url": "https://example.test/br_clean_2",
+                "summary": "端侧论文摘要",
+            }, ensure_ascii=False),
+            created_at=now_iso,
+        ))
+        session.add(PersonalDigestItemRecord(
+            edition_id=ed.id,
+            article_id="br_secret_3",
+            position=2,
+            section="行业资讯",
+            selection_lane="interest",
+            quality_score_snapshot=8.0,
+            matched_interest_codes_json="[]",
+            selection_reason="interest_match",
+            ranking_features_json=json.dumps({
+                "custom_interest_refs": [{"kind": "custom", "id": str(cond_id)}],
+                "custom_interest_evidence": {
+                    str(cond_id): {
+                        "method": "semantic",
+                        "evidence_binding_version": 2,
+                        "fingerprint": secret_fp,
+                        "evidence": [{"kind": "text", "quote": "Body of Private Signed Feed Leak covering edge inference."}],
+                    }
+                },
+            }),
+            snapshot_json=json.dumps({
+                "article_id": "br_secret_3",
+                "title": "Private Signed Feed Leak",
+                "source_id": "user_rss_secret99",
+                "source_name": "Secret",
+                "source_url": "https://example.test/br_secret_3",
+                "summary": "绝不可外流",
+            }, ensure_ascii=False),
+            created_at=now_iso,
+        ))
+        session.commit()
+
+    brief_full = _tool_json(run(mcp.call_tool("get_personal_brief", {
+        "report_date": yesterday,
+        "subscription_token": feed_token,
+    })))
+    assert brief_full["status"] == "ready"
+    assert brief_full["count"] == 2
+    dumped = json.dumps(brief_full, ensure_ascii=False)
+    assert "user_rss_secret99" not in dumped
+    assert "super_secret_key_999" not in dumped
+    assert "Private Signed Feed Leak" not in dumped
+    assert [it["article_id"] for it in brief_full["edition"]["items"]] == ["br_pub_1", "br_clean_2"]
+    # related_sources 中含凭证源已剥离，普通源保留
+    rel_sids = [r["source_id"] for r in brief_full["edition"]["items"][0]["snapshot"]["related_sources"]]
+    assert rel_sids == ["user_rss_clean01"]
+    # custom_interest_summary 已按剥离后的可见条目重算，不泄露被剥离私有条目的命中计数
+    custom_sum = brief_full["edition"]["custom_interest_summary"]
+    assert custom_sum[0]["matched_item_count"] == 0 and custom_sum[0]["selected_item_count"] == 0
+
+    # 按中文板块名与按通道名过滤均生效
+    only_breaking = _tool_json(run(mcp.call_tool("get_personal_brief", {
+        "report_date": yesterday,
+        "section": "重大事件",
+        "subscription_token": feed_token,
+    })))
+    assert [it["article_id"] for it in only_breaking["edition"]["items"]] == ["br_pub_1"]
+
+    only_read_lane = _tool_json(run(mcp.call_tool("get_personal_brief", {
+        "report_date": yesterday,
+        "section": "read",
+        "subscription_token": feed_token,
+    })))
+    assert [it["article_id"] for it in only_read_lane["edition"]["items"]] == ["br_clean_2"]
+
+
+def test_query_interest_matches_cross_source_custom_and_acl(monkeypatch, tmp_path):
+    """验证 query_interest_matches：
+    1. 跨未订阅公开源召回 relevance >= 0.8 的兴趣标签命中，排除 relevance < 0.8 弱相关、隐藏源、系统源、他人 user_rss_ 与含凭证源；
+    2. 合并当前有效的自定义语义兴趣命中（附 safe_evidence）；
+    3. 显式传入 tag_codes（支持别名）时仅检索目标标签，不混入自定义兴趣，并提示 unmatched_tag_codes；
+    4. 无任何兴趣配置时返回 status='empty_interests'。"""
+    import datetime as dt
+    import json
+    from config import LLMConfig
+    from llm.article_analysis_prompt import CONTENT_VALUE_SCORING_VERSION
+    from models.custom_interests import InterestArticleMatchRecord
+    from models.db import (
+        AppSettingRecord,
+        ArticleAnalysisRecord,
+        ArticleRecord,
+        ArticleTagAssignmentRecord,
+        CmsTagAliasRecord,
+        CmsTagRecord,
+        ReaderSubscriptionRecord,
+        SourceConfigRecord,
+        UserInterestTagRecord,
+        UserRecord,
+    )
+    from services import custom_interests, interest_governance_llm, source_visibility
+    from services.article_time import SHANGHAI
+    from mcp_server import build_mcp_app
+
+    monkeypatch.setattr(
+        interest_governance_llm,
+        "resolve_llm_config",
+        lambda _: LLMConfig(base_url="https://example.test/v1", api_key="fixture", model="aux"),
+    )
+
+    app_module = __import__("api.app", fromlist=["app"])
+    sink = DatabaseStorage(db_url=f"sqlite:///{tmp_path / 'wave2_interests.db'}")
+    monkeypatch.setattr(app_module, "db_sink", sink)
+    set_test_auth_accounts(monkeypatch, app_module)
+
+    now_sh = dt.datetime.now(SHANGHAI)
+    now_iso = now_sh.isoformat()
+    recent_pub = (now_sh - dt.timedelta(days=1)).isoformat()
+    old_pub = (now_sh - dt.timedelta(days=20)).isoformat()
+
+    with TestClient(app_module.app) as client:
+        login_test_user(client)
+        feed_token = client.post("/api/reader/feed-token/rotate").json()["token"]
+        login_test_admin(client)
+        admin_feed_token = client.post("/api/reader/feed-token/rotate").json()["token"]
+
+    mcp = build_mcp_app(
+        sink,
+        subscription_resolver=app_module.resolve_subscription_sources_by_token,
+        subscribed_resolver=app_module.resolve_explicit_subscribed_sources_by_token,
+        usage_identity=app_module.resolve_mcp_identity,
+        usage_recorder=app_module.record_mcp_usage,
+    )
+
+    # admin 尚未设置任何兴趣 -> empty_interests
+    empty_res = _tool_json(run(mcp.call_tool("query_interest_matches", {"subscription_token": admin_feed_token})))
+    assert empty_res["status"] == "empty_interests"
+    assert empty_res["count"] == 0
+
+    with Session(sink.engine) as session:
+        user_row = session.get(UserRecord, "user")
+        user_row.ai_beta_enabled = True
+        session.add(user_row)
+        session.add(AppSettingRecord(key="ai_beta_global_enabled", value="true"))
+
+        # 清空 user 的全部订阅：验证即使零订阅，query_interest_matches 仍能跨全站公开可见源命中兴趣！
+        for sub in session.exec(
+            __import__("sqlmodel").select(ReaderSubscriptionRecord).where(ReaderSubscriptionRecord.owner_username == "user")
+        ).all():
+            session.delete(sub)
+
+        session.add(SourceConfigRecord(
+            source_id="src_hidden_int",
+            name="Hidden",
+            source_type="rss",
+            url="https://hidden.example.test/rss",
+            fetcher_id="generic_rss",
+            is_active=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        source_visibility.set_source_hidden(session, "src_hidden_int", True)
+
+        session.add(SourceConfigRecord(
+            source_id="user_rss_other77",
+            name="Other Private",
+            source_type="rss",
+            url="https://other.example.test/rss",
+            fetcher_id="generic_rss",
+            owner_username="admin",
+            is_active=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.add(SourceConfigRecord(
+            source_id="user_rss_cred77",
+            name="Cred Private",
+            source_type="rss",
+            url="https://cred.example.test/rss?api_key=secret777",
+            fetcher_id="generic_rss",
+            owner_username="user",
+            is_active=True,
+            params_json=json.dumps({"credentialed_private": True}),
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.add(ReaderSubscriptionRecord(
+            owner_username="user",
+            name="Sub Cred",
+            description="",
+            filters_json=json.dumps({"source_id": "user_rss_cred77"}),
+            delivery_policy_json="{}",
+            token_hash="hash_cred77",
+            token_preview="dsub_...77",
+            is_active=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+
+        tag_embodied = CmsTagRecord(
+            code="topic.embodied_ai",
+            name_zh="具身智能",
+            name_en="Embodied AI",
+            normalized_name="embodied_ai",
+            kind="topic",
+            status="active",
+            activation_mode="manual",
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+        tag_rl = CmsTagRecord(
+            code="topic.rl",
+            name_zh="强化学习",
+            name_en="Reinforcement Learning",
+            normalized_name="reinforcement_learning",
+            kind="topic",
+            status="active",
+            activation_mode="manual",
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+        session.add(tag_embodied)
+        session.add(tag_rl)
+        session.flush()
+        session.add(CmsTagAliasRecord(
+            tag_id=tag_rl.id,
+            kind="topic",
+            alias="RLHF",
+            normalized_alias="rlhf",
+            alias_type="abbreviation",
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.add(UserInterestTagRecord(
+            owner_username="user",
+            tag_id=tag_embodied.id,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+
+        cond = custom_interests.save_condition(
+            session,
+            "user",
+            custom_interests.ConditionInput(
+                name="形式化验证",
+                condition=custom_interests.ConditionAST(all_of=[{"any_of": ["Lean4", "formal verification"]}]),
+            ),
+        )
+
+        articles_spec = [
+            ("unsub_core", "pub_unsub_robotics", recent_pub, "Humanoid VLA Breakthrough", "Embodied robot policy body.", 8.6, tag_embodied.id, 0.92),
+            ("unsub_weak", "pub_unsub_robotics", recent_pub, "Tangential Mention", "Minor robot mention.", 9.0, tag_embodied.id, 0.45),
+            ("unsub_old", "pub_unsub_robotics", old_pub, "Old Robotics Paper", "Twenty days ago.", 9.1, tag_embodied.id, 0.95),
+            ("hidden_hit", "src_hidden_int", recent_pub, "Hidden Robotics", "Hidden body.", 9.5, tag_embodied.id, 0.95),
+            ("other_priv_hit", "user_rss_other77", recent_pub, "Admin Private RSS", "Private body.", 9.5, tag_embodied.id, 0.95),
+            ("cred_priv_hit", "user_rss_cred77", recent_pub, "Cred Private RSS", "Signed URL body.", 9.5, tag_embodied.id, 0.95),
+            ("sys_brief_hit", "dorami_daily_brief", recent_pub, "System Daily Brief", "System source body.", 9.5, tag_embodied.id, 0.95),
+            ("custom_sem_hit", "pub_math_blog", recent_pub, "Automated Theorem Proving", "Lean4 formal verification is the core contribution.", 9.1, None, None),
+            ("explicit_rl_hit", "pub_rl_lab", recent_pub, "GRPO Policy Optimization", "Deep RLHF scaling insights.", 8.2, tag_rl.id, 0.88),
+        ]
+        for aid, sid, pub_dt, title, body, score, tid, rel in articles_spec:
+            art = ArticleRecord(
+                id=aid,
+                title=title,
+                source_id=sid,
+                content_type="rss_article",
+                source_url=f"https://example.test/{aid}",
+                publish_date=pub_dt,
+                fetched_date=now_iso,
+                has_content=True,
+                content=body,
+                extensions_json="{}",
+            )
+            session.add(art)
+            session.flush()
+            session.add(ArticleAnalysisRecord(
+                article_id=aid,
+                status="succeeded",
+                tagging_status="succeeded",
+                quality_score=score,
+                content_value=score,
+                content_value_version=CONTENT_VALUE_SCORING_VERSION,
+                content_genre="research_paper",
+                summary=f"{title} AI 摘要",
+                analyzed_at=now_iso,
+                created_at=now_iso,
+                updated_at=now_iso,
+            ))
+            if tid is not None and rel is not None:
+                session.add(ArticleTagAssignmentRecord(
+                    article_id=aid,
+                    tag_id=tid,
+                    tag_kind="topic",
+                    relevance=rel,
+                    is_primary=True,
+                    assignment_source="llm",
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                ))
+        session.flush()
+
+        sem_article = session.get(ArticleRecord, "custom_sem_hit")
+        policy = interest_governance_llm.current_verifier_policy(session)
+        fp, _, _ = custom_interests.evidence_snapshot(session, sem_article, binding_version=2)
+        session.add(InterestArticleMatchRecord(
+            owner_username="user",
+            condition_id=cond.id,
+            condition_revision=cond.revision,
+            article_id="custom_sem_hit",
+            fingerprint=fp,
+            matcher_version=custom_interests.MATCHER_VERSION,
+            outcome="core",
+            evidence_json=json.dumps({
+                "method": "semantic",
+                "scope": "main",
+                "verifier_policy": policy,
+                "evidence_binding_version": 2,
+                "evidence": [{"kind": "text", "quote": "Lean4 formal verification is the core contribution."}],
+            }),
+            updated_at=now_iso,
+        ))
+        session.commit()
+
+    # 默认查询：跨未订阅公开源返回 unsub_core（标签 >=0.8）+ custom_sem_hit（自定义语义兴趣），按 score 排序
+    res = _tool_json(run(mcp.call_tool("query_interest_matches", {
+        "days": 7,
+        "sort_by": "score",
+        "subscription_token": feed_token,
+    })))
+    assert res["status"] == "success"
+    assert [it["id"] for it in res["items"]] == ["custom_sem_hit", "unsub_core"]
+    assert res["items"][0]["matched_interests"][0]["kind"] == "custom"
+    assert res["items"][0]["matched_interests"][0]["evidence"]["quotes"][0]["text"] == (
+        "Lean4 formal verification is the core contribution."
+    )
+    assert res["items"][1]["matched_interests"][0]["code"] == "topic.embodied_ai"
+
+    # include_custom=False：仅返回规范兴趣标签命中
+    only_tag = _tool_json(run(mcp.call_tool("query_interest_matches", {
+        "include_custom": False,
+        "subscription_token": feed_token,
+    })))
+    assert [it["id"] for it in only_tag["items"]] == ["unsub_core"]
+
+    # 显式传入 tag_codes（按别名 'RLHF' + 未知标签）：命中 explicit_rl_hit，不混入自定义兴趣，且报告 unmatched_tag_codes
+    explicit_res = _tool_json(run(mcp.call_tool("query_interest_matches", {
+        "tag_codes": ["RLHF", "unknown.nonexistent"],
+        "subscription_token": feed_token,
+    })))
+    assert [it["id"] for it in explicit_res["items"]] == ["explicit_rl_hit"]
+    assert explicit_res["unmatched_tag_codes"] == ["unknown.nonexistent"]
+
+
+def test_get_curated_digest_search_podcast_transcripts_and_list_favorites(monkeypatch, tmp_path):
+    """验证 get_curated_digest、search_podcast_transcripts 与 list_favorites：
+    1. get_curated_digest 支持 daily_brief 与 trending_picks（最新期、YYYY-Www、日期反查所在周），隐藏系统源返回 not_found；
+    2. search_podcast_transcripts 仅检索已发布的 publisher_transcript / normalized_transcript（撤回或未发布绝不透出），
+       单集最多返回 3 段 <= 800 字精确片段窗口 + AI 速读，支持 16 词组并集、未订阅公开源提示及无归属 dsub_ 隔离全部 user_rss_；
+    3. list_favorites 按收藏时间倒序，无条件排除隐藏源（含管理员 dfeed_）、未授权 user_rss_ 与含凭证源，支持 shape / source_id / 短词 search / 分页。"""
+    import datetime as dt
+    import hashlib
+    import json
+    from models.db import (
+        ArticleAnalysisRecord,
+        ArticleRecord,
+        PodcastTextArtifactRecord,
+        PodcastTextPublicationRecord,
+        ReaderFavoriteRecord,
+        ReaderSubscriptionRecord,
+        SourceConfigRecord,
+    )
+    from services import source_visibility, trending_picks
+    from services.article_time import SHANGHAI
+    from mcp_server import build_mcp_app
+
+    app_module = __import__("api.app", fromlist=["app"])
+    sink = DatabaseStorage(db_url=f"sqlite:///{tmp_path / 'wave2_pod_fav.db'}")
+    monkeypatch.setattr(app_module, "db_sink", sink)
+    set_test_auth_accounts(monkeypatch, app_module)
+
+    now_sh = dt.datetime.now(SHANGHAI)
+    today = now_sh.date().isoformat()
+    yesterday = (now_sh.date() - dt.timedelta(days=1)).isoformat()
+    now_iso = now_sh.isoformat()
+    week_id, monday_iso, _ = trending_picks.week_bounds_of(today)
+
+    with TestClient(app_module.app) as client:
+        login_test_user(client)
+        user_feed_token = client.post("/api/reader/feed-token/rotate").json()["token"]
+        login_test_admin(client)
+        admin_feed_token = client.post("/api/reader/feed-token/rotate").json()["token"]
+
+    with Session(sink.engine) as session:
+        # 1) Curated digests: daily_brief + trending_picks
+        session.add(ArticleRecord(
+            id=f"daily_brief_{today}",
+            title=f"哆啦美 AI 资讯日报 · {today}",
+            source_id="dorami_daily_brief",
+            content_type="daily_brief",
+            source_url="",
+            publish_date=today,
+            fetched_date=now_iso,
+            has_content=True,
+            content="# 今日公共日报正文\n- 重点一",
+            extensions_json=json.dumps({"items_count": 12}),
+        ))
+        session.add(ArticleRecord(
+            id=f"trending_picks_{week_id}",
+            title="端侧推理与多模态代理升温",
+            source_id="dorami_trending_picks",
+            content_type="trending_picks",
+            source_url="",
+            publish_date=monday_iso,
+            fetched_date=now_iso,
+            has_content=True,
+            content="# GitHub 本周精选\n#### 1. org/repo",
+            extensions_json=json.dumps({"picks_count": 6, "repo_count": 25}),
+        ))
+
+        # 2) Podcast sources & transcripts
+        for sid, name, owner, cred in (
+            ("pod_latent", "Latent Space Podcast", "", False),
+            ("pod_unsub_pub", "Unsubscribed Public Podcast", "", False),
+            ("user_rss_pod_mine", "My Indie Podcast", "user", False),
+            ("user_rss_pod_cred", "Signed Private Podcast", "user", True),
+        ):
+            session.add(SourceConfigRecord(
+                source_id=sid,
+                name=name,
+                source_type="podcast",
+                url=f"https://example.test/{sid}.xml",
+                fetcher_id="generic_podcast_rss",
+                owner_username=owner,
+                is_active=True,
+                params_json=json.dumps({"credentialed_private": cred}),
+                created_at=now_iso,
+                updated_at=now_iso,
+            ))
+
+        for row in session.exec(
+            __import__("sqlmodel").select(ReaderSubscriptionRecord).where(ReaderSubscriptionRecord.owner_username == "user")
+        ).all():
+            session.delete(row)
+        session.flush()
+
+        for sid in ("pod_latent", "user_rss_pod_mine", "user_rss_pod_cred"):
+            session.add(ReaderSubscriptionRecord(
+                owner_username="user",
+                name=f"Sub {sid}",
+                description="",
+                filters_json=json.dumps({"source_id": sid}),
+                delivery_policy_json="{}",
+                token_hash=f"pod_hash_{sid}",
+                token_preview=f"dsub_...{sid[-4:]}",
+                is_active=True,
+                created_at=now_iso,
+                updated_at=now_iso,
+            ))
+        # 构造一枚无 owner_username 的历史全局 dsub_，即使 filters 写了 user_rss_pod_mine 也必须被拦截
+        from api.tokens import hash_subscription_token
+
+        ownerless_dsub = "dsub_legacy_ownerless_token"
+        session.add(ReaderSubscriptionRecord(
+            owner_username="",
+            name="Legacy Ownerless",
+            description="",
+            filters_json=json.dumps({"source_ids": "pod_latent,user_rss_pod_mine"}),
+            delivery_policy_json="{}",
+            token_hash=hash_subscription_token(ownerless_dsub),
+            token_preview="dsub_...less",
+            is_active=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+
+        long_transcript = "\n\n".join(
+            f"Paragraph {idx}: Deep discussion on reinforcement_learning_xyz and scaling laws section_{idx}. "
+            + (" Filler spoken context words." * 45)
+            for idx in range(8)
+        )
+        assert len(long_transcript) > 6000
+
+        def _seed_podcast_ep(ep_id: str, sid: str, text_body: str, *, pub_status: str = "published", kind: str = "publisher_transcript"):
+            session.add(ArticleRecord(
+                id=ep_id,
+                title=f"Episode {ep_id}",
+                source_id=sid,
+                content_type="podcast_episode",
+                source_url=f"https://example.test/{ep_id}",
+                publish_date=f"{today}T10:00:00Z",
+                fetched_date=now_iso,
+                has_content=True,
+                content="Show notes only.",
+                extensions_json="{}",
+            ))
+            session.flush()
+            session.add(ArticleAnalysisRecord(
+                article_id=ep_id,
+                status="succeeded",
+                quality_score=8.7,
+                analysis_basis="publisher_transcript",
+                summary=f"{ep_id} AI 速读",
+                analyzed_at=now_iso,
+                created_at=now_iso,
+                updated_at=now_iso,
+            ))
+            from services.podcast_normalized_transcripts import canonical_normalized_transcript
+
+            stored_text = (
+                canonical_normalized_transcript({
+                    "format_version": "dorami-normalized-transcript-v1",
+                    "language": "en",
+                    "audio_duration_ms": 10000,
+                    "text": text_body,
+                    "segments": [{
+                        "start_ms": 0,
+                        "end_ms": 5000,
+                        "channel": 0,
+                        "text": text_body,
+                        "words": [],
+                    }],
+                })
+                if kind == "normalized_transcript"
+                else text_body
+            )
+            chash = hashlib.sha256(stored_text.encode("utf-8")).hexdigest()
+            art_id = f"art_{ep_id}_{kind}"
+            session.add(PodcastTextArtifactRecord(
+                id=art_id,
+                episode_id=ep_id,
+                authority_id="remote_auth",
+                kind=kind,
+                version=1,
+                language="en",
+                inline_text=stored_text,
+                content_hash=chash,
+                created_at=now_iso,
+            ))
+            session.flush()
+            session.add(PodcastTextPublicationRecord(
+                identity=f"{ep_id}:{kind}",
+                episode_id=ep_id,
+                kind=kind,
+                authority_id="remote_auth",
+                artifact_id=art_id,
+                status=pub_status,
+                published_at=now_iso if pub_status == "published" else None,
+                unpublished_at=now_iso if pub_status == "unpublished" else None,
+                updated_at=now_iso,
+            ))
+            session.flush()
+
+        _seed_podcast_ep("ep_pub_1", "pod_latent", long_transcript, pub_status="published")
+        _seed_podcast_ep("ep_withdrawn", "pod_latent", "Withdrawn reinforcement_learning_xyz secret.", pub_status="unpublished")
+        _seed_podcast_ep("ep_unsub", "pod_unsub_pub", "Unsubscribed reinforcement_learning_xyz talk.", pub_status="published")
+        _seed_podcast_ep("ep_mine", "user_rss_pod_mine", "Indie reinforcement_learning_xyz and rare_term_16.", pub_status="published", kind="normalized_transcript")
+        _seed_podcast_ep("ep_cred", "user_rss_pod_cred", "Credentialed reinforcement_learning_xyz secret.", pub_status="published")
+
+        # 3) Favorites for user & admin (including a hidden source that even admin MCP must exclude!)
+        session.add(SourceConfigRecord(
+            source_id="src_fav_hidden",
+            name="Hidden Fav Source",
+            source_type="rss",
+            url="https://example.test/hfav.xml",
+            fetcher_id="generic_rss",
+            is_active=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        source_visibility.set_source_hidden(session, "src_fav_hidden", True)
+
+        session.add(ArticleRecord(
+            id="fav_art_rl",
+            title="RL Scaling Laws Guide",
+            source_id="pub_fav_blog",
+            content_type="rss_article",
+            source_url="https://example.test/fav_rl",
+            publish_date=today,
+            fetched_date=now_iso,
+            has_content=True,
+            content="Practical RL post-training tutorial.",
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="fav_social_1",
+            title="Tweet on MoE",
+            source_id="x_karpathy",
+            content_type="social_post",
+            source_url="https://x.com/test/1",
+            publish_date=yesterday,
+            fetched_date=now_iso,
+            has_content=True,
+            content="MoE routing insights.",
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="fav_hidden_1",
+            title="Hidden Favorite Article",
+            source_id="src_fav_hidden",
+            content_type="rss_article",
+            source_url="https://example.test/fav_hid",
+            publish_date=today,
+            fetched_date=now_iso,
+            has_content=True,
+            content="RL hidden content.",
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="fav_cred_1",
+            title="Credentialed Favorite",
+            source_id="user_rss_pod_cred",
+            content_type="podcast_episode",
+            source_url="https://example.test/fav_cred",
+            publish_date=today,
+            fetched_date=now_iso,
+            has_content=True,
+            content="RL secret.",
+            extensions_json="{}",
+        ))
+        session.flush()
+
+        for username in ("user", "admin"):
+            session.add(ReaderFavoriteRecord(owner_username=username, article_id="fav_social_1", created_at=f"{yesterday}T10:00:00"))
+            session.add(ReaderFavoriteRecord(owner_username=username, article_id="fav_art_rl", created_at=f"{today}T10:00:00"))
+            session.add(ReaderFavoriteRecord(owner_username=username, article_id="ep_pub_1", created_at=f"{today}T11:00:00"))
+            session.add(ReaderFavoriteRecord(owner_username=username, article_id="fav_hidden_1", created_at=f"{today}T12:00:00"))
+            session.add(ReaderFavoriteRecord(owner_username=username, article_id="fav_cred_1", created_at=f"{today}T13:00:00"))
+        session.commit()
+
+    mcp = build_mcp_app(
+        sink,
+        subscription_resolver=app_module.resolve_subscription_sources_by_token,
+        subscribed_resolver=app_module.resolve_explicit_subscribed_sources_by_token,
+        usage_identity=app_module.resolve_mcp_identity,
+        usage_recorder=app_module.record_mcp_usage,
+    )
+
+    # A. get_curated_digest
+    brief_digest = _tool_json(run(mcp.call_tool("get_curated_digest", {
+        "flow": "daily_brief",
+        "subscription_token": user_feed_token,
+    })))
+    assert brief_digest["status"] == "success"
+    assert brief_digest["edition"]["id"] == f"daily_brief_{today}"
+    assert "今日公共日报正文" in brief_digest["edition"]["content"]
+
+    picks_by_week = _tool_json(run(mcp.call_tool("get_curated_digest", {
+        "flow": "trending_picks",
+        "edition_key": week_id,
+        "subscription_token": user_feed_token,
+    })))
+    assert picks_by_week["status"] == "success"
+    assert picks_by_week["edition"]["id"] == f"trending_picks_{week_id}"
+
+    picks_by_date = _tool_json(run(mcp.call_tool("get_curated_digest", {
+        "flow": "trending_picks",
+        "edition_key": today,
+        "subscription_token": user_feed_token,
+    })))
+    assert picks_by_date["status"] == "success"
+    assert picks_by_date["edition"]["id"] == f"trending_picks_{week_id}"
+
+    # 隐藏系统源后返回 not_found
+    with Session(sink.engine) as session:
+        source_visibility.set_source_hidden(session, "dorami_trending_picks", True)
+        session.commit()
+    hidden_picks = _tool_json(run(mcp.call_tool("get_curated_digest", {
+        "flow": "trending_picks",
+        "subscription_token": user_feed_token,
+    })))
+    assert hidden_picks["status"] == "not_found" and hidden_picks["edition"] is None
+
+    # B. search_podcast_transcripts
+    pod_hits = _tool_list(run(mcp.call_tool("search_podcast_transcripts", {
+        "query": "reinforcement_learning_xyz",
+        "subscription_token": user_feed_token,
+    })))
+    hit_ids = [h["id"] for h in pod_hits]
+    assert set(hit_ids) == {"ep_pub_1", "ep_mine"}
+    assert "ep_withdrawn" not in hit_ids and "ep_cred" not in hit_ids
+    ep1 = next(h for h in pod_hits if h["id"] == "ep_pub_1")
+    assert ep1["ai_summary"] == "ep_pub_1 AI 速读"
+    assert 1 <= len(ep1["snippets"]) <= 3
+    assert all(len(s["text"]) <= 800 for s in ep1["snippets"])
+
+    # 16 个词组中第 16 个词组（超过 podcast_qa._search_chunks 单批 12 上限）同样必须被召回
+    sixteen_pod_queries = [f"nonexistent_pod_kw_{i}" for i in range(15)] + ["rare_term_16"]
+    pod_16 = _tool_list(run(mcp.call_tool("search_podcast_transcripts", {
+        "queries": sixteen_pod_queries,
+        "subscription_token": user_feed_token,
+    })))
+    assert [h["id"] for h in pod_16] == ["ep_mine"]
+
+    # 未订阅的公开播客源返回 source_not_subscribed 提示
+    unsub_hint = _tool_list(run(mcp.call_tool("search_podcast_transcripts", {
+        "query": "reinforcement_learning_xyz",
+        "source_id": "pod_unsub_pub",
+        "subscription_token": user_feed_token,
+    })))
+    assert unsub_hint[0]["error_code"] == "source_not_subscribed"
+
+    # 无归属旧 dsub_ 必须剥离所有 user_rss_* 私有源（即使 filters 里写了 user_rss_pod_mine）
+    ownerless_hits = _tool_list(run(mcp.call_tool("search_podcast_transcripts", {
+        "query": "reinforcement_learning_xyz",
+        "subscription_token": ownerless_dsub,
+    })))
+    assert [h["id"] for h in ownerless_hits] == ["ep_pub_1"]
+
+    # C. list_favorites：管理员与普通用户均无条件排除隐藏源与含凭证源，按收藏时间倒序
+    for tok in (user_feed_token, admin_feed_token):
+        fav_all = _tool_json(run(mcp.call_tool("list_favorites", {"subscription_token": tok})))
+        assert fav_all["status"] == "success"
+        assert fav_all["total"] == 3
+        assert [it["id"] for it in fav_all["items"]] == ["ep_pub_1", "fav_art_rl", "fav_social_1"]
+
+    fav_pod = _tool_json(run(mcp.call_tool("list_favorites", {
+        "shape": "podcast",
+        "subscription_token": user_feed_token,
+    })))
+    assert [it["id"] for it in fav_pod["items"]] == ["ep_pub_1"]
+
+    fav_short_search = _tool_json(run(mcp.call_tool("list_favorites", {
+        "search": "RL",
+        "subscription_token": user_feed_token,
+    })))
+    assert [it["id"] for it in fav_short_search["items"]] == ["fav_art_rl"]
+
+    fav_page1 = _tool_json(run(mcp.call_tool("list_favorites", {
+        "limit": 2,
+        "skip": 0,
+        "subscription_token": user_feed_token,
+    })))
+    assert fav_page1["count"] == 2 and fav_page1["next_skip"] == 2
+
+
+def test_public_skill_download_unauthenticated_and_runtime_role_gating(monkeypatch, tmp_path):
+    """公开技能包下载端点 /api/public/skill/daily-brief：
+    1. 免 Cookie 直连下载（role=all 与 role=reader 均 200，游客会话同样放行）；
+    2. role=collector 拆分部署下按 reader surface 拦截返回 403；
+    3. 压缩包内 SKILL.md 注入真实 {BASE_URL}、写作规范以及 MCP 2.0 免索要令牌指引。"""
+    import io
+    import zipfile
+    from dataclasses import replace
+    from config import RuntimeConfig
+
+    app_module = __import__("api.app", fromlist=["app"])
+    sink = DatabaseStorage(db_url=f"sqlite:///{tmp_path / 'wave2_pub_skill.db'}")
+    monkeypatch.setattr(app_module, "db_sink", sink)
+
+    for role, expected_code in (("all", 200), ("reader", 200), ("collector", 403)):
+        monkeypatch.setattr(
+            app_module, "settings", replace(app_module.settings, runtime=RuntimeConfig(role=role))
+        )
+        with TestClient(app_module.app) as client:
+            resp = client.get("/api/public/skill/daily-brief")
+            assert resp.status_code == expected_code, f"role={role} got {resp.status_code}"
+            if expected_code == 200:
+                with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                    skill_md = zf.read("dorami-daily-brief/SKILL.md").decode("utf-8")
+                assert "NEVER ask the user for a plaintext token upfront" in skill_md
+                assert "get_my_preferences" in skill_md
+                assert "query_interest_matches" in skill_md
+                assert "search_podcast_transcripts" in skill_md
+                assert "Shared daily brief generation style" in skill_md
+                assert "{BASE_URL}" not in skill_md
+                assert "{DAILY_BRIEF_STYLE_GUIDE}" not in skill_md
+
 
 
