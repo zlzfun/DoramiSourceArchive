@@ -4442,7 +4442,7 @@ def test_wave2_codex_r2_focused_regressions(monkeypatch, tmp_path):
         admin_feed_token = client.post("/api/reader/feed-token/rotate").json()["token"]
 
     ownerless_tok = "dsub_r2_ownerless_mixed"
-    url_feed = "https://privpath.example.test/feeds/secret-token-free/rss.xml?channel=vip77"
+    url_feed = "https://privpath.example.test/feeds(v2)/secret-token-free)/rss.xml?channel=vip77&topic=design"
 
     with Session(sink.engine) as session:
         u = session.get(UserRecord, "user")
@@ -4539,14 +4539,14 @@ def test_wave2_codex_r2_focused_regressions(monkeypatch, tmp_path):
         # 公开文章 + 用户私有自定源文章 + 隐藏源文章
         session.add(ArticleRecord(
             id="art_pub_r2",
-            title="Public Paper R2",
+            title="Public AI Paper R2",
             source_id="pub_open_r2",
             content_type="arxiv",
             source_url="https://arxiv.org/abs/2612.11111",
             publish_date=recent_iso,
             fetched_date=now_iso,
             has_content=True,
-            content="Public open research content.",
+            content="Public open AI research content.",
             extensions_json="{}",
         ))
         session.add(ArticleRecord(
@@ -4765,7 +4765,9 @@ def test_wave2_codex_r2_focused_regressions(monkeypatch, tmp_path):
             created_at=now_iso,
         ))
 
-        # F9: 70 篇冷索引播客原稿（不调 _ensure_indexes），唯一命中排在 fetched_date 最早 / id 最小的第 70 篇
+        # F9: 先播种 2 篇已建热索引的播客原稿，再播种 70 篇冷索引播客原稿（不调 _ensure_indexes），验证多词组冷热轮询不发生下标错位
+        from services import podcast_qa
+
         session.add(SourceConfigRecord(
             source_id="pod_cold_70",
             name="Cold 70 Podcast",
@@ -4776,6 +4778,50 @@ def test_wave2_codex_r2_focused_regressions(monkeypatch, tmp_path):
             created_at=now_iso,
             updated_at=now_iso,
         ))
+        for h_idx in range(2):
+            hep_id = f"hot_ep_{h_idx:03d}"
+            hf_dt = (now_sh - dt.timedelta(minutes=2 - h_idx)).isoformat()
+            htext = f"Indexed podcast transcript with hot_indexed_token_r3 part {h_idx}."
+            hhash = hashlib.sha256(htext.encode("utf-8")).hexdigest()
+            session.add(ArticleRecord(
+                id=hep_id,
+                title=f"Hot Ep {h_idx}",
+                source_id="pod_cold_70",
+                content_type="podcast_episode",
+                source_url=f"https://pod70.example.test/{hep_id}",
+                publish_date=f"{today}T09:00:00Z",
+                fetched_date=hf_dt,
+                has_content=True,
+                content="Hot show notes",
+                extensions_json="{}",
+            ))
+            session.flush()
+            hart_id = f"art_{hep_id}"
+            session.add(PodcastTextArtifactRecord(
+                id=hart_id,
+                episode_id=hep_id,
+                authority_id="auth_r2",
+                kind="publisher_transcript",
+                version=1,
+                language="en",
+                inline_text=htext,
+                content_hash=hhash,
+                created_at=hf_dt,
+            ))
+            session.flush()
+            session.add(PodcastTextPublicationRecord(
+                identity=f"{hep_id}:publisher_transcript",
+                episode_id=hep_id,
+                kind="publisher_transcript",
+                authority_id="auth_r2",
+                artifact_id=hart_id,
+                status="published",
+                published_at=hf_dt,
+                updated_at=hf_dt,
+            ))
+        session.commit()
+        podcast_qa._ensure_indexes(sink.engine, source_ids=["pod_cold_70"])
+
         for idx in range(70):
             ep_id = f"cold_ep_{idx:03d}"
             f_dt = (now_sh - dt.timedelta(minutes=75 - idx)).isoformat()
@@ -4902,6 +4948,9 @@ def test_wave2_codex_r2_focused_regressions(monkeypatch, tmp_path):
     assert "3 家来源同时报道" not in pb_dump
     assert "secret-token-free" not in pb_dump
     assert "channel=vip77" not in pb_dump
+    assert "topic=design" not in pb_dump
+    assert ")/rss.xml" not in pb_dump
+    assert "feeds(v2)" not in pb_dump
 
     pb_sec = _tool_json(run(mcp.call_tool("get_personal_brief", {
         "report_date": yesterday,
@@ -4911,7 +4960,7 @@ def test_wave2_codex_r2_focused_regressions(monkeypatch, tmp_path):
     assert len(pb_sec["edition"]["items"]) == 1
     assert pb_sec["edition"]["items"][0]["position"] == 0
 
-    # 4) F9: 70 篇同日冷原稿中排第 70 的目标仍被完整召回
+    # 4) F9: 70 篇同日冷原稿中排第 70 的目标仍被完整召回；双词组（首词 2 篇热稿 + 次词仅第 70 篇冷稿）top_k=2 轮询不错位
     cold_70_hits = _tool_list(run(mcp.call_tool("search_podcast_transcripts", {
         "query": "needle_70th_cold_episode_r2",
         "publish_date_gte": today,
@@ -4920,7 +4969,18 @@ def test_wave2_codex_r2_focused_regressions(monkeypatch, tmp_path):
     })))
     assert [h["id"] for h in cold_70_hits] == ["cold_ep_000"]
 
-    # 5) F10: SQLITE_LIMIT_VARIABLE_NUMBER = 32 下带 min_score + sort_by="score" + kind 的查询全通过
+    hot_cold_round_robin = _tool_list(run(mcp.call_tool("search_podcast_transcripts", {
+        "queries": ["hot_indexed_token_r3", "needle_70th_cold_episode_r2"],
+        "top_k": 2,
+        "publish_date_gte": today,
+        "publish_date_lte": today,
+        "subscription_token": admin_feed_token,
+    })))
+    assert len(hot_cold_round_robin) == 2
+    assert "cold_ep_000" in [h["id"] for h in hot_cold_round_robin]
+    assert any(h["id"].startswith("hot_ep_") for h in hot_cold_round_robin)
+
+    # 5) F10: SQLITE_LIMIT_VARIABLE_NUMBER = 32 下带 min_score + sort_by="score" + kind（含短词 "AI" 与标签过滤）的查询全通过
     low_var_sink = DatabaseStorage(db_url=f"sqlite:///{tmp_path / 'wave2_r2.db'}")
 
     @event.listens_for(low_var_sink.engine, "connect")
@@ -4955,6 +5015,15 @@ def test_wave2_codex_r2_focused_regressions(monkeypatch, tmp_path):
         "subscription_token": user_feed_token,
     })))
     assert [it["id"] for it in search_scored] == ["art_pub_r2"]
+    short_word_scored = _tool_list(run(low_mcp.call_tool("search_articles", {
+        "query": "AI",
+        "kind": "paper",
+        "tag_code": "topic.r2_agent",
+        "min_score": 6.0,
+        "sort_by": "score",
+        "subscription_token": user_feed_token,
+    })))
+    assert [it["id"] for it in short_word_scored] == ["art_pub_r2"]
 
     # 6) F12: 0001-01-01 下界不抛 OverflowError，9999-12-31T23:59:59-05:00 超界偏移优雅返回错误且零成功入账
     ok_min_date = _tool_list(run(mcp.call_tool("search_podcast_transcripts", {
@@ -5024,3 +5093,26 @@ def test_wave2_codex_r2_focused_regressions(monkeypatch, tmp_path):
             md_untrusted = zf.read("dorami-daily-brief/SKILL.md").decode("utf-8")
         assert "DEFAULT_DORAMI_BASE='http://direct.example'" in md_untrusted
         monkeypatch.delenv("DORAMI_FORWARDED_ALLOW_IPS", raising=False)
+
+    # 反向对照 2：Uvicorn 原生 HTTPS 直连（scheme="https" 且无 tls 扩展）遇到不可信对端伪造 X-Forwarded-For / Host / Port 时，绝不误判为可信反代
+    with TestClient(
+        ProxyHeadersMiddleware(raw_skill_app, trusted_hosts="127.0.0.1,172.16.0.0/12"),
+        base_url="https://direct-tls.example",
+        client=("203.0.113.9", 54321),
+    ) as tc_https_direct:
+        r_https_untrusted = tc_https_direct.get(
+            "/api/public/skill/daily-brief",
+            headers={
+                "Host": "direct-tls.example",
+                "X-Forwarded-For": "198.51.100.7",
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": "evil.example",
+                "X-Forwarded-Port": "9999",
+            },
+        )
+        assert r_https_untrusted.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(r_https_untrusted.content)) as zf:
+            md_https_untrusted = zf.read("dorami-daily-brief/SKILL.md").decode("utf-8")
+        assert "DEFAULT_DORAMI_BASE='https://direct-tls.example'" in md_https_untrusted
+        assert "evil.example" not in md_https_untrusted
+        assert "9999" not in md_https_untrusted

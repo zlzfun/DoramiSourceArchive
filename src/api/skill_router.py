@@ -63,25 +63,18 @@ def derive_public_base_url(request: Request) -> str:
     has_xff = "x-forwarded-for" in request.headers
 
     # 判定当前请求是否已经过可信反向代理鉴权：
-    # - 无 ProxyHeadersMiddleware（如 TestClient）或未带 X-Forwarded-For 时，scope["client"][0] 即直连 peer IP；
-    # - 经 Uvicorn ProxyHeadersMiddleware 处理且直连对端受信任时，若携带了 X-Forwarded-For，
-    #   中间件会把 scope["client"] 改写为外部客户端 (xff_ip, 0)（真实 TCP 套接字源端口恒为 1..65535，绝不为 0），
-    #   或在明文 HTTP 后端上按可信 X-Forwarded-Proto: https 将 scope["scheme"] 提升为 https。
-    #   反之，若运行在真实 Uvicorn 下且对端不受中间件信任，则即便环境变量含该 IP，中间件也不会采信 https 协议升级。
+    # - 无 ProxyHeadersMiddleware（如 TestClient）或未带 X-Forwarded-For 时，scope["client"][0] 即原始直连 peer IP；
+    # - 经 Uvicorn ProxyHeadersMiddleware 处理且原始直连对端受其信任时，若携带了 X-Forwarded-For，
+    #   中间件会把 scope["client"] 改写为外部客户端 (xff_ip, 0)（真实 TCP/TLS 直连套接字的源端口恒为 1..65535，绝不为 0）。
+    #   绝不凭 scope["scheme"] == "https" 推断反代受信（Uvicorn 原生 HTTPS 直连同样产生 scheme="https" 且无 tls 扩展）。
+    #   同时若运行在真实 Uvicorn 下而中间件拒绝了 X-Forwarded-Proto: https 协议升级，亦按未受信直连处理。
     server_tuple = request.scope.get("server")
     is_starlette_testclient = (
         isinstance(server_tuple, (tuple, list))
         and len(server_tuple) >= 1
         and server_tuple[0] == "testserver"
     )
-    proxy_middleware_rewrote_client = has_xff and (
-        peer_port == 0
-        or (
-            scheme == "https"
-            and xf_proto == "https"
-            and not (request.scope.get("extensions") or {}).get("tls")
-        )
-    )
+    proxy_middleware_rewrote_client = has_xff and peer_port == 0
     proxy_middleware_rejected_proto = (
         not is_starlette_testclient
         and xf_proto == "https"

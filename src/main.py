@@ -50,9 +50,12 @@ if __name__ == "__main__":
     if is_production and settings.server.reload:
         print("⚠️ 检测到 NODE_ENV=production，已强制关闭 uvicorn reload。")
 
+    from services.proxy_headers import forwarded_allow_ips
+
     uvicorn.run(
         "api.app:app",
         host=settings.server.host,
         port=settings.server.port,
         reload=effective_reload,
+        forwarded_allow_ips=forwarded_allow_ips(),
     )

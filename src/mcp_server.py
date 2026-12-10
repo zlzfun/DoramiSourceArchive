@@ -195,7 +195,7 @@ _VALID_BRIEF_SECTIONS = frozenset(digest_selection.SECTION_ORDER)
 _VALID_BRIEF_LANES = frozenset(lane.value for lane in SelectionLane)
 _ISO_WEEK_RE = re.compile(r"^(\d{4})-[Ww](\d{2})$")
 _URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
-_EMBEDDED_URL_RE = re.compile(r"https?://[^\s，。；、）)\"'<>]+")
+_EMBEDDED_URL_RE = re.compile(r"https?://[^\s「」，。；、）\"'<>]+")
 
 
 def _strict_mcp_float(val: Any) -> float:
@@ -516,10 +516,32 @@ def _safe_mcp_source_names(session: Session, source_ids: Iterable[str]) -> dict[
 def _sanitize_embedded_urls_in_label(text_val: Optional[str], fallback_sid: str = "") -> Optional[str]:
     if not text_val or "://" not in text_val:
         return text_val
-    return _EMBEDDED_URL_RE.sub(
-        lambda m: _hostname_display_label(m.group(0), fallback_sid or "自定义来源"),
-        text_val,
-    )
+
+    def _replace_match(m: re.Match[str]) -> str:
+        raw_url = m.group(0)
+        prefix = text_val[: m.start()]
+        outer_open_parens = max(0, prefix.count("(") - prefix.count(")"))
+        peeled_parens = 0
+        suffix = ""
+        while raw_url:
+            if (
+                raw_url.endswith(")")
+                and peeled_parens < outer_open_parens
+                and raw_url.count(")") > raw_url.count("(")
+            ):
+                suffix = ")" + suffix
+                raw_url = raw_url[:-1]
+                peeled_parens += 1
+            elif raw_url[-1] in ".,;:!?]":
+                suffix = raw_url[-1] + suffix
+                raw_url = raw_url[:-1]
+            else:
+                break
+        if not raw_url or "://" not in raw_url:
+            return m.group(0)
+        return _hostname_display_label(raw_url, fallback_sid or "自定义来源") + suffix
+
+    return _EMBEDDED_URL_RE.sub(_replace_match, text_val)
 
 
 def _validate_iso_date(raw: Optional[str], field_name: str = "report_date") -> tuple[Optional[str], Optional[str]]:
@@ -773,29 +795,29 @@ def _parse_tag_tokens_or_error(tag_code: Optional[str]) -> tuple[Optional[list[s
 
 
 def _tag_filter_condition(tokens: Optional[list[str]]):
-    """按规范标签 code / 中英文名 / 别名筛选文章。"""
+    """按规范标签 code / 中英文名 / 别名筛选文章（单 JSON 绑定参数 + json_each）。"""
     if not tokens:
         return None
-    alias_hit = exists(
-        select(CmsTagAliasRecord.id).where(
-            CmsTagAliasRecord.tag_id == CmsTagRecord.id,
-            func.lower(CmsTagAliasRecord.alias).in_(tokens),
-        )
-    )
-    return exists(
-        select(ArticleTagAssignmentRecord.article_id)
-        .join(CmsTagRecord, CmsTagRecord.id == ArticleTagAssignmentRecord.tag_id)
-        .where(
-            ArticleTagAssignmentRecord.article_id == ArticleRecord.id,
-            CmsTagRecord.status == "active",
-            or_(
-                func.lower(CmsTagRecord.code).in_(tokens),
-                func.lower(CmsTagRecord.name_zh).in_(tokens),
-                func.lower(CmsTagRecord.name_en).in_(tokens),
-                alias_hit,
-            ),
-        )
-    )
+    tokens_json = json.dumps(list(tokens), ensure_ascii=False)
+    return text(
+        """EXISTS (
+            SELECT 1 FROM article_tag_assignments AS ata
+            JOIN cms_tags AS ct ON ct.id = ata.tag_id
+            JOIN json_each(:mcp_tag_filter_json) AS jtok
+            WHERE ata.article_id = articles.id
+              AND ct.status = 'active'
+              AND (
+                  lower(ct.code) = jtok.value
+                  OR lower(ct.name_zh) = jtok.value
+                  OR lower(ct.name_en) = jtok.value
+                  OR EXISTS (
+                      SELECT 1 FROM cms_tag_aliases AS cta
+                      WHERE cta.tag_id = ct.id
+                        AND lower(cta.alias) = jtok.value
+                  )
+              )
+        )"""
+    ).bindparams(bindparam("mcp_tag_filter_json", tokens_json))
 
 
 def _parse_kinds_or_error(kind: Optional[str]) -> tuple[Optional[list[str]], Optional[str]]:
@@ -1398,9 +1420,82 @@ def _short_word_parts(word: str):
     return title_cond, tag_cond, body_cond
 
 
+def _normalize_short_words_like_json(words: list[str]) -> str:
+    patterns = [
+        f"%{_escape_like(w)}%"
+        for w in ((normalize_for_search(raw) or raw).strip().casefold() for raw in words)
+        if w
+    ]
+    return json.dumps(list(dict.fromkeys(patterns)), ensure_ascii=False)
+
+
+def _short_words_condition(words: list[str], param_key: str):
+    """以单个 JSON 数组参数 + 原生 C 层 LIKE 检查全部短词是否各自至少命中标题、启用标签（含别名）或正文之一。"""
+    pname = f"sw_m_{param_key}"
+    patterns_json = _normalize_short_words_like_json(words)
+    return text(
+        f"""NOT EXISTS (
+            SELECT 1 FROM json_each(:{pname}) AS sw
+            WHERE lower(coalesce(articles.title, '')) NOT LIKE sw.value ESCAPE '\\'
+              AND lower(coalesce(articles.content, '')) NOT LIKE sw.value ESCAPE '\\'
+              AND NOT EXISTS (
+                  SELECT 1 FROM article_tag_assignments AS ata
+                  JOIN cms_tags AS ct ON ct.id = ata.tag_id
+                  WHERE ata.article_id = articles.id
+                    AND ct.status = 'active'
+                    AND (
+                        lower(ct.code) LIKE sw.value ESCAPE '\\'
+                        OR lower(ct.name_zh) LIKE sw.value ESCAPE '\\'
+                        OR lower(ct.name_en) LIKE sw.value ESCAPE '\\'
+                        OR EXISTS (
+                            SELECT 1 FROM cms_tag_aliases AS cta
+                            WHERE cta.tag_id = ct.id
+                              AND lower(cta.alias) LIKE sw.value ESCAPE '\\'
+                        )
+                    )
+              )
+        )"""
+    ).bindparams(bindparam(pname, patterns_json))
+
+
 def _short_word_condition(word: str):
-    t_cond, tag_cond, b_cond = _short_word_parts(word)
-    return or_(t_cond, tag_cond, b_cond)
+    return _short_words_condition([word], f"w_{abs(hash(word)) % 1000000}")
+
+
+def _short_words_tier_expr(words: list[str], param_key: str):
+    """以两个 JSON 数组参数 + 原生 LIKE 计算短词命中层级：1=全命中标题，2=全命中标题或标签，3=正文。"""
+    p_t1 = f"sw_t1_{param_key}"
+    p_t2 = f"sw_t2_{param_key}"
+    patterns_json = _normalize_short_words_like_json(words)
+    all_title = text(
+        f"""NOT EXISTS (
+            SELECT 1 FROM json_each(:{p_t1}) AS sw
+            WHERE lower(coalesce(articles.title, '')) NOT LIKE sw.value ESCAPE '\\'
+        )"""
+    ).bindparams(bindparam(p_t1, patterns_json))
+    all_title_or_tag = text(
+        f"""NOT EXISTS (
+            SELECT 1 FROM json_each(:{p_t2}) AS sw
+            WHERE lower(coalesce(articles.title, '')) NOT LIKE sw.value ESCAPE '\\'
+              AND NOT EXISTS (
+                  SELECT 1 FROM article_tag_assignments AS ata
+                  JOIN cms_tags AS ct ON ct.id = ata.tag_id
+                  WHERE ata.article_id = articles.id
+                    AND ct.status = 'active'
+                    AND (
+                        lower(ct.code) LIKE sw.value ESCAPE '\\'
+                        OR lower(ct.name_zh) LIKE sw.value ESCAPE '\\'
+                        OR lower(ct.name_en) LIKE sw.value ESCAPE '\\'
+                        OR EXISTS (
+                            SELECT 1 FROM cms_tag_aliases AS cta
+                            WHERE cta.tag_id = ct.id
+                              AND lower(cta.alias) LIKE sw.value ESCAPE '\\'
+                        )
+                    )
+              )
+        )"""
+    ).bindparams(bindparam(p_t2, patterns_json))
+    return case((all_title, literal_column("1")), (all_title_or_tag, literal_column("2")), else_=literal_column("3"))
 
 
 def _fts_hit_records(
@@ -1479,15 +1574,10 @@ def _fts_hit_records(
         use_fts = fts_available(session)
         fts_tbl = table(FTS_TABLE, column("rowid"))
         bm25_col = literal_column(f"bm25({FTS_TABLE}, 10.0, 1.0)")
-        pub_order = func.coalesce(ArticleRecord.publish_date, "")
+        pub_order = func.coalesce(ArticleRecord.publish_date, literal_column("''"))
 
-        def _short_words_tier_and_match(words: list[str]):
-            word_parts = [_short_word_parts(w) for w in words]
-            must_match = [or_(t, tg, b) for t, tg, b in word_parts]
-            all_title = and_(*[t for t, _, _ in word_parts])
-            all_title_or_tag = and_(*[or_(t, tg) for t, tg, _ in word_parts])
-            tier_expr = case((all_title, 1), (all_title_or_tag, 2), else_=3)
-            return tier_expr, must_match
+        def _short_words_tier_and_match(words: list[str], param_key: str):
+            return _short_words_tier_expr(words, param_key), [_short_words_condition(words, param_key)]
 
         def _run_single_term_sql(term: str, *, allow_fts: bool) -> list[str]:
             """单词组快速路径：过滤、排序与 LIMIT 直接下推到同一条 SQL 语句，零中间 rowid 物化。"""
@@ -1505,17 +1595,18 @@ def _fts_hit_records(
                 )
                 if needs_analysis:
                     q = q.outerjoin(analysis_alias, analysis_alias.article_id == ArticleRecord.id)
+                extra_sw = [_short_words_condition(short_words, "single_fts")] if short_words else []
                 q = q.where(
                     *base_filters,
                     text(f"{FTS_TABLE} MATCH :fts_q_single").bindparams(
                         bindparam("fts_q_single", fts_match)
                     ),
-                    *[_short_word_condition(w) for w in short_words],
+                    *extra_sw,
                 )
                 rel_cols = (bm25_col.asc(), pub_order.desc())
             else:
                 target_words = short_words or words
-                tier_expr, must_match = _short_words_tier_and_match(target_words)
+                tier_expr, must_match = _short_words_tier_and_match(target_words, "single_sw")
                 q = select(ArticleRecord.id).select_from(ArticleRecord)
                 if needs_analysis:
                     q = q.outerjoin(analysis_alias, analysis_alias.article_id == ArticleRecord.id)
@@ -1529,7 +1620,7 @@ def _fts_hit_records(
                 q = q.order_by(pub_order.desc(), *rel_cols)
             elif sort_mode == "score":
                 q = q.order_by(
-                    case((p_score.is_(None), 1), else_=0).asc(),
+                    case((p_score.is_(None), literal_column("1")), else_=literal_column("0")).asc(),
                     p_score.desc(),
                     *rel_cols,
                 )
@@ -1553,16 +1644,17 @@ def _fts_hit_records(
                     return (
                         select(
                             literal_column(f"{FTS_TABLE}.rowid").label("rid"),
-                            literal(0).label("tier"),
+                            literal_column("0").label("tier"),
                             bm25_col.label("bscore"),
                         )
                         .select_from(fts_tbl)
                         .where(match_pred)
                     )
+                extra_sw = [_short_words_condition(short_words, f"br_fts_{idx}")] if short_words else []
                 return (
                     select(
                         rowid_col.label("rid"),
-                        literal(0).label("tier"),
+                        literal_column("0").label("tier"),
                         bm25_col.label("bscore"),
                     )
                     .select_from(ArticleRecord)
@@ -1570,16 +1662,16 @@ def _fts_hit_records(
                     .where(
                         *scope_preds,
                         match_pred,
-                        *[_short_word_condition(w) for w in short_words],
+                        *extra_sw,
                     )
                 )
             target_words = short_words or words
-            tier_expr, must_match = _short_words_tier_and_match(target_words)
+            tier_expr, must_match = _short_words_tier_and_match(target_words, f"br_sw_{idx}")
             return (
                 select(
                     rowid_col.label("rid"),
                     tier_expr.label("tier"),
-                    literal(0.0).label("bscore"),
+                    literal_column("0.0").label("bscore"),
                 )
                 .select_from(ArticleRecord)
                 .where(*scope_preds, *must_match)
@@ -3605,15 +3697,15 @@ def _mcp_search_cold_podcast_publications_readonly(
     if publish_date_lte:
         cold_q = cold_q.where(_date_upper_condition(ArticleRecord.publish_date, publish_date_lte))
 
+    cold_pools: list[list[tuple[dict[str, Any], ArticleRecord]]] = [[] for _ in terms]
     active_terms: list[tuple[int, list[str]]] = []
     for t_idx, term in enumerate(terms):
         words = [w.casefold() for w in (normalize_for_search(term) or term).split() if w]
         if words:
             active_terms.append((t_idx, words))
     if not active_terms:
-        return []
+        return cold_pools
 
-    cold_pools: list[list[tuple[dict[str, Any], ArticleRecord]]] = [[] for _ in active_terms]
     pod_cfg = PodcastConfig()
     batch_offset = 0
     ordered_cold_q = cold_q.order_by(
@@ -3643,8 +3735,8 @@ def _mcp_search_cold_podcast_publications_readonly(
             for c_idx, (c_start, c_end, c_val) in enumerate(podcast_qa._split(body)):
                 norm_cf = (normalize_for_search(c_val) or c_val).casefold()
                 ev_dict: Optional[dict[str, Any]] = None
-                for pool_idx, (_t_idx, words) in enumerate(active_terms):
-                    if len(cold_pools[pool_idx]) >= limit:
+                for t_idx, words in active_terms:
+                    if len(cold_pools[t_idx]) >= limit:
                         continue
                     if all(w in norm_cf for w in words):
                         if ev_dict is None:
@@ -3658,10 +3750,13 @@ def _mcp_search_cold_podcast_publications_readonly(
                                 "range_end": c_end,
                                 "text": c_val,
                             }
-                        cold_pools[pool_idx].append((ev_dict, article))
-            if all(len(pool) >= limit for pool in cold_pools):
+                        cold_pools[t_idx].append((ev_dict, article))
+            if all(len(cold_pools[t_idx]) >= limit for t_idx, _ in active_terms):
                 break
-        if all(len(pool) >= limit for pool in cold_pools) or len(cold_rows) < _COLD_PODCAST_PUBLICATION_CAP:
+        if (
+            all(len(cold_pools[t_idx]) >= limit for t_idx, _ in active_terms)
+            or len(cold_rows) < _COLD_PODCAST_PUBLICATION_CAP
+        ):
             break
         for pub_row, art_row, _ep_row in cold_rows:
             if pub_row in session:
@@ -3670,7 +3765,7 @@ def _mcp_search_cold_podcast_publications_readonly(
                 session.expunge(art_row)
         batch_offset += _COLD_PODCAST_PUBLICATION_CAP
 
-    return [pool for pool in cold_pools if pool]
+    return cold_pools
 
 
 def _search_podcast_transcripts_impl(
@@ -3981,11 +4076,12 @@ def _list_favorites_impl(
                             bindparam("fav_fts_q", fts_match)
                         )
                     )
-                    for w in short_words:
-                        filters.append(_short_word_condition(w))
+                    if short_words:
+                        filters.append(_short_words_condition(short_words, "fav_fts"))
                 else:
-                    for w in (short_words or words):
-                        filters.append(_short_word_condition(w))
+                    target_fav_words = short_words or words
+                    if target_fav_words:
+                        filters.append(_short_words_condition(target_fav_words, "fav_sw"))
 
             total_val = int(session.exec(q_cnt.where(*filters)).one() or 0)
             page_rows = list(

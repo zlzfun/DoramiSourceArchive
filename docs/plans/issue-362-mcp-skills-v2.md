@@ -128,3 +128,10 @@
 - **F10(P2,主分与内容类型表达式单参数化)**:在 SQLite 连接上注册确定性函数 `dorami_item_kind` 与 `dorami_primary_score`(共享单 JSON 绑定参数 `mcp_source_kinds_json`),消除 `kind_expr` 数百个 `IN` 绑定变量重复展开,`SQLITE_LIMIT_VARIABLE_NUMBER=32` 下 `min_score` + `sort_by="score"` + `kind` 全链路通过。
 - **F12(P2,极值日期上下界防溢出)**:`article_time.parse_article_time` 与 `_parse_strict_date_bound` 捕获时区换算 `OverflowError`(`0001-01-01` 下界安全夹紧,`9999-12-31T23:59:59-05:00` 超界偏移返回参数校验错误且零成功入账)。
 - **F13(P2,`trending_picks` 周刊精确匹配优先于同周旧按日回退)**:期次查询按「精确 ID → 精确日期 → 规范周 ID → 周区间回退」四级优先级排序,同周并存时 `YYYY-Www` 稳定命中周刊记录。
+
+### Wave 2 · R3(`codex exec` `gpt-6.2-astra` `xhigh`,复检 `f3bf3db8..a616d44f`,5/9 关闭、收口余下 4 项边界)
+
+- **F6(P1,Uvicorn 原生 HTTPS 直连对端信任判定)**:移除 `skill_router.derive_public_base_url` 中按 `scheme == "https"` 推断反代受信的分支(Uvicorn 原生 TLS 直连同样产生 `scheme="https"` 且无 `tls` 扩展),仅认原始直连对端白名单或 `ProxyHeadersMiddleware` 验证可信对端后改写的 `(xff_ip, 0)` 端口标志,并在 `main.py` 同步接入 `forwarded_allow_ips()`。
+- **F7(P2,含右括号路径的 feed URL 完整脱敏)**:`_EMBEDDED_URL_RE` 不再将 `)` 视为硬截断符,由 `_sanitize_embedded_urls_in_label` 按前置未闭合 `(` 数剥离外层包裹括号,确保 `feeds(v2)/...` 及路径内含 `)` 的自定源 URL 不残留路径或查询参数。
+- **F9(P2,多词组播客冷热原稿池按下标严格对齐)**:`_mcp_search_cold_podcast_publications_readonly` 固定返回与 `terms` 等长的一一对应列表(保留空词组占位 `[]`),消除多词组冷热轮询合并时的下标错位。
+- **F10(P2,短词检索与标签过滤单 JSON 参数化)**:将短词匹配、`tier` 分级及 `_tag_filter_condition` 全部收敛为 `json_each` 单 JSON 数组绑定参数 + 原生 `LIKE sw.value ESCAPE '\'`,兼具零逐行 UDF 开销与常数级绑定变量数,`SQLITE_LIMIT_VARIABLE_NUMBER=32` + 122 订阅源下带 `query="AI"` + `kind` + `tag_code` + `min_score` + `sort_by="score"` 全链路通过。
