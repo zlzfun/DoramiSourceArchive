@@ -165,3 +165,8 @@
 
 - **F5(P2,轮换期间切分区不丢新令牌 & 换号后旧轮换响应不打断新账号状态加载)**:`FeedTokenSection.handleRotate` 在 `onSuccess` 中先将签发结果上交父组件 `onTokenIssued`(由 `SettingsModal` 按 `openRef`/`usernameRef`/`epoch` 裁决,确保同一会话切到「MCP 接入」导致子组件卸载后仍能收到新令牌),再通过 `isSameOwner()`(`mountedRef` + `epoch` + `username`)门控子组件本地 `setFeedToken`、`setRotating`、`statusReqSeqRef` 递增与后续 `fetchFeedToken()`,并在 `username` 变化时重置本地状态;补齐两个场景的 `SettingsModal` + `FeedTokenSection` 集成单测。
 - **F6(P2,确认端点严格校验绝对 HTTP(S) URL)**:`isConfirmedMcpEndpoint` 升级为校验 `http://` 或 `https://` 绝对 URL 且经 `new URL` 解析具有非空 `hostname`、不含空白与控制字符,拒绝 `'not a URL'`、`'/mcp'`、`'ftp://example.org/mcp'` 等无效串开放配置复制。
+
+### Wave 3 · R4(`codex exec` `gpt-6.2-astra` `xhigh`,复检 `60859124..db4c1fa5`,收口跨分区重返单飞轮换与原始串 `Cc` 控制字符校验)
+
+- **F5(P2,父组件跨分区持有轮换单飞锁与 `rotateId` 严格对号)**:将 `rotateFeedToken` 调用与 `rotating` / `activeRotateId` 状态提升至 `SettingsModal` 跨分区单点持有(`beginSessionTokenRotation` / `finishSessionTokenRotation` + `rotateGuardRef`),同一会话一次仅允许一个在途轮换请求——切到「MCP 接入」再切回「聚合接口」时保持 `rotating=true` 禁用重复发起,且 `applyIssuedSessionToken` 严格校验 `payload.rotateId === base.activeRotateId` 杜绝旧响应迟到覆盖新令牌。
+- **F6(P2,原始端点字符串免 `trim()` 空白与全量 Unicode `Cc` 控制字符校验)**:`isConfirmedMcpEndpoint` 直接在原始字符串上拦截任何空白字符与 Unicode `\p{Cc}` 控制字符(覆盖前导空格、末尾换行及 `U+0085` 等 C1 控制字符),`sanitizeMcpUrl` 同步对齐 `\p{Cc}`。

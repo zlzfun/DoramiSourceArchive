@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { Check, ChevronRight, Copy, Eye, EyeOff, KeyRound, Loader2, RotateCw } from 'lucide-react';
 import { API_BASE_URL } from '../../config';
-import { fetchFeedToken, rotateFeedToken } from '../../api';
+import { fetchFeedToken } from '../../api';
 import { copyText } from '../../utils/clipboard';
 import { runAction } from '../../utils/runAction';
 import { useConfirm } from '../../hooks/useConfirm';
@@ -30,7 +30,7 @@ export default function FeedTokenSection({
   adminScope = false,
   username = '',
   sessionToken = null,
-  onTokenIssued,
+  onRotateToken,
   onToggleReveal,
   onServerTokenStatus,
   onOpenMcp,
@@ -41,13 +41,14 @@ export default function FeedTokenSection({
   // 读取失败 ≠ 未签发:不知道有没有令牌时不给签发或轮换入口,只给重试
   const [loadFailed, setLoadFailed] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
-  const [rotating, setRotating] = useState(false);
   const [copiedKey, setCopiedKey] = useState('');
   const [openKey, setOpenKey] = useState('');
   const listRef = useRef(null);
 
   const plainToken = sessionToken?.token || '';
+  const sessionTokenPreview = sessionToken?.tokenPreview || '';
   const revealed = Boolean(sessionToken?.revealed);
+  const rotating = Boolean(sessionToken?.rotating);
   const currentEpoch = sessionToken?.epoch ?? 0;
   const currentIssueSeq = sessionToken?.issueSeq ?? 0;
 
@@ -71,7 +72,6 @@ export default function FeedTokenSection({
     const { epoch: reqEpoch, issueSeq: reqIssueSeq } = sessionMetaRef.current;
     setFeedToken(null);
     setLoadFailed(false);
-    setRotating(false);
     setLoading(true);
     fetchFeedToken()
       .then((data) => {
@@ -93,6 +93,41 @@ export default function FeedTokenSection({
         }
       });
   }, [showToast, reloadKey, username]);
+
+  // 父组件完成轮换下发新令牌（currentIssueSeq 推进且持有当期明文）时，乐观更新本地预览并在后台刷新元数据。
+  const prevSeenIssueSeqRef = useRef(currentIssueSeq);
+  useEffect(() => {
+    if (prevSeenIssueSeqRef.current === currentIssueSeq) return;
+    prevSeenIssueSeqRef.current = currentIssueSeq;
+    if (!plainToken) return;
+    const reqEpoch = currentEpoch;
+    const reqIssueSeq = currentIssueSeq;
+    const reqUsername = username;
+    setFeedToken((prev) => ({
+      ...(prev || {}),
+      exists: true,
+      token_preview: sessionTokenPreview,
+      last_used_at: null,
+      usage_calls: 0,
+    }));
+    setLoadFailed(false);
+    setLoading(false);
+    const refreshSeq = ++statusReqSeqRef.current;
+    fetchFeedToken()
+      .then((data) => {
+        if (
+          mountedRef.current &&
+          refreshSeq === statusReqSeqRef.current &&
+          sessionMetaRef.current.epoch === reqEpoch &&
+          sessionMetaRef.current.username === reqUsername
+        ) {
+          setFeedToken(data);
+          onServerStatusRef.current?.(data, { reqEpoch, reqIssueSeq });
+        }
+      })
+      .catch(() => {});
+  }, [currentIssueSeq, currentEpoch, username, plainToken, sessionTokenPreview]);
+
   const retryLoad = () => { setLoading(true); setReloadKey((key) => key + 1); };
 
   const copy = (text, key, label) => runAction(() => copyText(text), {
@@ -103,57 +138,14 @@ export default function FeedTokenSection({
   });
 
   const handleRotate = () => {
-    // 作废当前会话内早先在途的状态读取请求，防止旧预览迟到覆盖刚签发的明文
+    if (rotating) return Promise.resolve();
+    // 作废当前分区早先在途的状态读取请求，交由父组件单飞执行轮换
     statusReqSeqRef.current += 1;
-    const reqEpoch = currentEpoch;
-    const nextIssueSeq = currentIssueSeq + 1;
-    const reqUsername = username;
-    const isSameOwner = () =>
-      mountedRef.current &&
-      sessionMetaRef.current.epoch === reqEpoch &&
-      sessionMetaRef.current.username === reqUsername;
-
-    return runAction(() => rotateFeedToken(), {
-      showToast,
-      setLoading: (val) => {
-        if (isSameOwner()) setRotating(val);
-      },
-      success: '已生成 个人聚合令牌',
-      onSuccess: (result) => {
-        // 1) 先无条件上交父组件（由 SettingsModal 按 openRef/usernameRef/epoch 裁决）：
-        //    同一账号保持设置弹窗打开并在轮换期间切到「MCP 接入」导致本组件卸载时，MCP 分区仍能收到新签发明文。
-        onTokenIssued?.({
-          token: result.token,
-          tokenPreview: result.token_preview,
-          epoch: reqEpoch,
-          issueSeq: nextIssueSeq,
-          username: reqUsername,
-        });
-        // 2) 本地状态更新与后续状态重读必须严格校验当前仍挂载且仍属同一账号/会话代次，绝不打断新账号的状态加载。
-        if (!isSameOwner()) return;
-        setFeedToken((prev) => ({
-          ...(prev || {}),
-          exists: true,
-          token_preview: result.token_preview,
-          last_used_at: null,
-          usage_calls: 0,
-        }));
-        setLoadFailed(false);
-        const refreshSeq = ++statusReqSeqRef.current;
-        fetchFeedToken()
-          .then((data) => {
-            if (isSameOwner() && refreshSeq === statusReqSeqRef.current) {
-              setFeedToken(data);
-              onServerStatusRef.current?.(data, { reqEpoch, reqIssueSeq: nextIssueSeq });
-            }
-          })
-          .catch(() => {});
-      },
-    });
+    return onRotateToken?.();
   };
 
   const exists = Boolean(feedToken?.exists);
-  const previewText = feedToken?.token_preview || sessionToken?.tokenPreview || '';
+  const previewText = (plainToken && sessionTokenPreview) || feedToken?.token_preview || sessionTokenPreview || '';
   const displayVal = loading
     ? '读取令牌状态…'
     : revealed && plainToken
@@ -176,7 +168,7 @@ export default function FeedTokenSection({
   const hasExistingOrIssued = exists || Boolean(plainToken);
 
   const requestRotate = async () => {
-    if (unknown || loading) return;
+    if (unknown || loading || rotating) return;
     if (hasExistingOrIssued && !(await confirm('重新生成后，旧令牌立即失效。继续？'))) return;
     handleRotate();
   };

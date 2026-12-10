@@ -287,9 +287,8 @@ export function shellSingleQuote(value) {
 
 export function sanitizeMcpUrl(rawUrl) {
   const val = String(rawUrl ?? '').trim();
-  // eslint-disable-next-line no-control-regex
-  if (!val || /[\u0000-\u001f\u007f]/.test(val)) {
-    throw new Error('MCP 端点 URL 非法（不得为空或包含换行与控制字符）');
+  if (!val || /[\s\p{Cc}]/u.test(val)) {
+    throw new Error('MCP 端点 URL 非法（不得为空或包含空白、换行与控制字符）');
   }
   return val;
 }
@@ -318,16 +317,16 @@ export function resolveApiRoot(apiBaseUrl = '/api', locationOrigin = '') {
 }
 
 /**
- * 判定后端 `/api/mcp/status` 是否已返回经过确认的有效绝对 HTTP(S) MCP 端点地址
- * （拒绝空串、相对路径 `/mcp`、非 HTTP(S) 协议如 `ftp://`、含空白/控制字符或不可解析串）。
+ * 判定后端 `/api/mcp/status` 是否已返回经过确认的有效绝对 HTTP(S) MCP 端点地址：
+ * 直接检查原始字符串（不做前置 trim 掩盖首尾空白或换行），拒绝任何空白字符、Unicode Cc 控制字符（含 U+0085）、
+ * 相对路径 `/mcp`、非 HTTP(S) 协议如 `ftp://` 或无主机名的畸形地址。
  */
 export function isConfirmedMcpEndpoint(statusUrl) {
-  const candidate = String(statusUrl ?? '').trim();
-  // eslint-disable-next-line no-control-regex
-  if (!candidate || /[\u0000-\u001f\u007f\s]/.test(candidate)) return false;
-  if (!/^https?:\/\//i.test(candidate)) return false;
+  if (typeof statusUrl !== 'string' || !statusUrl) return false;
+  if (/[\s\p{Cc}]/u.test(statusUrl)) return false;
+  if (!/^https?:\/\//i.test(statusUrl)) return false;
   try {
-    const parsed = new URL(candidate);
+    const parsed = new URL(statusUrl);
     return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
   } catch {
     return false;
@@ -335,12 +334,12 @@ export function isConfirmedMcpEndpoint(statusUrl) {
 }
 
 /**
- * 解析可靠 MCP 端点：优先采用后端 `/api/mcp/status` 返回的 `statusUrl`，
- * 状态尚未返回时仅作展示占位推导（绝不盲退到 127.0.0.1:8088，且确认前禁用复制）。
+ * 解析可靠 MCP 端点：优先采用后端 `/api/mcp/status` 返回的已确认 `statusUrl`，
+ * 状态尚未返回或未通过校验时仅作展示占位推导（绝不盲退到 127.0.0.1:8088，且确认前禁用复制）。
  */
 export function resolveMcpEndpointUrl(statusUrl, apiBaseUrl = '/api', locationOrigin = '') {
   if (isConfirmedMcpEndpoint(statusUrl)) {
-    return String(statusUrl).trim();
+    return statusUrl;
   }
   const apiRoot = resolveApiRoot(apiBaseUrl, locationOrigin);
   const serviceRoot = apiRoot.replace(/\/api$/i, '');
@@ -464,7 +463,7 @@ export function buildSkillInstallCommand(apiBaseUrl = '/api', locationOrigin = '
   ].join(' && \\\n  ');
 }
 
-// ── 设置柜会话内明文令牌状态机（由 SettingsModal 单点持有，严防跨会话/跨账号迟到响应回写与首帧串号） ──
+// ── 设置柜会话内明文令牌与跨分区轮换状态机（由 SettingsModal 单点持有，同一会话一次仅允许一个轮换请求） ──
 
 export function createEmptySessionTokenState(epoch = 0, username = '', issueSeq = 0) {
   return {
@@ -474,6 +473,8 @@ export function createEmptySessionTokenState(epoch = 0, username = '', issueSeq 
     token: '',
     tokenPreview: '',
     revealed: false,
+    rotating: false,
+    activeRotateId: 0,
   };
 }
 
@@ -485,7 +486,7 @@ export function resetSessionTokenState(prev, username = '') {
 
 /**
  * 渲染期同步投影：当弹窗已关闭或传入的当前账号与状态归属账号不一致时（例如换号后的第一次 React 渲染提交、
- * useEffect 尚未运行前），立即对子组件屏蔽上一账号/上一会话的明文令牌。
+ * useEffect 尚未运行前），立即对子组件屏蔽上一账号/上一会话的明文令牌与轮换中状态。
  */
 export function projectVisibleSessionToken(state, { isOpen, currentUsername }) {
   const activeUser = String(currentUsername || '');
@@ -499,19 +500,49 @@ export function projectVisibleSessionToken(state, { isOpen, currentUsername }) {
   return state;
 }
 
+export function beginSessionTokenRotation(prev, { rotateId, isOpen, currentUsername }) {
+  const activeUser = String(currentUsername || '');
+  if (!isOpen || !activeUser || !Number.isInteger(rotateId) || rotateId <= 0) {
+    return prev;
+  }
+  const base = projectVisibleSessionToken(prev, { isOpen, currentUsername: activeUser });
+  if (base.rotating) return base;
+  return {
+    ...base,
+    rotating: true,
+    activeRotateId: rotateId,
+  };
+}
+
+export function finishSessionTokenRotation(prev, { epoch, rotateId, username }) {
+  if (!prev) return prev;
+  if (prev.epoch !== epoch || prev.username !== String(username || '')) return prev;
+  if (rotateId !== undefined && prev.activeRotateId !== rotateId) return prev;
+  if (!prev.rotating) return prev;
+  return {
+    ...prev,
+    rotating: false,
+  };
+}
+
 export function applyIssuedSessionToken(prev, payload, { isOpen, currentUsername }) {
   if (!isOpen || !prev) return prev;
   if (!payload?.token) return prev;
-  if (payload.epoch !== prev.epoch) return prev;
   const activeUser = String(currentUsername || '');
-  if (!activeUser || String(payload.username || '') !== activeUser || prev.username !== activeUser) {
+  if (!activeUser || String(payload.username || '') !== activeUser) {
     return prev;
+  }
+  const base = projectVisibleSessionToken(prev, { isOpen, currentUsername: activeUser });
+  if (payload.epoch !== base.epoch) return prev;
+  if (payload.rotateId !== undefined && payload.rotateId !== base.activeRotateId) {
+    return base;
   }
   const nextIssueSeq = Number.isInteger(payload.issueSeq)
     ? payload.issueSeq
-    : (prev.issueSeq || 0) + 1;
+    : (base.issueSeq || 0) + 1;
   return {
-    ...prev,
+    ...base,
+    rotating: false,
     issueSeq: nextIssueSeq,
     token: String(payload.token),
     tokenPreview: String(payload.tokenPreview || ''),

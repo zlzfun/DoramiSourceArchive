@@ -24,12 +24,14 @@ import {
   PUBLIC_SKILL_PATH,
   SKILL_TARGETS,
   applyIssuedSessionToken,
+  beginSessionTokenRotation,
   buildExportTokenCommand,
   buildMcpClientBundle,
   buildMcpClientConfig,
   buildSkillDownloadUrl,
   buildSkillInstallCommand,
   createEmptySessionTokenState,
+  finishSessionTokenRotation,
   formatMcpParams,
   isConfirmedMcpEndpoint,
   mcpToolScopeLabel,
@@ -493,8 +495,12 @@ test('SettingsModal 组件级提交序列（F1）：同一打开弹窗从 Alice 
       useState: React.useState,
       Modal: ({ open, children }) => (open ? (findChild(children, FeedTokenSection) ?? null) : null),
       markFeedbackSeen: () => {},
+      rotateFeedToken: async () => ({ token: '', token_preview: '' }),
+      runAction: async (fn) => fn(),
       applyIssuedSessionToken,
+      beginSessionTokenRotation,
       createEmptySessionTokenState,
+      finishSessionTokenRotation,
       projectVisibleSessionToken,
       reconcileSessionTokenWithServer,
       resetSessionTokenState,
@@ -688,6 +694,7 @@ test('FeedTokenSection + SettingsModal 轮换竞态（F5 R3）：切到 MCP 分�
       return null;
     }
     let switchToMcp = null;
+    let switchToFeed = null;
     function ModalStub({ open, children }) {
       if (!open) return null;
       const flat = [];
@@ -698,6 +705,7 @@ test('FeedTokenSection + SettingsModal 轮换竞态（F5 R3）：切到 MCP 分�
             switchToMcp = n.props.onOpenMcp;
             flat.push(n);
           } else if (n.type === McpAccessSection) {
+            switchToFeed = n.props.onOpenFeed;
             flat.push(n);
           } else if (n.props?.children) {
             walk(n.props.children);
@@ -717,8 +725,12 @@ test('FeedTokenSection + SettingsModal 轮换竞态（F5 R3）：切到 MCP 分�
       useState: React.useState,
       Modal: ModalStub,
       markFeedbackSeen: () => {},
+      rotateFeedToken,
+      runAction,
       applyIssuedSessionToken,
+      beginSessionTokenRotation,
       createEmptySessionTokenState,
+      finishSessionTokenRotation,
       projectVisibleSessionToken,
       reconcileSessionTokenWithServer,
       resetSessionTokenState,
@@ -759,15 +771,51 @@ test('FeedTokenSection + SettingsModal 轮换竞态（F5 R3）：切到 MCP 分�
       issueBtn.props.onClick();
     });
     assert.equal(rotateQueue.length, 1);
-    // 切换分区到 MCP（卸载 FeedTokenSection）
+    // 切换分区到 MCP（卸载 FeedTokenSection）后在请求仍未返回时再切回聚合接口（F5 R4）：
+    // 父组件跨分区保持 rotating=true，重挂载的子组件按钮必须处于禁用态且单飞门卫拒绝并发发起第二次轮换！
     await React.act(async () => {
       switchToMcp();
     });
-    // 轮换响应在卸载后到达
+    await React.act(async () => {
+      switchToFeed();
+    });
+    assert.equal(fetchQueue.length, 1);
+    await React.act(async () => {
+      fetchQueue.shift().resolve({ exists: false, token_preview: '' });
+    });
+    const remountedIssueBtn = collectButtons(lastFeedTree).find((b) => String(b.props.children).includes('签发令牌'));
+    assert.ok(remountedIssueBtn);
+    assert.equal(remountedIssueBtn.props.disabled, true, '轮换在途切回聚合接口时按钮必须保持禁用');
+    await React.act(async () => {
+      remountedIssueBtn.props.onClick();
+    });
+    assert.equal(rotateQueue.length, 1, '同一会话在途轮换未完成前不得发出第二个轮换请求');
+
+    // 再切到 MCP，轮换响应在卸载后到达 -> MCP 仍正常收到该唯一在途签发的令牌，随后后台元数据 GET 也安全落位
+    await React.act(async () => {
+      switchToMcp();
+    });
     await React.act(async () => {
       rotateQueue.shift().resolve({ token: 'dfeed_alice_after_tab_switch', token_preview: 'dfeed_...tab1' });
     });
     assert.equal(mcpReceivedToken, 'dfeed_alice_after_tab_switch');
+
+    // 状态机层双重保险：即便显式模拟旧 rotateId=1 迟于新 rotateId=2 到达，旧 rotateId 也绝不能覆盖新令牌
+    let sm = createEmptySessionTokenState(1, 'alice', 0);
+    sm = beginSessionTokenRotation(sm, { rotateId: 1, isOpen: true, currentUsername: 'alice' });
+    sm = finishSessionTokenRotation(sm, { epoch: 1, rotateId: 1, username: 'alice' });
+    sm = beginSessionTokenRotation(sm, { rotateId: 2, isOpen: true, currentUsername: 'alice' });
+    sm = applyIssuedSessionToken(
+      sm,
+      { token: 'dfeed_second_valid', tokenPreview: 'dfeed_...sec2', epoch: 1, rotateId: 2, username: 'alice' },
+      { isOpen: true, currentUsername: 'alice' },
+    );
+    sm = applyIssuedSessionToken(
+      sm,
+      { token: 'dfeed_first_stale', tokenPreview: 'dfeed_...fst1', epoch: 1, rotateId: 1, username: 'alice' },
+      { isOpen: true, currentUsername: 'alice' },
+    );
+    assert.equal(sm.token, 'dfeed_second_valid');
 
     // 场景 B：重新以 Alice 打开聚合接口并发起轮换，响应返回前换号到 Bob -> Alice 轮换返回绝不得打断 Bob 的状态加载！
     await React.act(() => root.unmount());
@@ -831,13 +879,16 @@ test('桌面/编码 Agent 配置生成：.mcp.json 防入库泄密、Codex 纯 T
   assert.equal(resolveMcpEndpointUrl(null, '/api', 'https://www.dorami.cloud'), 'https://www.dorami.cloud/mcp');
   assert.equal(resolveMcpEndpointUrl('', 'https://api.dorami.cloud/api', 'https://read.dorami.cloud'), 'https://api.dorami.cloud/mcp');
   assert.equal(resolveMcpEndpointUrl('https://edge.dorami.cloud:8443/mcp', '/api', 'https://www.dorami.cloud'), 'https://edge.dorami.cloud:8443/mcp');
-  // 状态未返回、失败、相对路径、非 HTTP(S) 协议或畸形串时 isConfirmedMcpEndpoint 必为 false，禁止复制不可靠端点（F6）
+  // 状态未返回、失败、首尾空白/换行、Unicode Cc 控制字符（如 U+0085）、相对路径、非 HTTP(S) 协议或畸形串时 isConfirmedMcpEndpoint 必为 false（F6 R4）
   assert.equal(isConfirmedMcpEndpoint(null), false);
   assert.equal(isConfirmedMcpEndpoint(''), false);
   assert.equal(isConfirmedMcpEndpoint('not a URL'), false);
   assert.equal(isConfirmedMcpEndpoint('/mcp'), false);
   assert.equal(isConfirmedMcpEndpoint('ftp://example.org/mcp'), false);
   assert.equal(isConfirmedMcpEndpoint('http://'), false);
+  assert.equal(isConfirmedMcpEndpoint(' https://edge.dorami.cloud:8443/mcp'), false);
+  assert.equal(isConfirmedMcpEndpoint('https://edge.dorami.cloud:8443/mcp\n'), false);
+  assert.equal(isConfirmedMcpEndpoint('https://edge.dorami.cloud:8443/mcp\u0085x'), false);
   assert.equal(isConfirmedMcpEndpoint('https://evil.example/mcp\nx'), false);
   assert.equal(isConfirmedMcpEndpoint('https://evil.example/mcp with-space'), false);
   assert.equal(isConfirmedMcpEndpoint('http://127.0.0.1:8090/mcp'), true);
