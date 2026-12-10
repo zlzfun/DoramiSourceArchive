@@ -551,6 +551,279 @@ test('SettingsModal 组件级提交序列（F1）：同一打开弹窗从 Alice 
   }
 });
 
+test('FeedTokenSection + SettingsModal 轮换竞态（F5 R3）：切到 MCP 分区不丢新令牌；换号后旧轮换返回不卡死新账号 loading', async () => {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  const restoreGlobal = (key, val) => {
+    if (val === undefined) delete globalThis[key];
+    else globalThis[key] = val;
+  };
+
+  try {
+    const docStub = { nodeType: 9, addEventListener() {}, removeEventListener() {}, activeElement: null };
+    const container = {
+      nodeType: 1,
+      nodeName: 'DIV',
+      tagName: 'DIV',
+      namespaceURI: 'http://www.w3.org/1999/xhtml',
+      ownerDocument: docStub,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    docStub.documentElement = container;
+    globalThis.window = {
+      document: docStub,
+      location: { origin: 'https://reader.example' },
+      HTMLIFrameElement: class {},
+    };
+    docStub.defaultView = globalThis.window;
+    globalThis.document = docStub;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+    const modalSrc = read('frontend/src/components/SettingsModal.jsx');
+    const feedSrc = read('frontend/src/components/settings/FeedTokenSection.jsx');
+    const [{ code: modalCode }, { code: feedCode }] = await Promise.all([
+      transformWithOxc(
+        modalSrc.replace(/^import[\s\S]*?;\n/gm, '').replace('export default function SettingsModal', 'function SettingsModal'),
+        'SettingsModal.jsx',
+        { jsx: { runtime: 'classic' } },
+      ),
+      transformWithOxc(
+        feedSrc.replace(/^import[\s\S]*?;\n/gm, '').replace('export default function FeedTokenSection', 'function FeedTokenSection'),
+        'FeedTokenSection.jsx',
+        { jsx: { runtime: 'classic' } },
+      ),
+    ]);
+
+    const deferred = () => {
+      let resolve;
+      let reject;
+      const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+      return { promise, resolve, reject };
+    };
+
+    const fetchQueue = [];
+    const rotateQueue = [];
+    const fetchFeedToken = () => {
+      const d = deferred();
+      fetchQueue.push(d);
+      return d.promise;
+    };
+    const rotateFeedToken = () => {
+      const d = deferred();
+      rotateQueue.push(d);
+      return d.promise;
+    };
+    const runAction = async (fn, { setLoading, onSuccess } = {}) => {
+      setLoading?.(true);
+      try {
+        const res = await fn();
+        onSuccess?.(res);
+        return res;
+      } finally {
+        setLoading?.(false);
+      }
+    };
+
+    const Empty = () => null;
+    const feedDeps = {
+      React,
+      Fragment: React.Fragment,
+      useEffect: React.useEffect,
+      useRef: React.useRef,
+      useState: React.useState,
+      API_BASE_URL: '/api',
+      fetchFeedToken,
+      rotateFeedToken,
+      copyText: () => {},
+      runAction,
+      useConfirm: () => async () => true,
+      FEED_ENDPOINT_GROUPS: [],
+      feedEndpointExample: () => '',
+      feedEndpointParams: () => [],
+      feedEndpointUrl: () => '',
+      feedScopeLabel: () => '',
+    };
+    for (const icon of 'Check ChevronRight Copy Eye EyeOff KeyRound Loader2 RotateCw'.split(' ')) {
+      feedDeps[icon] = Empty;
+    }
+    const RealFeedTokenSection = new Function(...Object.keys(feedDeps), `${feedCode}\nreturn FeedTokenSection;`)(
+      ...Object.values(feedDeps),
+    );
+
+    let mcpReceivedToken = '';
+    function McpAccessSection(props) {
+      React.useLayoutEffect(() => {
+        mcpReceivedToken = props.sessionToken?.token || '';
+      });
+      return null;
+    }
+
+    function collectButtons(node, out = []) {
+      if (Array.isArray(node)) {
+        for (const c of node) collectButtons(c, out);
+        return out;
+      }
+      if (!React.isValidElement(node)) return out;
+      if (node.type === 'button') out.push(node);
+      if (node.props?.children) collectButtons(node.props.children, out);
+      return out;
+    }
+    function collectSpans(node, cls, out = []) {
+      if (Array.isArray(node)) {
+        for (const c of node) collectSpans(c, cls, out);
+        return out;
+      }
+      if (!React.isValidElement(node)) return out;
+      if (node.type === 'span' && String(node.props?.className || '').includes(cls)) out.push(node);
+      if (node.props?.children) collectSpans(node.props.children, cls, out);
+      return out;
+    }
+
+    let lastFeedTree = null;
+    function InspectedFeedSection(props) {
+      const tree = RealFeedTokenSection(props);
+      lastFeedTree = tree;
+      return null;
+    }
+    let switchToMcp = null;
+    function ModalStub({ open, children }) {
+      if (!open) return null;
+      const flat = [];
+      const walk = (n) => {
+        if (Array.isArray(n)) n.forEach(walk);
+        else if (React.isValidElement(n)) {
+          if (n.type === InspectedFeedSection) {
+            switchToMcp = n.props.onOpenMcp;
+            flat.push(n);
+          } else if (n.type === McpAccessSection) {
+            flat.push(n);
+          } else if (n.props?.children) {
+            walk(n.props.children);
+          }
+        }
+      };
+      walk(children);
+      return React.createElement(React.Fragment, null, ...flat);
+    }
+
+    const modalDeps = {
+      React,
+      useCallback: React.useCallback,
+      useEffect: React.useEffect,
+      useMemo: React.useMemo,
+      useRef: React.useRef,
+      useState: React.useState,
+      Modal: ModalStub,
+      markFeedbackSeen: () => {},
+      applyIssuedSessionToken,
+      createEmptySessionTokenState,
+      projectVisibleSessionToken,
+      reconcileSessionTokenWithServer,
+      resetSessionTokenState,
+      setSessionTokenRevealed,
+      FeedTokenSection: InspectedFeedSection,
+      McpAccessSection,
+      GUEST_LOCKED_SECTIONS: {},
+    };
+    for (const name of 'ArrowDownUp BookOpenText Info KeyRound Lock MessageSquare Package Palette Plug2 Rss User X AccountSection AppearanceSection ReadingSection SkillSection CredentialsSection FeedbackSection AboutSection OpmlSection GuestAccountSection GuestGate'.split(' ')) {
+      modalDeps[name] = Empty;
+    }
+    const SettingsModal = new Function(...Object.keys(modalDeps), `${modalCode}\nreturn SettingsModal;`)(
+      ...Object.values(modalDeps),
+    );
+
+    const root = createRoot(container);
+    const renderModal = (user) =>
+      React.act(() => {
+        root.render(
+          React.createElement(SettingsModal, {
+            open: true,
+            initialSection: 'feed',
+            username: user,
+            runtimeInfo: { account_role: 'user' },
+          }),
+        );
+      });
+
+    // 场景 A：Alice 在聚合接口点「签发令牌」，响应返回前切到「MCP 接入」卸载 FeedTokenSection -> 新令牌仍须送达 MCP 分区！
+    await renderModal('alice');
+    assert.equal(fetchQueue.length, 1);
+    await React.act(async () => {
+      fetchQueue.shift().resolve({ exists: false, token_preview: '' });
+    });
+    const issueBtn = collectButtons(lastFeedTree).find((b) => String(b.props.children).includes('签发令牌'));
+    assert.ok(issueBtn, '应渲染签发令牌按钮');
+    await React.act(async () => {
+      issueBtn.props.onClick();
+    });
+    assert.equal(rotateQueue.length, 1);
+    // 切换分区到 MCP（卸载 FeedTokenSection）
+    await React.act(async () => {
+      switchToMcp();
+    });
+    // 轮换响应在卸载后到达
+    await React.act(async () => {
+      rotateQueue.shift().resolve({ token: 'dfeed_alice_after_tab_switch', token_preview: 'dfeed_...tab1' });
+    });
+    assert.equal(mcpReceivedToken, 'dfeed_alice_after_tab_switch');
+
+    // 场景 B：重新以 Alice 打开聚合接口并发起轮换，响应返回前换号到 Bob -> Alice 轮换返回绝不得打断 Bob 的状态加载！
+    await React.act(() => root.unmount());
+    fetchQueue.length = 0;
+    rotateQueue.length = 0;
+    const root2 = createRoot(container);
+    const renderModal2 = (user) =>
+      React.act(() => {
+        root2.render(
+          React.createElement(SettingsModal, {
+            open: true,
+            initialSection: 'feed',
+            username: user,
+            runtimeInfo: { account_role: 'user' },
+          }),
+        );
+      });
+
+    await renderModal2('alice');
+    await React.act(async () => {
+      fetchQueue.shift().resolve({ exists: false, token_preview: '' });
+    });
+    const aliceIssueBtn = collectButtons(lastFeedTree).find((b) => String(b.props.children).includes('签发令牌'));
+    await React.act(async () => {
+      aliceIssueBtn.props.onClick();
+    });
+    assert.equal(rotateQueue.length, 1);
+
+    // 换号到 Bob（FeedTokenSection 保持挂载，触发 Bob 的 fetchFeedToken）
+    await renderModal2('bob');
+    assert.equal(fetchQueue.length, 1);
+
+    // Alice 的旧轮换响应在 Bob 状态 GET 完成前返回
+    await React.act(async () => {
+      rotateQueue.shift().resolve({ token: 'dfeed_alice_stale_rot', token_preview: 'dfeed_...alic' });
+    });
+    // Bob 的状态 GET 正常返回
+    await React.act(async () => {
+      fetchQueue.shift().resolve({ exists: true, token_preview: 'dfeed_...bob9' });
+    });
+
+    const tokenValSpans = collectSpans(lastFeedTree, 'token-val');
+    assert.equal(tokenValSpans.length, 1);
+    assert.equal(tokenValSpans[0].props.children, 'dfeed_...bob9', 'Bob 不得卡在「读取令牌状态…」或显示 Alice 预览');
+    const bobRotateBtn = collectButtons(lastFeedTree).find((b) => String(b.props.title || '').startsWith('重新生成'));
+    assert.ok(bobRotateBtn);
+    assert.equal(bobRotateBtn.props.disabled, false, 'Bob 的重新生成按钮不得被禁用');
+
+    await React.act(() => root2.unmount());
+  } finally {
+    restoreGlobal('window', prevWindow);
+    restoreGlobal('document', prevDocument);
+    restoreGlobal('IS_REACT_ACT_ENVIRONMENT', prevAct);
+  }
+});
+
 test('桌面/编码 Agent 配置生成：.mcp.json 防入库泄密、Codex 纯 TOML 与环境变量分离、端点可靠推导与非法 URL 拦截', () => {
   // 1) 端点可靠推导：同源 /api 与跨源 https://api.example/api 均不落回 127.0.0.1:8088
   assert.equal(resolveApiRoot('/api', 'https://www.dorami.cloud'), 'https://www.dorami.cloud/api');
@@ -558,10 +831,16 @@ test('桌面/编码 Agent 配置生成：.mcp.json 防入库泄密、Codex 纯 T
   assert.equal(resolveMcpEndpointUrl(null, '/api', 'https://www.dorami.cloud'), 'https://www.dorami.cloud/mcp');
   assert.equal(resolveMcpEndpointUrl('', 'https://api.dorami.cloud/api', 'https://read.dorami.cloud'), 'https://api.dorami.cloud/mcp');
   assert.equal(resolveMcpEndpointUrl('https://edge.dorami.cloud:8443/mcp', '/api', 'https://www.dorami.cloud'), 'https://edge.dorami.cloud:8443/mcp');
-  // 状态未返回或失败（url=null/空/含控制字符）时 isConfirmedMcpEndpoint 必为 false，禁止复制不可靠回退端点（F6）
+  // 状态未返回、失败、相对路径、非 HTTP(S) 协议或畸形串时 isConfirmedMcpEndpoint 必为 false，禁止复制不可靠端点（F6）
   assert.equal(isConfirmedMcpEndpoint(null), false);
   assert.equal(isConfirmedMcpEndpoint(''), false);
+  assert.equal(isConfirmedMcpEndpoint('not a URL'), false);
+  assert.equal(isConfirmedMcpEndpoint('/mcp'), false);
+  assert.equal(isConfirmedMcpEndpoint('ftp://example.org/mcp'), false);
+  assert.equal(isConfirmedMcpEndpoint('http://'), false);
   assert.equal(isConfirmedMcpEndpoint('https://evil.example/mcp\nx'), false);
+  assert.equal(isConfirmedMcpEndpoint('https://evil.example/mcp with-space'), false);
+  assert.equal(isConfirmedMcpEndpoint('http://127.0.0.1:8090/mcp'), true);
   assert.equal(isConfirmedMcpEndpoint('https://edge.dorami.cloud:8443/mcp'), true);
 
   const url = 'https://reader.example:8443/mcp';

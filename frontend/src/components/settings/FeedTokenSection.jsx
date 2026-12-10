@@ -53,10 +53,10 @@ export default function FeedTokenSection({
 
   const mountedRef = useRef(true);
   const statusReqSeqRef = useRef(0);
-  const sessionMetaRef = useRef({ epoch: currentEpoch, issueSeq: currentIssueSeq });
+  const sessionMetaRef = useRef({ epoch: currentEpoch, issueSeq: currentIssueSeq, username });
   useEffect(() => {
-    sessionMetaRef.current = { epoch: currentEpoch, issueSeq: currentIssueSeq };
-  }, [currentEpoch, currentIssueSeq]);
+    sessionMetaRef.current = { epoch: currentEpoch, issueSeq: currentIssueSeq, username };
+  }, [currentEpoch, currentIssueSeq, username]);
 
   const onServerStatusRef = useRef(onServerTokenStatus);
   useEffect(() => { onServerStatusRef.current = onServerTokenStatus; }, [onServerTokenStatus]);
@@ -69,6 +69,9 @@ export default function FeedTokenSection({
   useEffect(() => {
     const reqSeq = ++statusReqSeqRef.current;
     const { epoch: reqEpoch, issueSeq: reqIssueSeq } = sessionMetaRef.current;
+    setFeedToken(null);
+    setLoadFailed(false);
+    setRotating(false);
     setLoading(true);
     fetchFeedToken()
       .then((data) => {
@@ -100,17 +103,25 @@ export default function FeedTokenSection({
   });
 
   const handleRotate = () => {
-    // 作废此前在途的状态读取请求，防止旧预览迟到覆盖刚签发的明文
+    // 作废当前会话内早先在途的状态读取请求，防止旧预览迟到覆盖刚签发的明文
     statusReqSeqRef.current += 1;
     const reqEpoch = currentEpoch;
     const nextIssueSeq = currentIssueSeq + 1;
     const reqUsername = username;
+    const isSameOwner = () =>
+      mountedRef.current &&
+      sessionMetaRef.current.epoch === reqEpoch &&
+      sessionMetaRef.current.username === reqUsername;
+
     return runAction(() => rotateFeedToken(), {
       showToast,
-      setLoading: setRotating,
+      setLoading: (val) => {
+        if (isSameOwner()) setRotating(val);
+      },
       success: '已生成 个人聚合令牌',
       onSuccess: (result) => {
-        if (!mountedRef.current) return;
+        // 1) 先无条件上交父组件（由 SettingsModal 按 openRef/usernameRef/epoch 裁决）：
+        //    同一账号保持设置弹窗打开并在轮换期间切到「MCP 接入」导致本组件卸载时，MCP 分区仍能收到新签发明文。
         onTokenIssued?.({
           token: result.token,
           tokenPreview: result.token_preview,
@@ -118,6 +129,8 @@ export default function FeedTokenSection({
           issueSeq: nextIssueSeq,
           username: reqUsername,
         });
+        // 2) 本地状态更新与后续状态重读必须严格校验当前仍挂载且仍属同一账号/会话代次，绝不打断新账号的状态加载。
+        if (!isSameOwner()) return;
         setFeedToken((prev) => ({
           ...(prev || {}),
           exists: true,
@@ -129,7 +142,7 @@ export default function FeedTokenSection({
         const refreshSeq = ++statusReqSeqRef.current;
         fetchFeedToken()
           .then((data) => {
-            if (mountedRef.current && refreshSeq === statusReqSeqRef.current) {
+            if (isSameOwner() && refreshSeq === statusReqSeqRef.current) {
               setFeedToken(data);
               onServerStatusRef.current?.(data, { reqEpoch, reqIssueSeq: nextIssueSeq });
             }

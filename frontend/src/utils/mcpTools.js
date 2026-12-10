@@ -318,12 +318,20 @@ export function resolveApiRoot(apiBaseUrl = '/api', locationOrigin = '') {
 }
 
 /**
- * 判定后端 `/api/mcp/status` 是否已返回经过确认的有效 MCP 端点地址（未返回或读取失败时禁止复制配置）。
+ * 判定后端 `/api/mcp/status` 是否已返回经过确认的有效绝对 HTTP(S) MCP 端点地址
+ * （拒绝空串、相对路径 `/mcp`、非 HTTP(S) 协议如 `ftp://`、含空白/控制字符或不可解析串）。
  */
 export function isConfirmedMcpEndpoint(statusUrl) {
   const candidate = String(statusUrl ?? '').trim();
   // eslint-disable-next-line no-control-regex
-  return Boolean(candidate && !/[\u0000-\u001f\u007f]/.test(candidate));
+  if (!candidate || /[\u0000-\u001f\u007f\s]/.test(candidate)) return false;
+  if (!/^https?:\/\//i.test(candidate)) return false;
+  try {
+    const parsed = new URL(candidate);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
 }
 
 /**

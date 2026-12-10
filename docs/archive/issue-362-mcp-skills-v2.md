@@ -160,3 +160,8 @@
 - **F6(P2,区分 MCP 状态读取失败与服务已停止)**:`McpAccessSection` 独立维护 `statusLoadFailed`(配「读取失败 + 重试」),请求失败不再伪装成 `{ enabled: false, url: null }` 的「已停止」态;新增 `isConfirmedMcpEndpoint(status?.url)`,仅在后端返回有效端点后才启用配置与端点复制按钮。
 - **F10(P2,自定义非 `/api` 结尾网关前缀下载路径对齐)**:`buildSkillDownloadUrl` 对齐 `api.js` 与 `feedEndpoints.js` 约定,直接在 `resolveApiRoot` 后拼接 `/public/skill/daily-brief`,消除 `API_BASE_URL=/gateway` 时多拼一层 `/api` 的问题。
 - **F12 + F15(P3,手册单订阅 `dsub_` 适用工具说明与归档记录校准)**:`docs-site/features/integrations.md` 补齐 7 个 `dfeed_` 专属工具、1 个可选令牌目录工具与 5 个兼容 `dsub_` 的「订阅检索与播客」工具分类说明(F12);修正本文 §4 六档客户端配置与 §5 `tests/test_docs_index.py` 测试落点描述(F15)。
+
+### Wave 3 · R3(`codex exec` `gpt-6.2-astra` `xhigh`,复检 `1d320260..60859124`,5/7 关闭、收口余下 2 项状态与 URL 校验边界)
+
+- **F5(P2,轮换期间切分区不丢新令牌 & 换号后旧轮换响应不打断新账号状态加载)**:`FeedTokenSection.handleRotate` 在 `onSuccess` 中先将签发结果上交父组件 `onTokenIssued`(由 `SettingsModal` 按 `openRef`/`usernameRef`/`epoch` 裁决,确保同一会话切到「MCP 接入」导致子组件卸载后仍能收到新令牌),再通过 `isSameOwner()`(`mountedRef` + `epoch` + `username`)门控子组件本地 `setFeedToken`、`setRotating`、`statusReqSeqRef` 递增与后续 `fetchFeedToken()`,并在 `username` 变化时重置本地状态;补齐两个场景的 `SettingsModal` + `FeedTokenSection` 集成单测。
+- **F6(P2,确认端点严格校验绝对 HTTP(S) URL)**:`isConfirmedMcpEndpoint` 升级为校验 `http://` 或 `https://` 绝对 URL 且经 `new URL` 解析具有非空 `hostname`、不含空白与控制字符,拒绝 `'not a URL'`、`'/mcp'`、`'ftp://example.org/mcp'` 等无效串开放配置复制。
