@@ -27,15 +27,22 @@ function apiRoot() {
  * 文章按订阅裁剪、热点事件是全站，一枚令牌两种范围，写在卡头就只对得上其中一组。
  * 一行一个接口；点开一行是它的调用示例和它认的参数，同时只开一行，打开时全收起（五行一屏看全）。
  */
-export default function FeedTokenSection({ showToast, adminScope = false, onOpenMcp }) {
+export default function FeedTokenSection({
+  showToast,
+  adminScope = false,
+  sessionPlainToken = '',
+  onPlainTokenChange,
+  onOpenMcp,
+}) {
   const confirm = useConfirm();
   const [feedToken, setFeedToken] = useState(null);
   const [loading, setLoading] = useState(true);
   // 读取失败 ≠ 未签发:不知道有没有令牌时不给直接签发的入口,只给重试——否则已有令牌的人一点就把旧的换掉了(检视首轮 P2)
   const [loadFailed, setLoadFailed] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
-  const [plainToken, setPlainToken] = useState('');   // 明文仅本次生成后可见
-  const [revealed, setRevealed] = useState(false);
+  const [localPlainToken, setLocalPlainToken] = useState('');   // 明文仅本次设置会话内生成后可见
+  const [revealed, setRevealed] = useState(() => Boolean(sessionPlainToken));
+  const plainToken = localPlainToken || sessionPlainToken;
   const [rotating, setRotating] = useState(false);
   const [copiedKey, setCopiedKey] = useState('');
   const [openKey, setOpenKey] = useState('');   // 点开的那一行(接口 key);'' = 全收起
@@ -66,7 +73,8 @@ export default function FeedTokenSection({ showToast, adminScope = false, onOpen
     setLoading: setRotating,
     success: '已生成 个人聚合令牌',
     onSuccess: (result) => {
-      setPlainToken(result.token);
+      setLocalPlainToken(result.token);
+      onPlainTokenChange?.(result.token);
       setRevealed(true);
       // 新令牌从零算起:旧令牌的使用情况不带过来(随后的重读以服务器为准)
       setFeedToken(prev => ({ ...(prev || {}), exists: true, token_preview: result.token_preview, last_used_at: null, usage_calls: 0 }));

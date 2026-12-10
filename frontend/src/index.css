@@ -4312,7 +4312,8 @@ input[type="radio"] {
   /* 接口清单(设置 → 聚合接口,issue #315):按取到的范围分组,组头 = 组名 + 范围签;一行一个接口(.ep 是可点开的
      端点行,收起时与 .endpoint 同高同底),点开是这条接口的调用示例与它认的参数。▸ 与 .scope-note 同一枚图形字符。 */
   .ep-group { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; margin-top: 18px; }
-  .ep-group + .ep { margin-top: 8px; }
+  .ep-group + .ep,
+  .ep-group + .tools { margin-top: 8px; }
   .ep { margin-top: 6px; background: var(--dorami-well); border-radius: var(--r-control); }
   .ep > summary { list-style: none; cursor: pointer; margin-top: 0; background: none; }
   .ep > summary::-webkit-details-marker { display: none; }
@@ -4368,7 +4369,7 @@ input[type="radio"] {
   /* MCP 工具清单:hairline 行表 */
   .tools { margin-top: 16px; border-top: 1px solid var(--dorami-border); }
   .tool-row {
-    display: grid; grid-template-columns: 168px 1fr auto; gap: 12px; align-items: baseline;
+    display: grid; grid-template-columns: 196px 1fr auto; gap: 12px; align-items: baseline;
     padding: 9px 2px; border-bottom: 1px solid var(--dorami-border);
   }
   .tool-row:last-child { border-bottom: none; }

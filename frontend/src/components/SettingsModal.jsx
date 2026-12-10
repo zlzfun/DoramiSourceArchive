@@ -81,11 +81,18 @@ export default function SettingsModal({ open, initialSection, onClose, theme, on
   );
 
   const [active, setActive] = useState('account');
+  // 本次设置柜打开期间刚签发/重置的明文 dfeed_ 令牌（关闭弹窗或切换账号即清空），方便紧接着切到「MCP 接入」直接复制带真令牌的配置。
+  const [sessionFeedToken, setSessionFeedToken] = useState('');
 
-  // 打开时落到深链分区。
+  // 打开时落到深链分区；关闭或换号时清空内存明文令牌。
   useEffect(() => {
     if (open) setActive(initialSection || 'account');
+    else setSessionFeedToken('');
   }, [open, initialSection]);
+
+  useEffect(() => {
+    setSessionFeedToken('');
+  }, [username]);
 
   // 打开反馈分区即视为已读:上报 mark-seen(fire-and-forget)+ 通知 App 清角标。
   useEffect(() => {
@@ -159,12 +166,20 @@ export default function SettingsModal({ open, initialSection, onClose, theme, on
               <OpmlSection showToast={showToast} />
             )}
             {activeSection.id === 'feed' && !isGuest && (
-              <FeedTokenSection showToast={showToast} adminScope={isAdmin} onOpenMcp={() => setActive('mcp')} />
+              <FeedTokenSection
+                showToast={showToast}
+                adminScope={isAdmin}
+                sessionPlainToken={sessionFeedToken}
+                onPlainTokenChange={setSessionFeedToken}
+                onOpenMcp={() => setActive('mcp')}
+              />
             )}
             {activeSection.id === 'mcp' && !isGuest && (
               <McpAccessSection
                 showToast={showToast}
                 canManage={adminConsole && collectorEnabled}
+                adminScope={isAdmin}
+                plainToken={sessionFeedToken}
                 onOpenFeed={() => setActive('feed')}
               />
             )}

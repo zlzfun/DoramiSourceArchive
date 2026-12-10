@@ -1,6 +1,6 @@
 # MCP Server 2.0 与 Agent 技能包智能升级方案(issue #362)
 
-> 状态:进行中
+> 状态:归档(2026-12-10 三批全部落地:Wave 1 PR #363、Wave 2 PR #364、Wave 3 前端接入与对账守卫,开发版 3.72.0-alpha)
 > 关联 Issue:[#362](https://github.com/zlzfun/DoramiSourceArchive/issues/362) · [#223](https://github.com/zlzfun/DoramiSourceArchive/issues/223)(事件层 wave 3 MCP 查询)
 > 实现方:Antigravity Gemini 4 Carbon High;检视方:Codex(`gpt-6.2-astra` `xhigh`)
 
@@ -54,7 +54,7 @@
 - **全面声明 `ToolAnnotations(readOnlyHint=True, ...)`** 并将 `MCP_TOOLS_MANIFEST` 收敛至 `src/mcp_server.py` 单点导出,补齐与 `FastMCP.list_tools()` 的对账单测;
 - **热点事件上云(推进 #223)**:新增 `get_hot_events` 与 `get_event_detail`(仅认 `dfeed_` 个人聚合令牌,复用 `services/event_board.read_board` / `read_event` 并接入 `token_delivery_usage` 计量)。
 
-### Wave 2:「我关心的内容」智能层工具、播客原稿片段检索、MCP Prompts 与技能包 v2(第二批,实现完成待检视)
+### Wave 2:「我关心的内容」智能层工具、播客原稿片段检索、MCP Prompts 与技能包 v2(第二批,PR #364 已合入 `main` `17821bbf`)
 
 - 修复 `services/article_time.py` 小写 `'z'` RFC 3339 时间戳归一化(Wave 1 R4 观察项收口);
 - 新增 6 个纯只读智能工具(MCP 工具总数扩至 13 个,全部 `async` + `run_in_threadpool` + `_READONLY_ANNOTATIONS` + 前置参数/NUL 校验 + 含凭证私有源 `external_ai_allowed_source_ids` 统一剥离 + `token_delivery_usage` 计量):
@@ -67,11 +67,12 @@
 - 注册 4 个 `@mcp.prompt()` 快捷交互提示词(`what_i_care_about`、`today_brief`、`hot_events`、`topic_deep_dive`)并导出 `MCP_PROMPTS_MANIFEST`;
 - 重构技能包 `src/skill_templates/dorami-daily-brief/SKILL.md` 为涵盖 13 个 MCP 2.0 工具的渐进式取数情报技能(明确禁止在 MCP 已由 Header 鉴权时盲目向用户索要明文令牌),并新增免 Cookie 公开下载端点 `GET /api/public/skill/daily-brief`(纳入 `READER_API_PREFIXES`,在 `role=collector` 下返回 403)。
 
-### Wave 3:「设置 → 接入集成」桌面/编码 Agent 零摩擦接入与对账守卫(第三批,待开工)
+### Wave 3:「设置 → 接入集成」桌面/编码 Agent 零摩擦接入与对账守卫(第三批,本批完成)
 
-- 前端工具清单单一事实来源 + `frontend/test/mcpTools.test.mjs`(待建)自动对账守卫;
-- 刚签发令牌会话态下的内联配置填充与 Claude Code / Codex / Cursor 一键 CLI 配置格式;
-- 技能包多客户端目录与直装命令;隔离沙箱 Playwright 验证并交付用户目检。
+- 新增前端单一事实来源 `frontend/src/utils/mcpTools.js` + 源码对账测试 `frontend/test/mcpTools.test.mjs`(直接解析 `src/mcp_server.py`、`src/services/token_usage.py` 与 `src/api/skill_router.py`,逐项核验 13 个工具、4 个 Prompt、必填/可选参数顺序、只读注解、鉴权作用域、交付计量通道与读者面禁用架构词守卫);
+- `SettingsModal.jsx` 维护单次弹窗会话内的刚签发明文 `dfeed_` 令牌态(关闭设置或切换账户立即清空),使在「聚合接口」签发/重置令牌后紧接着切换到「MCP 接入」即可一键复制已预填真实令牌的配置;
+- `McpAccessSection.jsx` 新增 `Claude CLI`(`claude mcp add --transport http`,Shell 单引号字面量防展开)与 `Claude / Cursor`、`Codex`、`OpenCode`、`URL` 五档切换,按取数范围分组渲染全部 13 个工具与 4 个快捷提示词,并将 `.tool-row` 首列放宽至 `196px` 避免长工具名断词;
+- `SkillSection.jsx` 切换至免 Cookie 公开下载端点 `/api/public/skill/daily-brief`,支持 `Claude Code`(`~/.claude/skills/`)、`Codex`(`~/.codex/skills/`)、`Cursor`(`~/.cursor/skills/`)三档目录切换与终端一行 `curl + unzip` 安装命令复制;同步更新 `docs-site/features/integrations.md` 用户手册。
 
 ## 5. 检视记录
 

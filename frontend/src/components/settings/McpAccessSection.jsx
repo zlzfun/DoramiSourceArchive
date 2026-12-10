@@ -1,51 +1,18 @@
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { Check, ChevronRight, Copy } from 'lucide-react';
 import { fetchMcpStatus, toggleMcp } from '../../api';
 import { MCP_URL } from '../../config';
 import { copyText } from '../../utils/clipboard';
 import { runAction } from '../../utils/runAction';
-
-// 五个 MCP 工具，顺序照样页(list_sources 建议首先调用 → 检索工具垫后)。
-// v3.30 检索扶正波:两个检索工具改 FTS5 全文检索芯,不再依赖 RAG 开关。
-const TOOLS = [
-  {
-    name: 'list_sources',
-    desc: '列出全部数据来源与内容类型，建议首先调用。',
-    params: '（无参数）',
-  },
-  {
-    name: 'browse_articles',
-    desc: '按来源 / 类型 / 日期区间条件过滤浏览。',
-    params: 'source_id?, content_type?, publish_date_start?, publish_date_end?, has_content?, limit?, skip?, subscription_token?',
-  },
-  {
-    name: 'get_article',
-    desc: '按 ID 取单篇完整内容（含正文与扩展元数据）。',
-    params: 'article_id, subscription_token?',
-  },
-  {
-    name: 'search_articles',
-    desc: '关键词全文搜索（标题+正文，中英文皆可），按发布日期倒序。',
-    params: 'query, top_k?, content_type?, source_id?, publish_date_gte?, subscription_token?',
-  },
-  {
-    name: 'get_rag_context',
-    desc: '关键词检索后组装可直接拼入 System Prompt 的上下文串。',
-    params: 'query, top_k?, max_chars?, content_type?, source_id?, publish_date_gte?, subscription_token?',
-  },
-];
-
-// 配置格式与适用客户端(按格式联动,2026-07 查证):
-// - mcpServers JSON 是 Claude Code 系事实标准,Claude Desktop/Cursor/Windsurf/Cline 同 schema;
-// - Codex CLI 用 TOML([mcp_servers.<name>],远程服务器 url + bearer_token_env_var),不吃 mcpServers JSON;
-// - OpenCode 用 opencode.json 的 mcp 键,自成一格;
-// - URL 直连适用任何支持 streamable-HTTP 的 MCP 客户端(在线接入 Claude.ai Projects/Coze 也走它)。
-const FORMAT_TARGETS = {
-  claude: ['Claude Code', 'Claude Desktop', 'Cursor', 'Windsurf', 'Cline'],
-  opencode: ['OpenCode'],
-  codex: ['Codex CLI'],
-  url: ['Claude.ai Projects', 'Coze', 'streamable-HTTP 客户端'],
-};
+import {
+  MCP_CLIENT_FORMATS,
+  MCP_PROMPTS,
+  MCP_TOOLS,
+  MCP_TOOL_GROUPS,
+  buildMcpClientConfig,
+  formatMcpParams,
+  mcpToolScopeLabel,
+} from '../../utils/mcpTools';
 
 /** 复制小钮：图标随复制状态在 Copy / Check 间切换。 */
 function CopyBtn({ text, label, copiedKey, itemKey, onCopy, title }) {
@@ -62,16 +29,36 @@ function CopyBtn({ text, label, copiedKey, itemKey, onCopy, title }) {
   );
 }
 
+/** 单行 MCP 工具或 Prompt（复用同一行渲染以保持说明位单一出处）。 */
+function McpEntryRow({ entry }) {
+  const params = formatMcpParams(entry);
+  return (
+    <div className="tool-row">
+      <span className="tool-name">{entry.name}</span>
+      <span className="tool-desc">
+        {entry.desc}
+        <span className="p" title={params}>{params}</span>
+      </span>
+      <span />
+    </div>
+  );
+}
+
 /**
- * MCP 接入（设置柜·接入集成组）：端点 + 客户端配置 + 工具清单。
- * 前身是接入集成页签的 MCP 大卡（并入设置波）；原「服务」区随开关并入退役（用户拍板）——
- * canManage（管理台界面的 admin）时头部渲染启停 switch（switch 即状态，替代状态章）。
- * 读者观感（含 admin 在阅读器界面）：无开关、无管理面文案，「启停与取数范围」走读者版说明。
+ * MCP 接入（设置柜·接入集成组）：端点 + 桌面/编码 Agent 客户端配置 + 13 工具分组清单 + 4 快捷提示词。
+ * canManage（管理台界面的 admin）时头部渲染启停 switch（switch 即状态，替代状态章）；
+ * 若同次设置会话内刚在「聚合接口」签发了明文 dfeed_ 令牌，经 plainToken 自动带入配置代码块，实现一键复制直连。
  */
-export default function McpAccessSection({ showToast, canManage = false, onOpenFeed }) {
+export default function McpAccessSection({
+  showToast,
+  canManage = false,
+  adminScope = false,
+  plainToken = '',
+  onOpenFeed,
+}) {
   const [status, setStatus] = useState(null);
-  const [codeKind, setCodeKind] = useState('claude');   // claude | opencode | codex | url
-  const [stoppedConfigOpen, setStoppedConfigOpen] = useState(false);  // 停止时接入配置默认折叠
+  const [codeKind, setCodeKind] = useState('claude');
+  const [stoppedConfigOpen, setStoppedConfigOpen] = useState(false);
   const [copiedKey, setCopiedKey] = useState('');
   const [toggling, setToggling] = useState(false);
 
@@ -84,10 +71,9 @@ export default function McpAccessSection({ showToast, canManage = false, onOpenF
       .catch(() => setStatus({ enabled: false, url: null }));
   }, []);
 
-  // 其它入口启停 MCP 后广播该事件,本区状态跟随同步(事件通道保留,当前唯一开关就在本区)。
   useEffect(() => {
     const handleMcpChanged = (event) => {
-      setStatus(prev => ({ ...(prev || {}), enabled: event.detail?.enabled ?? false }));
+      setStatus((prev) => ({ ...(prev || {}), enabled: event.detail?.enabled ?? false }));
     };
     window.addEventListener('dorami-mcp-changed', handleMcpChanged);
     return () => window.removeEventListener('dorami-mcp-changed', handleMcpChanged);
@@ -97,7 +83,7 @@ export default function McpAccessSection({ showToast, canManage = false, onOpenF
     setToggling(true);
     try {
       const data = await toggleMcp();
-      setStatus(prev => ({ ...(prev || {}), enabled: data.enabled }));
+      setStatus((prev) => ({ ...(prev || {}), enabled: data.enabled }));
       window.dispatchEvent(new CustomEvent('dorami-mcp-changed', { detail: { enabled: data.enabled } }));
       showToastRef.current?.(data.enabled ? '已启动 MCP 服务' : '已停止 MCP 服务', data.enabled ? 'success' : 'info');
     } catch {
@@ -107,44 +93,16 @@ export default function McpAccessSection({ showToast, canManage = false, onOpenF
     }
   };
 
-
-  const mcpUrl = status?.url ?? MCP_URL;
-  const mcpJson = JSON.stringify({
-    mcpServers: {
-      'dorami-archive': {
-        type: 'http',
-        url: mcpUrl,
-        headers: { Authorization: 'Bearer dfeed_你的令牌' },
-      },
-    },
-  }, null, 2);
-  // OpenCode 用 mcp 字段组织远程 MCP,与 mcpServers 系不同构(字段随客户端版本可能有差异)
-  const opencodeJson = JSON.stringify({
-    mcp: {
-      'dorami-archive': {
-        type: 'remote',
-        url: mcpUrl,
-        enabled: true,
-        headers: { Authorization: 'Bearer dfeed_你的令牌' },
-      },
-    },
-  }, null, 2);
-  // Codex CLI 用 TOML(~/.codex/config.toml):远程服务器 = url + bearer_token_env_var
-  // (指向环境变量名,令牌值不落配置文件)
-  const codexToml = [
-    '# ~/.codex/config.toml',
-    '[mcp_servers.dorami-archive]',
-    `url = "${mcpUrl}"`,
-    'bearer_token_env_var = "DORAMI_TOKEN"',
-    '# 令牌放环境变量:export DORAMI_TOKEN=dfeed_你的令牌',
-  ].join('\n');
-
   const handleCopy = (text, key, label) => runAction(() => copyText(text), {
     showToast: (m, t) => showToastRef.current?.(m, t),
     success: `已复制 ${label}`,
     error: '复制失败，请手动选择文本复制',
     onSuccess: () => { setCopiedKey(key); setTimeout(() => setCopiedKey(''), 1600); },
   });
+
+  const mcpUrl = status?.url ?? MCP_URL;
+  const activeFormat = MCP_CLIENT_FORMATS.find((item) => item.key === codeKind) || MCP_CLIENT_FORMATS[0];
+  const codeText = buildMcpClientConfig(activeFormat.key, mcpUrl, plainToken);
 
   const enabled = status?.enabled ?? false;
   const mcpStamp = status === null
@@ -153,14 +111,8 @@ export default function McpAccessSection({ showToast, canManage = false, onOpenF
       ? { cls: 'stamp-ok', label: '运行中' }
       : { cls: 'stamp-bad', label: '已停止' };
   const showConfig = enabled || stoppedConfigOpen;
-  const codeText = codeKind === 'url' ? mcpUrl
-    : codeKind === 'opencode' ? opencodeJson
-    : codeKind === 'codex' ? codexToml
-    : mcpJson;
-
   const copyProps = { copiedKey, onCopy: handleCopy };
 
-  // 接入配置块：端点行 + 格式 mini-seg + 代码块。运行时直接展开，停止时折叠到展开器后。
   const configBlock = (
     <>
       <div className="endpoint">
@@ -172,7 +124,7 @@ export default function McpAccessSection({ showToast, canManage = false, onOpenF
         {codeText}
         <CopyBtn
           text={codeText}
-          label={codeKind === 'url' ? 'MCP 端点' : '客户端配置'}
+          label={activeFormat.copyLabel}
           itemKey="mcp-code"
           {...copyProps}
         />
@@ -185,7 +137,6 @@ export default function McpAccessSection({ showToast, canManage = false, onOpenF
       <div className="card-head">
         <span className="sett-lbl">MCP 服务</span>
         {canManage ? (
-          /* admin:启停 switch 即状态,不再叠状态章(原「服务」区并入,用户拍板) */
           <button
             type="button"
             role="switch"
@@ -200,14 +151,14 @@ export default function McpAccessSection({ showToast, canManage = false, onOpenF
         )}
         {showConfig && (
           <span className="mini-seg" style={{ marginLeft: 'auto' }} role="group" aria-label="配置格式">
-            {[['claude', 'Claude Code'], ['opencode', 'OpenCode'], ['codex', 'Codex'], ['url', 'URL']].map(([kind, label]) => (
+            {MCP_CLIENT_FORMATS.map((fmt) => (
               <button
-                key={kind}
+                key={fmt.key}
                 type="button"
-                className={`mini-seg-btn ${codeKind === kind ? 'is-on' : ''}`}
-                onClick={() => setCodeKind(kind)}
+                className={`mini-seg-btn ${activeFormat.key === fmt.key ? 'is-on' : ''}`}
+                onClick={() => setCodeKind(fmt.key)}
               >
-                {label}
+                {fmt.label}
               </button>
             ))}
           </span>
@@ -219,7 +170,7 @@ export default function McpAccessSection({ showToast, canManage = false, onOpenF
           <button
             type="button"
             className="integ-collapse-btn"
-            onClick={() => setStoppedConfigOpen(o => !o)}
+            onClick={() => setStoppedConfigOpen((o) => !o)}
             aria-expanded={stoppedConfigOpen}
           >
             <ChevronRight
@@ -231,10 +182,8 @@ export default function McpAccessSection({ showToast, canManage = false, onOpenF
         </>
       )}
 
-      {/* 适用面随所选格式联动(mcpServers JSON ≠ 万能:Codex 走 TOML、OpenCode 自成一格) */}
-      {/* 这一格式能用在哪些客户端(数据);令牌在「聚合接口」分区,给一枚直达的链接,不写一句话指路(issue #291) */}
       <div className="targets">
-        {(FORMAT_TARGETS[codeKind] || FORMAT_TARGETS.claude).map(t => <span key={t} className="target-chip">{t}</span>)}
+        {activeFormat.targets.map((t) => <span key={t} className="target-chip">{t}</span>)}
         {onOpenFeed && (
           <button type="button" className="sett-link inline-flex items-center gap-0.5" style={{ marginLeft: 'auto' }} onClick={onOpenFeed}>
             聚合接口令牌 <ChevronRight className="h-3.5 w-3.5" />
@@ -244,18 +193,29 @@ export default function McpAccessSection({ showToast, canManage = false, onOpenF
 
       <div className="tools-head">
         <span className="tools-title">可用工具</span>
-        <span className="tools-n">{TOOLS.length}</span>
+        <span className="tools-n">{MCP_TOOLS.length}</span>
+      </div>
+      {MCP_TOOL_GROUPS.map((group) => (
+        <Fragment key={group.key}>
+          <div className="ep-group">
+            <span className="sett-lbl">{group.label}</span>
+            <span className="target-chip">{mcpToolScopeLabel(group, adminScope)}</span>
+          </div>
+          <div className="tools">
+            {group.tools.map((tool) => (
+              <McpEntryRow key={tool.name} entry={tool} />
+            ))}
+          </div>
+        </Fragment>
+      ))}
+
+      <div className="tools-head">
+        <span className="tools-title">快捷提示词</span>
+        <span className="tools-n">{MCP_PROMPTS.length}</span>
       </div>
       <div className="tools">
-        {TOOLS.map(tool => (
-          <div key={tool.name} className="tool-row">
-            <span className="tool-name">{tool.name}</span>
-            <span className="tool-desc">
-              {tool.desc}
-              <span className="p" title={tool.params}>{tool.params}</span>
-            </span>
-            <span />
-          </div>
+        {MCP_PROMPTS.map((prompt) => (
+          <McpEntryRow key={prompt.name} entry={prompt} />
         ))}
       </div>
 
@@ -263,11 +223,11 @@ export default function McpAccessSection({ showToast, canManage = false, onOpenF
         <summary>启停与取数范围</summary>
         {canManage ? (
           <p>
-            MCP 服务随后端进程启停，无需单独部署，启停由管理员统一控制。管理员会话检索全库；携带 dfeed_ / dsub_ 令牌的调用硬限定到该令牌的订阅范围（仅 <code className="font-mono">list_sources</code> 例外，可直接列目录）。管理员的 dfeed_ 令牌不受此限，检索全库。
+            MCP 服务随后端进程启停，全部工具均为纯只读（已声明 <code className="font-mono">readOnlyHint</code>）。「个人偏好与早报」「全站热点与精选」要求 <code className="font-mono">dfeed_</code> 个人聚合令牌（<code className="font-mono">list_sources</code> 可直接列公开来源目录）；「订阅检索与播客」同时支持 <code className="font-mono">dfeed_</code> 与 <code className="font-mono">dsub_</code>，管理员的 <code className="font-mono">dfeed_</code> 令牌可检索全站公开内容。隐藏来源与带私有凭据的来源一律不对外返回。
           </p>
         ) : (
           <p>
-            MCP 服务由管理员统一开启。携带你的 dfeed_ / dsub_ 令牌的调用会限定在你的订阅范围（仅 <code className="font-mono">list_sources</code> 例外，可直接列目录）。
+            MCP 服务由管理员统一开启，全部工具均为纯只读。「个人偏好与早报」与「全站热点与精选」使用你的 <code className="font-mono">dfeed_</code> 个人聚合令牌（<code className="font-mono">list_sources</code> 可直接列公开来源目录）；「订阅检索与播客」限定在你已订阅的来源范围内。
           </p>
         )}
       </details>
