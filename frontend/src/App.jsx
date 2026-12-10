@@ -23,7 +23,7 @@ import TabErrorBoundary from './components/TabErrorBoundary';
 import AiGradientDefs from './components/AiGradientDefs';
 import { useTheme } from './theme';
 import { avatarInitial, avatarHue } from './utils/avatarColor';
-import { authGeneration, bumpAuthGeneration, fetchAuthSession, fetchFeedbackUnreadCount, fetchFetchers, fetchRuntimeInfo, loginAdmin, logoutAdmin, startGuestSession } from './api';
+import { authGeneration, bumpAuthGeneration, fetchAuthSession, fetchFeedbackUnreadCount, fetchFetchers, fetchRuntimeInfo, loginAdmin, logoutAdmin, setSupportedMediaVariants, startGuestSession } from './api';
 import RunningWidget from './components/RunningWidget';
 import { useRunningProgress } from './hooks/useRunningProgress';
 import { usePolling } from './hooks/usePolling';
@@ -129,6 +129,7 @@ const INITIAL_RUNTIME = {
   personal_digest_enabled: false,
   // 读者点播能力位(issue #137):总闸 ∧ 本部署真能跑;未知时按不可用,宁可晚一拍画入口。
   ondemand: { podcast: false, article: false },
+  media_variants: [],
   default_surface: 'console',
 };
 
@@ -244,6 +245,7 @@ export default function App() {
   const [availableFetchers, setAvailableFetchers] = useState([]);
   const [runtimeInfo, setRuntimeInfo] = useState(INITIAL_RUNTIME);
   const [runtimeLoaded, setRuntimeLoaded] = useState(false);
+  const [runtimeGen, setRuntimeGen] = useState(-1);
   const [authState, setAuthState] = useState({ status: 'checking', user: null });
   // ── 游客(issue #213)──
   // guestAccessEnabled:匿名会话载荷 / runtime 的总闸位,登录页据此显示「游客登录」。
@@ -536,7 +538,9 @@ export default function App() {
       const gen = authGeneration();
       const runtime = await fetchRuntimeInfo();
       if (gen !== authGeneration()) return null; // 途中换了身份:旧身份的能力位作废
+      setSupportedMediaVariants(runtime?.media_variants);
       setRuntimeInfo(runtime);
+      setRuntimeGen(gen);
       return runtime;
     } catch {
       return null;
@@ -546,6 +550,7 @@ export default function App() {
   const loadRuntimeAndFetchers = useCallback(async (quiet = false) => {
     if (runtimeLoadingRef.current) return;
     runtimeLoadingRef.current = true;
+    let attemptGen = authGeneration();
     try {
       // 拉取途中 Cookie 换过身份(续期与登录交错,检视 R2 观察项)就丢弃旧身份的能力位、按新身份重拉,
       // 免得晚到的旧 runtime 盖住新会话。代次只在认证队列里推进,换身份是有限次的,循环必然收敛。
@@ -553,10 +558,13 @@ export default function App() {
       let gen;
       for (;;) {
         gen = authGeneration();
+        attemptGen = gen;
         runtime = await fetchRuntimeInfo();
         if (gen === authGeneration()) break;
       }
+      setSupportedMediaVariants(runtime?.media_variants);
       setRuntimeInfo(runtime);
+      setRuntimeGen(gen);
       // 能力位就绪即放行主界面渲染(issue #358 Wave P1):避免落读者面的 admin 多等一轮跨境 /api/fetchers RTT。
       setRuntimeLoaded(true);
       if (runtime.collector_enabled) {
@@ -576,6 +584,7 @@ export default function App() {
         setAvailableFetchers([]);
       }
     } catch (error) {
+      if (attemptGen === authGeneration()) setSupportedMediaVariants([]);
       if (!quiet) showToast(error.message || `网络连接异常，无法获取后端数据。`, 'error');
     } finally {
       // 能力已就绪（成功或失败都放行渲染，失败时退回非乐观默认）
@@ -598,13 +607,13 @@ export default function App() {
   // 失败自愈(v3.32):runtime 拉取失败时能力位以全 false 落地(FAB/管理页签随之消失),
   // 而重拉闸门 runtimeLoaded 已置真、不会再试——dev 后端重启/热重载的窗口期一旦撞上,
   // 就会卡死在「什么都没启用」的假象里,看起来像"配置丢了"(DB 其实原样)。
-  // 以 account_role 缺失为「从未成功载入」的哨兵,安静地每 3s 重拉直到成功。
+  // 以 account_role 缺失或 runtimeGen 落后于当前 authGeneration(游客静默续期后新会话首次探测失败,Codex P2-2)为哨兵,安静地每 3s 重拉直到同步。
   useEffect(() => {
     if (authState.status !== 'authenticated' || !runtimeLoaded) return undefined;
-    if (runtimeInfo.account_role) return undefined; // 已成功载入过,无需自愈
+    if (runtimeInfo.account_role && runtimeGen === authGeneration()) return undefined;
     const timer = setInterval(() => { loadRuntimeAndFetchers(true); }, 3000);
     return () => clearInterval(timer);
-  }, [authState.status, runtimeLoaded, runtimeInfo.account_role, loadRuntimeAndFetchers]);
+  }, [authState.status, runtimeLoaded, runtimeInfo.account_role, runtimeGen, loadRuntimeAndFetchers]);
 
   useEffect(() => {
     let mounted = true;
@@ -651,6 +660,8 @@ export default function App() {
   useEffect(() => {
     const resetToAnonymous = () => {
       bumpAuthGeneration();
+      setSupportedMediaVariants([]);
+      setRuntimeGen(-1);
       setAuthState({ status: 'anonymous', user: null });
       setAvailableFetchers([]);
       setRuntimeInfo(INITIAL_RUNTIME);
@@ -681,6 +692,7 @@ export default function App() {
             if (session.guest_access_enabled) {
               const guest = await startGuestSession('return');
               bumpAuthGeneration();
+              setRuntimeGen(-1);
               setAuthState({ status: 'authenticated', user: guest.user });
               setRuntimeLoaded(false);
               setReaderEpoch((n) => n + 1);
@@ -760,6 +772,8 @@ export default function App() {
     // 身份切换(检视 F2 / F5):同一批更新里卸载主界面(旧游客阅读器来不及消费回跳)、复位 runtime,
     // 由载入 effect 拉新账号的 runtime 后重新挂载;管理员这次也落阅读器(回原处),不按默认落地界面去管理台。
     enterReader();
+    setSupportedMediaVariants([]);
+    setRuntimeGen(-1);
     setRuntimeInfo(INITIAL_RUNTIME);
     setRuntimeLoaded(false);
     handleLoginComplete(session, opts);
@@ -838,6 +852,8 @@ export default function App() {
     } finally {
       // 退出登录:播放器随阅读器卸载而停止;同一标签页的会话恢复也清掉(issue #199)
       try { clearPlayerSession(window.sessionStorage); } catch { /* 存储不可用即无可清 */ }
+      setSupportedMediaVariants([]);
+      setRuntimeGen(-1);
       setAuthState({ status: 'anonymous', user: null });
       setAvailableFetchers([]);
       setRuntimeInfo(INITIAL_RUNTIME);

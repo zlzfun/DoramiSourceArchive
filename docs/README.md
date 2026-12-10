@@ -84,7 +84,6 @@
 
 ## plans/ —— 活跃方案(☐ 进行中 / 排队中;落地后归档)
 
-- ☐ [plans/issue-358-cross-border-acceleration.md](./plans/issue-358-cross-border-acceleration.md) — **外网跨境与小带宽接入加速(issue #358)**:1Mbps 出口限速实测归因与三波方案(P0 静态预压缩 / 动态 JSON 压缩 / `/assets/` 长缓存 / 双跳流式与同步流透传;P1 前端请求去重、字体表重排与按需分包;P2 有界 WebP 阅读派生图与详情 SQLite 线程化)。
 - ☐ [plans/issue-298-interest-governance.md](./plans/issue-298-interest-governance.md) — 候选治理、私有条件／话题匹配、审核通知与早报价值优先；持续验证已停止，当前为存量修复与提交整理，工程回归和语义质量分列。
 - ☐ [#313 公共日报跨天去重](plans/issue-313-cross-day-dedup.md) — 逐批取证、双侧事实与盲测验收门槛。
 
@@ -105,6 +104,8 @@
 静默仪器各工作区的 HTML 设计样页(`dorami-*-quiet.html`)与多页样页目录(`podcast-player/`、`social-translate/`、`visual-refine-final/`),`index.css` 注释以「刻度 1:1 取自」引用之;逐页对应的波次 / issue / 现行与否见 README。历史样页(登录探索、凭据柜、入口分析)在 `archive/design/`。`pr-assets/` 是 PR 配图。
 
 ## archive/ —— 已完结方案与执行记录(⊘ 归档;索引 [archive/README.md](./archive/README.md))
+
+- ⊘ [archive/issue-358-cross-border-acceleration.md](./archive/issue-358-cross-border-acceleration.md) — **外网跨境与小带宽接入加速(issue #358,v3.70.6 / v3.70.7 / 3.71.0-alpha)**:1Mbps 出口带宽瓶颈分段实测、三波落地(P0 构建期 `.gz` 预压缩 + 动态 JSON 压缩 + `/assets/` 1 年缓存 + 流式/同步流透传;P1 中文字体表跨字重交错重排、撤除 +5s 盲拉 Markdown、请求去重与双壳按需分包,首屏核心资产并发冷下载由 `7.945s` 压至 `0.922s` 提速 `8.62×`;P2 `/api/runtime` 能力协商的 `variant=reader-v1` 有界 WebP 阅读衍生图与详情/列表 SQLite 查询瘦身)及 Codex 逐波检视记录。
 
 - ⊘ [archive/issue-203-launcher-snapshot-test.md](./archive/issue-203-launcher-snapshot-test.md) — **部署 launcher 快照用例去时序竞争(issue #203,PR #275,待发布)**:固定 0.3 s 覆写窗口在 CI runner 上常被错过(rc=5 / rc=6),改为 PATH 前置 python3 垫片在 state_snapshot 读取返回后再覆写(读取触发屏障),收两条「恢复二次读取 rc 必败」反向对照;只改测试,launcher 不动;Codex 两轮检视。
 

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useId, useMemo, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
@@ -10,7 +10,7 @@ import remarkBreaks from 'remark-breaks';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css';
-import { mediaProxyUrl } from '../api';
+import { mediaProxyUrl, readerMediaProxyUrl } from '../api';
 import { latinLang } from '../utils/readerText';
 import remarkPaperLayout from '../utils/remarkPaperLayout';
 import remarkArticleImages from '../utils/remarkArticleImages';
@@ -101,21 +101,31 @@ function rehypeImageLoading({ eagerFirst = true } = {}) {
 // 故用 Context 把「放大」回调下传给 MarkdownImage，而非重建 components 表。
 const LightboxContext = createContext(null);
 
-// 图片取图路径注入（同为 Context，理由同上）：默认走登录面的媒体库代理;
+// 图片取图路径注入（同为 Context，理由同上）：默认走登录面的媒体库阅读衍生代理（runtime 协商支持 reader-v1 时附带 variant）;
 // 公开分享页(SharedArticlePage)传入指向 /api/public/share/{token}/media 的 builder——
 // 访客没有会话,打默认代理只会吃 401 再回退直连,防盗链源(qbitai/mmbiz)直连又 403,整页裂图。
-const ImageSrcContext = createContext(mediaProxyUrl);
+const ImageSrcContext = createContext(readerMediaProxyUrl);
 
 // 正文图（图床波 v3.11 推翻早前「外链直连、不代理」决策）：统一经后端媒体库代理取图
-// （命中本地缓存回文件；未命中后端即时下载；后端失败 302 回源）。代理自身加载失败时
-// 前端再回退原链直连一次，仍失败才落裂图占位——三层降级保证可用性只增不减。
+// （命中本地缓存回文件；未命中后端即时下载；后端失败 302 回源）。衍生代理加载异常时先回退原图代理，
+// 再回退原链直连，仍失败才落裂图占位——多层降级保证可用性只增不减。
 function MarkdownImage({ node, alt, loading, ...props }) {
   const resolveSrc = useContext(ImageSrcContext);
+  const primarySrc = resolveSrc(props.src);
+  const rawProxySrc = resolveSrc === readerMediaProxyUrl
+    ? mediaProxyUrl(props.src)
+    : (resolveSrc(props.src, { original: true }) || primarySrc);
+  const [prevPrimary, setPrevPrimary] = useState(primarySrc);
   const [failed, setFailed] = useState(false);
   const labelId = useId();
   const [loaded, setLoaded] = useState(false);
-  // 初始走代理（取图路径由 ImageSrcContext 决定）；onError 回退原链（fallback=true 后不再重试）
-  const [src, setSrc] = useState(() => resolveSrc(props.src));
+  const [src, setSrc] = useState(primarySrc);
+  if (primarySrc !== prevPrimary) {
+    setPrevPrimary(primarySrc);
+    setSrc(primarySrc);
+    setFailed(false);
+    setLoaded(false);
+  }
   const openLightbox = useContext(LightboxContext);
   // 缓存命中的图片可能在 onLoad 绑定前就 complete,挂载时兜底检查
   const imgRef = useCallback((el) => {
@@ -123,11 +133,14 @@ function MarkdownImage({ node, alt, loading, ...props }) {
   }, []);
   const handleError = useCallback(() => {
     setSrc((current) => {
-      if (current !== props.src && props.src) return props.src; // 代理失败→原链直连
+      if (current === primarySrc && rawProxySrc && rawProxySrc !== current && rawProxySrc !== props.src) {
+        return rawProxySrc; // 衍生图异常 → 先回退本地原图代理（保住防盗链源）
+      }
+      if (current !== props.src && props.src) return props.src; // 代理失败 → 原链直连
       setFailed(true);
       return current;
     });
-  }, [props.src]);
+  }, [primarySrc, props.src, rawProxySrc]);
   if (failed) {
     // 裂图态不加点击放大：没有可展示的原图
     // 语言标记跟着名字走(Codex E1-P2-02):英文正文容器标了 lang="en",组件自己的中文文案要显式标回 zh-CN,
@@ -145,8 +158,9 @@ function MarkdownImage({ node, alt, loading, ...props }) {
     <button
       type="button"
       className="markdown-img-button"
-      // e.currentTarget（button 本体）作触发元素传出，关闭灯箱后焦点归还到它
-      onClick={(e) => openLightbox?.(src, alt || '', e.currentTarget)}
+      // e.currentTarget（button 本体）作触发元素传出，关闭灯箱后焦点归还到它；
+      // 灯箱先以已载入的预览图零等待上屏，后台请求原图代理升级高清，失败保留预览图（Codex P2-7）
+      onClick={(e) => openLightbox?.(src, alt || '', e.currentTarget, src === props.src ? props.src : rawProxySrc)}
       // 名字 =「放大图片」+ alt:两段各标各的语言再用 aria-labelledby 拼起来,不继承正文容器的 lang(E1-P2-02);
       // 没有 alt 时整钮就是中文
       aria-labelledby={alt ? `${labelId}-act ${labelId}-alt` : undefined}
@@ -215,10 +229,26 @@ const MARKDOWN_COMPONENTS = {
 // Esc 经层栈、下层 inert、焦点进出,手机壳里入返回键层栈(系统返回关灯箱、不关正文页);
 // 手机壳另有一枚关闭钮(读屏与 iOS 主屏幕独立窗口的出口,拍板 33);触屏双指缩放 / 放大后单指平移,
 // 几何在 utils/pinchZoom.js;轻点:未放大即关闭、已放大先复位。鼠标与桌面行为不变(点任意处关)。
-function ImageLightbox({ src, alt, onClose }) {
+function ImageLightbox({ src, fullSrc, alt, onClose }) {
   const rootRef = useRef(null);
   const imgRef = useRef(null);
   const compact = useCompactLayout();
+  const [loadedFullSrc, setLoadedFullSrc] = useState('');
+  useEffect(() => {
+    if (!fullSrc || fullSrc === src || typeof Image === 'undefined') return undefined;
+    let cancelled = false;
+    const loader = new Image();
+    loader.referrerPolicy = 'no-referrer';
+    loader.onload = () => {
+      if (!cancelled) setLoadedFullSrc(fullSrc);
+    };
+    loader.onerror = () => {};
+    loader.src = fullSrc;
+    return () => {
+      cancelled = true;
+    };
+  }, [fullSrc, src]);
+  const displaySrc = loadedFullSrc && loadedFullSrc === fullSrc ? loadedFullSrc : src;
   useLayer({
     open: true,
     onClose,
@@ -328,7 +358,7 @@ function ImageLightbox({ src, alt, onClose }) {
       // 鼠标 / 键盘:点任意处关闭(点图片本身也关闭,cursor: zoom-out);触屏由上面的手势判定,不走 click
       onClick={() => { if (lastPointer.current !== 'touch') onClose(); }}
     >
-      <img ref={imgRef} className="reader-lightbox-img" src={src} alt={alt || ''} referrerPolicy="no-referrer" draggable={false} />
+      <img ref={imgRef} className="reader-lightbox-img" src={displaySrc} alt={alt || ''} referrerPolicy="no-referrer" draggable={false} />
       {compact && (
         <button
           type="button"
@@ -364,10 +394,10 @@ export default function ReaderMarkdown({ children, resolveImageSrc, citations, s
   const [lightbox, setLightbox] = useState(null); // { src, alt } | null
   const triggerRef = useRef(null); // 触发放大的 button，关闭后焦点归还
 
-  const openLightbox = useCallback((src, alt, triggerEl) => {
+  const openLightbox = useCallback((src, alt, triggerEl, fullSrc) => {
     if (!src) return;
     triggerRef.current = triggerEl || null;
-    setLightbox({ src, alt });
+    setLightbox({ src, fullSrc: fullSrc || src, alt });
   }, []);
 
   const closeLightbox = useCallback(() => {
@@ -378,14 +408,14 @@ export default function ReaderMarkdown({ children, resolveImageSrc, citations, s
   }, []);
 
   return (
-    <ImageSrcContext.Provider value={resolveImageSrc || mediaProxyUrl}>
+    <ImageSrcContext.Provider value={resolveImageSrc || readerMediaProxyUrl}>
       <CitationContext.Provider value={citations || null}>
         <LightboxContext.Provider value={openLightbox}>
           <ReactMarkdown remarkPlugins={markdownPlugins} rehypePlugins={rehypePlugins} components={MARKDOWN_COMPONENTS}>
             {children || ''}
           </ReactMarkdown>
           {lightbox ? (
-            <ImageLightbox src={lightbox.src} alt={lightbox.alt} onClose={closeLightbox} />
+            <ImageLightbox src={lightbox.src} fullSrc={lightbox.fullSrc} alt={lightbox.alt} onClose={closeLightbox} />
           ) : null}
         </LightboxContext.Provider>
       </CitationContext.Provider>

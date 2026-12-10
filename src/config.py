@@ -317,6 +317,9 @@ class MediaConfig:
     max_file_mb: int = 20
     timeout_seconds: int = 20
     prefetch_concurrency: int = 4
+    derived_enabled: bool = True
+    derived_max_mb: int = 512
+    derived_min_free_mb: int = 512
 
 
 @dataclass(frozen=True)
@@ -1210,6 +1213,9 @@ def load_config() -> AppConfig:
             max_file_mb=parser.getint("media", "max_file_mb", fallback=20),
             timeout_seconds=parser.getint("media", "timeout_seconds", fallback=20),
             prefetch_concurrency=parser.getint("media", "prefetch_concurrency", fallback=4),
+            derived_enabled=parser.getboolean("media", "derived_enabled", fallback=True),
+            derived_max_mb=max(0, parser.getint("media", "derived_max_mb", fallback=512)),
+            derived_min_free_mb=max(0, parser.getint("media", "derived_min_free_mb", fallback=512)),
         ),
         podcast=PodcastConfig(
             installation=podcast_installation,

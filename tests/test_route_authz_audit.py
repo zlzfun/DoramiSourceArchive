@@ -103,6 +103,7 @@ def test_non_public_api_routes_require_login():
                 .replace("{fetcher_id}", "probe")
                 .replace("{subscription_id}", "1")
                 .replace("{article_id}", "probe")
+                .replace("{variant}", "reader-v1")
             )
             resp = client.get(probe)
             # 未登录：要么 401（鉴权拦截），要么 405（方法不匹配但仍说明未绕过到处理器）。

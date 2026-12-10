@@ -21,6 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel
 from sqlalchemy import and_, case, exists, false, func, or_, text
 from sqlmodel import Session, select
+from starlette.concurrency import run_in_threadpool
 
 from api import deps
 from api.articles_view import (
@@ -577,28 +578,31 @@ def get_articles(
             required=safe_skip > 0 and interest_kinds is not None and 'custom' in projection_kinds)
     total = int(session.exec(count_query).one() or 0) if include_total else None
     records = session.exec(query.offset(safe_skip).limit(safe_limit)).all()
-    analyses, tags = _analysis_assets(session, [record.id for record in records])
-    processings = _podcast_processing_assets(
-        session, [record.id for record in records]
-    )
-    text_publications = _podcast_text_publication_assets(
-        session, [record.id for record in records]
-    )
-    digest_audios = _podcast_digest_audio_assets(
-        session, [record.id for record in records]
-    )
+    article_ids = [record.id for record in records]
+    podcast_ids = [
+        record.id for record in records if record.content_type == "podcast_episode"
+    ]
+    analyses, tags = _analysis_assets(session, article_ids)
+    processings = _podcast_processing_assets(session, podcast_ids)
+    text_publications = _podcast_text_publication_assets(session, podcast_ids)
+    digest_audios = _podcast_digest_audio_assets(session, podcast_ids)
     display_tags = load_display_tags(
         session,
-        [record.id for record in records],
+        article_ids,
         analyses=analyses,
         canonical_tags=tags,
+    )
+    premium_threshold = (
+        podcast_premium_service.get_threshold(session)
+        if podcast_ids
+        else podcast_premium_service.DEFAULT_PREMIUM_SCORE_THRESHOLD
     )
     items = [
         serialize_article_list_item(
             record, include_content=include_content, include_extensions=include_extensions,
             analysis=analyses.get(record.id), tags=tags.get(record.id, []),
             display_tags=display_tags.get(record.id, []),
-            premium_score_threshold=podcast_premium_service.get_threshold(session),
+            premium_score_threshold=premium_threshold,
             processing=processings.get(record.id),
             published_podcast_text_kinds=text_publications.get(record.id, set()),
             digest_audio=digest_audios.get(record.id),
@@ -735,23 +739,31 @@ def get_article_facets(
     }
 
 
-@router.get("/api/articles/{article_id:path}/analysis")
-async def get_article_analysis(article_id: str, request: Request):
-    record = await deps.get_db_sink().get(article_id)
-    if not record:
+def _assert_reader_article_visible(
+    session: Session, record: ArticleRecord, auth_session: Optional[dict]
+) -> None:
+    if not record.source_id or (auth_session and auth_session.get("role") == "admin"):
+        return
+    if record.source_id in source_visibility_service.reader_unavailable_source_ids(session):
+        # 与列表口径一致：隐藏源的单条详情对读者会话按不存在处理。
         raise HTTPException(status_code=404, detail="文章未找到")
+    # 用户自定源(v3.40 三轮收口):单篇详情同样要求订阅归属——读正文必须回到订阅域判定。
+    if user_sources_service.is_user_source(record.source_id):
+        viewer = str(auth_session.get("sub", "")) if auth_session else ""
+        if not viewer or user_sources_service.unauthorized_user_source_ids(
+            session, viewer, [record.source_id]
+        ):
+            raise HTTPException(status_code=404, detail="文章未找到")
+
+
+def _load_article_analysis_sync(article_id: str, request: Request) -> dict:
     auth_session = _app().current_auth_session(request)
     is_admin = bool(auth_session and auth_session.get("role") == "admin")
     with Session(deps.get_db_sink().engine) as session:
-        if record.source_id and not (auth_session and auth_session.get("role") == "admin"):
-            if record.source_id in source_visibility_service.reader_unavailable_source_ids(session):
-                raise HTTPException(status_code=404, detail="文章未找到")
-            if user_sources_service.is_user_source(record.source_id):
-                viewer = str(auth_session.get("sub", "")) if auth_session else ""
-                if not viewer or user_sources_service.unauthorized_user_source_ids(
-                    session, viewer, [record.source_id]
-                ):
-                    raise HTTPException(status_code=404, detail="文章未找到")
+        record = session.get(ArticleRecord, article_id)
+        if not record:
+            raise HTTPException(status_code=404, detail="文章未找到")
+        _assert_reader_article_visible(session, record, auth_session)
         analysis = session.get(ArticleAnalysisRecord, article_id)
         _analyses, tags = _analysis_assets(session, [article_id])
         display_tags = load_display_tags(
@@ -807,38 +819,36 @@ async def get_article_analysis(article_id: str, request: Request):
         return payload
 
 
-@router.get("/api/articles/{article_id:path}")
-async def get_article(article_id: str, request: Request, with_interest: bool = False, response: Response = None):
-    record = await deps.get_db_sink().get(article_id)
-    if not record:
-        raise HTTPException(status_code=404, detail="文章未找到")
+@router.get("/api/articles/{article_id:path}/analysis")
+async def get_article_analysis(article_id: str, request: Request):
+    return await run_in_threadpool(_load_article_analysis_sync, article_id, request)
+
+
+def _load_article_detail_sync(
+    article_id: str, request: Request, with_interest: bool
+) -> tuple[dict, bool]:
     auth_session = _app().current_auth_session(request)
     is_admin = bool(auth_session and auth_session.get("role") == "admin")
-    if record.source_id:
-        if not is_admin:
-            with Session(deps.get_db_sink().engine) as session:
-                if record.source_id in source_visibility_service.reader_unavailable_source_ids(session):
-                    # 与列表口径一致：隐藏源的单条详情对读者会话按不存在处理。
-                    raise HTTPException(status_code=404, detail="文章未找到")
-                # 用户自定源(v3.40 三轮收口):单篇详情同样要求订阅归属——初版
-                # 「id 不可枚举即豁免」的拍板在交叉检视中被推翻:facets/收藏等
-                # 历史泄露面可能已把 id 摊出去,读正文必须回到订阅域判定。
-                if user_sources_service.is_user_source(record.source_id):
-                    viewer = str(auth_session.get("sub", "")) if auth_session else ""
-                    if not viewer or user_sources_service.unauthorized_user_source_ids(
-                        session, viewer, [record.source_id]
-                    ):
-                        raise HTTPException(status_code=404, detail="文章未找到")
     with Session(deps.get_db_sink().engine) as session:
+        record = session.get(ArticleRecord, article_id)
+        if not record:
+            raise HTTPException(status_code=404, detail="文章未找到")
+        _assert_reader_article_visible(session, record, auth_session)
         analyses, tags = _analysis_assets(session, [record.id])
-        processings = _podcast_processing_assets(session, [record.id])
-        text_publications = _podcast_text_publication_assets(session, [record.id])
-        digest_audios = _podcast_digest_audio_assets(session, [record.id])
+        podcast_ids = [record.id] if record.content_type == "podcast_episode" else []
+        processings = _podcast_processing_assets(session, podcast_ids)
+        text_publications = _podcast_text_publication_assets(session, podcast_ids)
+        digest_audios = _podcast_digest_audio_assets(session, podcast_ids)
         display_tags = load_display_tags(
             session,
             [record.id],
             analyses=analyses,
             canonical_tags=tags,
+        )
+        premium_threshold = (
+            podcast_premium_service.get_threshold(session)
+            if podcast_ids
+            else podcast_premium_service.DEFAULT_PREMIUM_SCORE_THRESHOLD
         )
         item = serialize_article_list_item(
             record,
@@ -846,21 +856,35 @@ async def get_article(article_id: str, request: Request, with_interest: bool = F
             analysis=analyses.get(record.id),
             tags=tags.get(record.id, []),
             display_tags=display_tags.get(record.id, []),
-            premium_score_threshold=podcast_premium_service.get_threshold(session),
+            premium_score_threshold=premium_threshold,
             processing=processings.get(record.id),
             published_podcast_text_kinds=text_publications.get(record.id, set()),
             digest_audio=digest_audios.get(record.id),
             include_podcast_diagnostics=is_admin,
         )
-
+        interest_annotated = False
         if with_interest and auth_session:
             username = str(auth_session.get('sub', ''))
-            reader_interests_service.annotate_current(session, username, [item], tags,
-                reader_interests_service.load_interest_map(session, username))
-            if response is not None:
-                response.headers['Cache-Control'] = 'private, no-store'
-                response.headers['Vary'] = 'Cookie'
-        return item
+            reader_interests_service.annotate_current(
+                session,
+                username,
+                [item],
+                tags,
+                reader_interests_service.load_interest_map(session, username),
+            )
+            interest_annotated = True
+        return item, interest_annotated
+
+
+@router.get("/api/articles/{article_id:path}")
+async def get_article(article_id: str, request: Request, with_interest: bool = False, response: Response = None):
+    item, interest_annotated = await run_in_threadpool(
+        _load_article_detail_sync, article_id, request, with_interest
+    )
+    if interest_annotated and response is not None:
+        response.headers['Cache-Control'] = 'private, no-store'
+        response.headers['Vary'] = 'Cookie'
+    return item
 
 
 @router.post("/api/articles")

@@ -1,8 +1,13 @@
+import atexit
 import json
 import os
+import shutil
+import sqlite3
+import tempfile
 from typing import Optional, Dict, Any, Iterable
+import weakref
 from sqlalchemy import inspect, text, event
-from sqlalchemy.pool import NullPool
+from sqlalchemy.pool import NullPool, QueuePool
 from sqlalchemy.exc import InvalidRequestError
 from sqlmodel import Session, create_engine, select
 from storage.base import BaseStorage
@@ -72,20 +77,52 @@ class DatabaseStorage(BaseStorage):
         # SQLite：允许跨线程复用连接（asyncio.to_thread / APScheduler 线程池下会用到），
         # 并在每个新连接上启用 WAL（读不阻塞写）+ busy_timeout（写竞争时自动等待而非立即报错）。
         connect_args = {"check_same_thread": False} if is_sqlite else {}
-        engine_options = {}
-        if is_sqlite and db_url != "sqlite:///:memory:":
-            # File-backed SQLite connections are cheap and the dashboard opens many
-            # read endpoints at once.  Keeping the default 5+10 QueuePool creates an
-            # artificial ceiling where request-scoped sessions can all wait for a
-            # pooled connection.  NullPool still closes each connection with its
-            # Session, while allowing the web/thread concurrency to be the limit.
-            engine_options["poolclass"] = NullPool
+        engine_options: Dict[str, Any] = {}
+        mem_cleanup: Optional[Any] = None
+        if is_sqlite:
+            if db_url == "sqlite:///:memory:":
+                # 保留 engine.url.database == ":memory:"、journal_mode=MEMORY 与 QueuePool 语义，同时用自动清理的
+                # 私有临时库承接底层连接，使跨工作线程（run_in_threadpool）访问同一数据库且并发 Session 拥有独立事务隔离。
+                # Windows 上必须先关闭池中全部 sqlite3 连接句柄再 rmtree（硬规则 7 / Codex 二次复检 P2-2）。
+                mem_tmpdir = tempfile.mkdtemp(prefix="dorami-memdb-")
+                mem_db_file = os.path.join(mem_tmpdir, "memory.sqlite3")
+                mem_conns: set[sqlite3.Connection] = set()
+
+                def _open_mem_conn(_p=mem_db_file, _bag=mem_conns) -> sqlite3.Connection:
+                    conn = sqlite3.connect(_p, check_same_thread=False)
+                    _bag.add(conn)
+                    return conn
+
+                def _cleanup_mem_db(_dir=mem_tmpdir, _bag=mem_conns) -> None:
+                    atexit.unregister(_cleanup_mem_db)
+                    for conn in list(_bag):
+                        try:
+                            conn.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    _bag.clear()
+                    shutil.rmtree(_dir, ignore_errors=True)
+
+                mem_cleanup = _cleanup_mem_db
+                connect_args = {}
+                engine_options["poolclass"] = QueuePool
+                engine_options["creator"] = _open_mem_conn
+            else:
+                # File-backed SQLite connections are cheap and the dashboard opens many
+                # read endpoints at once.  Keeping the default 5+10 QueuePool creates an
+                # artificial ceiling where request-scoped sessions can all wait for a
+                # pooled connection.  NullPool still closes each connection with its
+                # Session, while allowing the web/thread concurrency to be the limit.
+                engine_options["poolclass"] = NullPool
         self.engine = create_engine(
             db_url,
             echo=False,
             connect_args=connect_args,
             **engine_options,
         )
+        if mem_cleanup is not None:
+            atexit.register(mem_cleanup)
+            weakref.finalize(self.engine, mem_cleanup)
         if is_sqlite:
             self._enable_sqlite_pragmas(
                 self.engine,
@@ -151,6 +188,8 @@ class DatabaseStorage(BaseStorage):
                 cursor.execute("PRAGMA foreign_keys=ON")
                 if enable_wal:
                     cursor.execute("PRAGMA journal_mode=WAL")
+                else:
+                    cursor.execute("PRAGMA journal_mode=MEMORY")
                 cursor.execute("PRAGMA busy_timeout=5000")
             finally:
                 cursor.close()
