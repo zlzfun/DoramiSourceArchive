@@ -204,54 +204,47 @@ def _source_ids_filter_clause(unique_ids: list[str], param_name: str = "scoped_s
     return ArticleRecord.source_id.in_(subq)
 
 
-def _sql_utc_timestamp_expr(col):
-    """将列内混合格式的 ISO-8601 时间戳（含 Z、显式偏移或旧版上海本地无时区串）归一为 UTC 毫秒串。"""
-    trimmed = func.trim(func.coalesce(col, ""), _SQL_WS_CHARS)
-    tail = func.substr(trimmed, 11)
-    has_tz = or_(
-        trimmed.like("%Z"),
-        trimmed.like("%z"),
-        tail.like("%+%"),
-        tail.like("%-%"),
-    )
-    normalized_input = case(
-        (trimmed == "", None),
-        (has_tz, trimmed),
-        (func.length(trimmed) == 10, trimmed.op("||")("T00:00:00+08:00")),
-        else_=trimmed.op("||")("+08:00"),
-    )
-    return func.strftime("%Y-%m-%dT%H:%M:%fZ", normalized_input)
-
-
-def _format_utc_ms(utc_dt: dt.datetime) -> str:
-    ms = utc_dt.microsecond // 1000
-    return (
-        f"{utc_dt.year:04d}-{utc_dt.month:02d}-{utc_dt.day:02d}"
-        f"T{utc_dt.hour:02d}:{utc_dt.minute:02d}:{utc_dt.second:02d}.{ms:03d}Z"
-    )
-
-
-def _parse_utc_instant_safe(val: str) -> Optional[dt.datetime]:
+def _to_utc_micro_iso(raw: Optional[str]) -> Optional[str]:
+    """将混合格式的 ISO-8601 时间戳（含 Z、显式偏移或旧版上海本地无时区串）精确归一为 6 位微秒 UTC 串。"""
+    if not raw or not isinstance(raw, str):
+        return None
     try:
-        return parse_article_time(val)
+        utc_dt = parse_article_time(raw)
     except (ValueError, OverflowError):
         return None
+    if utc_dt is None:
+        return None
+    return (
+        f"{utc_dt.year:04d}-{utc_dt.month:02d}-{utc_dt.day:02d}"
+        f"T{utc_dt.hour:02d}:{utc_dt.minute:02d}:{utc_dt.second:02d}."
+        f"{utc_dt.microsecond:06d}Z"
+    )
+
+
+def _ensure_sqlite_utc_fn(session: Session) -> None:
+    """在当前 SQLite 连接上幂等注册确定性微秒级 UTC 归一化标量函数 ``dorami_utc_iso``。"""
+    conn = session.connection()
+    if conn.dialect.name != "sqlite":
+        return
+    raw_driver = getattr(conn.connection, "driver_connection", None) or getattr(conn, "connection", None)
+    if raw_driver is not None and hasattr(raw_driver, "create_function"):
+        raw_driver.create_function("dorami_utc_iso", 1, _to_utc_micro_iso, deterministic=True)
 
 
 def _date_lower_condition(col, raw_start: str):
-    """日期下界过滤：纯日期按日历前缀 ``>=``；完整时间戳统一换算为 UTC 时刻比较（兼容跨时区偏移）。"""
+    """日期下界过滤：纯日期按日历前缀 ``>=``；完整时间戳两端统一换算为保留 6 位微秒的 UTC 时刻比较。"""
     val = str(raw_start).strip()
     if "T" in val or " " in val:
-        utc_dt = _parse_utc_instant_safe(val)
-        if utc_dt is not None:
-            return _sql_utc_timestamp_expr(col) >= _format_utc_ms(utc_dt)
+        target = _to_utc_micro_iso(val)
+        if target is not None:
+            return func.dorami_utc_iso(col) >= target
     return col >= val
 
 
 def _date_upper_condition(col, raw_end: str):
     """日期上界过滤：
     - 纯日期 ``YYYY-MM-DD`` 采用严格小于次日零点（``9999-12-31`` 防溢出改用 ``< '9999-12-31~'``）；
-    - 完整时间戳统一换算为 UTC 时刻比较（如 ``15:00:00Z`` 与 ``23:00:00+08:00`` 等价命中）。
+    - 完整时间戳两端统一换算为保留 6 位微秒的 UTC 时刻比较（微秒级边界零舍入误差）。
     """
     val = str(raw_end).strip()
     if len(val) == 10 and "T" not in val and " " not in val:
@@ -266,9 +259,9 @@ def _date_upper_condition(col, raw_end: str):
             except OverflowError:
                 return col < f"{val}~"
     if "T" in val or " " in val:
-        utc_dt = _parse_utc_instant_safe(val)
-        if utc_dt is not None:
-            return _sql_utc_timestamp_expr(col) <= _format_utc_ms(utc_dt)
+        target = _to_utc_micro_iso(val)
+        if target is not None:
+            return func.dorami_utc_iso(col) <= target
     end = val if "T" in val else f"{val}T23:59:59"
     return col <= end
 
@@ -763,6 +756,8 @@ def _browse_articles_impl(
     source_kinds = content_classification.source_default_kinds()
 
     with Session(db_sink.engine) as session:
+        if publish_date_start or publish_date_end:
+            _ensure_sqlite_utc_fn(session)
         q = select(ArticleRecord)
         analysis_alias = aliased(ArticleAnalysisRecord)
         needs_analysis_join = min_score is not None or sort_mode == "score"
@@ -936,6 +931,8 @@ def _fts_hit_records(
     source_kinds = content_classification.source_default_kinds()
 
     with Session(db_sink.engine) as session:
+        if publish_date_gte or publish_date_lte:
+            _ensure_sqlite_utc_fn(session)
         base_filters = []
         source_scope_clause = None
         if source_ids is not None:

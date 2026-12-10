@@ -1785,6 +1785,31 @@ def test_wave1_r2_f6_f13_f14_f15_f16_remaining_gaps(monkeypatch, tmp_path):
             content="Max calendar date test distributed_consensus_xyz.",
             extensions_json="{}",
         ))
+        # F15 微秒级边界：23:00:00.123789+08:00 (== 15:00:00.123789Z) 与 23:00:00.123400+08:00 (> 15:00:00.123000Z)
+        session.add(ArticleRecord(
+            id="usec_precise",
+            title="Microsecond Exact Boundary",
+            source_id="src_usec",
+            content_type="rss_article",
+            source_url="https://example.test/usec1",
+            publish_date=f"{today}T23:00:00.123789+08:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="usec_token_alpha exact microsecond instant.",
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="usec_neighbor",
+            title="Microsecond 400us Later",
+            source_id="src_usec",
+            content_type="rss_article",
+            source_url="https://example.test/usec2",
+            publish_date=f"{today}T23:00:00.123400+08:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="usec_token_beta 400 microseconds past boundary.",
+            extensions_json="{}",
+        ))
         session.flush()
         session.add(ArticleAnalysisRecord(
             article_id="u_ws_tut",
@@ -1869,6 +1894,22 @@ def test_wave1_r2_f6_f13_f14_f15_f16_remaining_gaps(monkeypatch, tmp_path):
         publish_date_end="9999-12-31",
     )
     assert [r["id"] for r in max_date_hits] == ["max_date_art"]
+
+    # F15 微秒边界：23:00:00.123789+08:00 恰好命中上下界 15:00:00.123789Z；23:00:00.123400+08:00 晚于 15:00:00.123000Z 必须排除
+    exact_bound = f"{today}T15:00:00.123789Z"
+    assert [r["id"] for r in _browse_articles_impl(
+        db, source_ids=["src_usec"], publish_date_start=exact_bound, publish_date_end=exact_bound,
+    )] == ["usec_precise"]
+    assert [r["id"] for r in run(_search_articles_impl(
+        db, query="usec_token_alpha", source_ids=["src_usec"],
+        publish_date_gte=exact_bound, publish_date_lte=exact_bound,
+    ))] == ["usec_precise"]
+
+    tight_upper = f"{today}T15:00:00.123000Z"
+    assert _browse_articles_impl(db, source_ids=["src_usec"], publish_date_end=tight_upper) == []
+    assert run(_search_articles_impl(
+        db, query="usec_token_beta", source_ids=["src_usec"], publish_date_lte=tight_upper,
+    )) == []
 
     # F14: max_chars=80 返回 <=80 字符；max_chars=0 返回空串且 items=0；max_chars=-1 报错且不计调用
     ctx_80 = run(_get_rag_context_impl(db, query="distributed_consensus_xyz", source_ids=["src_target_2047"], max_chars=80))
