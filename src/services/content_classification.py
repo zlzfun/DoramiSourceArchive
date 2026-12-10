@@ -28,6 +28,8 @@ from typing import Any, Iterable, Mapping, Optional
 
 from llm.article_analysis_prompt import CONTENT_VALUE_SCORING_VERSION
 
+UNICODE_WHITESPACE: str = "".join(chr(cp) for cp in range(0x110000) if chr(cp).isspace())
+
 
 # ── 内容类型 ──────────────────────────────────────────────────────────────────
 # 顺序即读者面筛选条的呈现顺序。「资讯」是默认值,读者面不显示类型签、也不进筛选条。
@@ -402,16 +404,18 @@ def kind_expr(source_kinds: Optional[Mapping[str, str]] = None):
         ),
         "paper",
     ))
-    llm_kind = (
+    llm_kind = func.trim(
         select(ArticleAnalysisRecord.content_kind)
         .where(ArticleAnalysisRecord.article_id == ArticleRecord.id)
-        .scalar_subquery()
+        .scalar_subquery(),
+        UNICODE_WHITESPACE,
     )
     whens.append((llm_kind.in_(list(ITEM_KINDS)), llm_kind))
-    genre = (
+    genre = func.trim(
         select(ArticleAnalysisRecord.content_genre)
         .where(ArticleAnalysisRecord.article_id == ArticleRecord.id)
-        .scalar_subquery()
+        .scalar_subquery(),
+        UNICODE_WHITESPACE,
     )
     for kind in ITEM_KINDS:
         genres = sorted(g for g, (value, _event) in GENRE_KIND_EVENT.items() if value == kind)

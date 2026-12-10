@@ -327,10 +327,17 @@ def test_mcp_status_returns_correct_structure(monkeypatch, tmp_path):
         assert "url" in data
         assert data["url"].endswith("/mcp")
         assert "tools" in data
-        assert len(data["tools"]) == 5
+        assert len(data["tools"]) == 7
         tool_names = {t["name"] for t in data["tools"]}
-        assert tool_names == {"list_sources", "browse_articles", "get_article",
-                              "search_articles", "get_rag_context"}
+        assert tool_names == {
+            "list_sources",
+            "browse_articles",
+            "get_article",
+            "search_articles",
+            "get_rag_context",
+            "get_hot_events",
+            "get_event_detail",
+        }
 
 
 def test_daily_brief_skill_download_embeds_live_prompt(monkeypatch, tmp_path):
@@ -383,3 +390,1571 @@ def test_mcp_toggle_admin_only_and_flips_state(monkeypatch, tmp_path):
             ).all()
         assert len(rows) == 2
         assert all(r.username == "admin" and r.summary == "切换全站 MCP 总闸" for r in rows)
+
+
+# ── Issue #362 Wave 1: MCP Server 2.0 基础修缮、检索提质、只读注解与热点事件 ──────
+
+def _tool_json(call_result):
+    """Unpack FastMCP call_tool return `(content_blocks, structured_or_meta)` into Python objects."""
+    import json as _json
+
+    blocks = call_result[0] if isinstance(call_result, tuple) else call_result
+    if not blocks:
+        return []
+    if len(blocks) == 1:
+        text_val = blocks[0].text
+        try:
+            return _json.loads(text_val)
+        except Exception:
+            return text_val
+    out = []
+    for b in blocks:
+        try:
+            out.append(_json.loads(b.text))
+        except Exception:
+            out.append(b.text)
+    return out
+
+
+def _tool_text(call_result) -> str:
+    blocks = call_result[0] if isinstance(call_result, tuple) else call_result
+    if not blocks:
+        return ""
+    return "".join(getattr(b, "text", "") for b in blocks)
+
+
+def test_mcp_manifest_matches_registered_tools_and_readonly_annotations():
+    from mcp_server import MCP_TOOLS_MANIFEST, build_mcp_app
+
+    db = make_db_sink()
+    mcp = build_mcp_app(db, subscription_resolver=lambda _t: ["src_a"])
+    tools = run(mcp.list_tools())
+    registered_names = [t.name for t in tools]
+    manifest_names = [t["name"] for t in MCP_TOOLS_MANIFEST]
+    assert set(registered_names) == set(manifest_names)
+    assert len(registered_names) == len(manifest_names)
+    for tool in tools:
+        assert tool.annotations is not None, f"{tool.name} 缺少 ToolAnnotations"
+        assert tool.annotations.readOnlyHint is True, f"{tool.name} 未标 readOnlyHint=True"
+        assert tool.annotations.destructiveHint is False
+        assert tool.annotations.idempotentHint is True
+        assert tool.annotations.openWorldHint is False
+
+
+def test_browse_articles_with_subscription_scope_and_source_id_filter():
+    """回归修复：携带令牌（source_ids 非 None）时，source_id 过滤必须生效；
+    查询未订阅的公开源返回明确 source_not_subscribed 提示，隐藏源与他人私有 user_rss_ 不泄露存在性。"""
+    import datetime as dt
+    from models.db import SourceConfigRecord
+    from services import source_visibility
+    from mcp_server import _browse_articles_impl, build_mcp_app
+
+    db = make_db_sink()
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+    seed_article(db, title="OpenAI Post", source_id="src_openai", content="gpt update")
+    seed_article(db, title="Anthropic Post", source_id="src_anthropic", content="claude update")
+    seed_article(db, title="Public Unsub", source_id="src_public_unsub", content="public news")
+    seed_article(db, title="Hidden Src Post", source_id="src_hidden", content="secret")
+    seed_article(db, title="Other User RSS", source_id="user_rss_other99", content="private rss")
+
+    with Session(db.engine) as session:
+        session.add(SourceConfigRecord(
+            source_id="src_hidden",
+            source_type="rss",
+            fetcher_id="generic_rss",
+            name="Hidden Source",
+            url="https://example.test/hidden.xml",
+            is_enabled=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.commit()
+        source_visibility.set_source_hidden(session, "src_hidden", True)
+        assert "src_hidden" in source_visibility.reader_unavailable_source_ids(session)
+
+    # 1. _browse_articles_impl 同时传 source_ids 与 source_id：必须只返回交集来源
+    scoped = _browse_articles_impl(db, source_id="src_openai", source_ids=["src_openai", "src_anthropic"])
+    assert [r["title"] for r in scoped] == ["OpenAI Post"]
+    assert _browse_articles_impl(db, source_id="src_public_unsub", source_ids=["src_openai"]) == []
+
+    # 2. MCP 工具层：未订阅的公开源给明确提示，隐藏源与他人私有源不暴露存在性
+    mcp = build_mcp_app(db, subscription_resolver=lambda tok: ["src_openai", "src_anthropic"] if tok == "tok_u" else None)
+    hit = _tool_json(run(mcp.call_tool("browse_articles", {"source_id": "src_openai", "subscription_token": "tok_u"})))
+    first = hit[0] if isinstance(hit, list) else hit
+    assert first["title"] == "OpenAI Post"
+
+    unsub_res = _tool_json(run(mcp.call_tool("browse_articles", {"source_id": "src_public_unsub", "subscription_token": "tok_u"})))
+    unsub_obj = unsub_res[0] if isinstance(unsub_res, list) else unsub_res
+    assert unsub_obj["error_code"] == "source_not_subscribed"
+    assert unsub_obj["source_id"] == "src_public_unsub"
+
+    hidden_res = _tool_json(run(mcp.call_tool("browse_articles", {"source_id": "src_hidden", "subscription_token": "tok_u"})))
+    assert hidden_res == []
+    private_res = _tool_json(run(mcp.call_tool("browse_articles", {"source_id": "user_rss_other99", "subscription_token": "tok_u"})))
+    assert private_res == []
+
+
+def test_list_sources_excludes_templates_and_hidden_includes_podcasts_system_and_subscribed_flag():
+    import datetime as dt
+    from models.db import SourceConfigRecord, SourceStateRecord
+    from services.daily_brief import DAILY_BRIEF_SOURCE_ID
+    from mcp_server import _list_sources_impl
+
+    db = make_db_sink()
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+    with Session(db.engine) as session:
+        session.add(SourceConfigRecord(
+            source_id="podcast_latent_space",
+            source_type="podcast",
+            fetcher_id="generic_podcast",
+            name="Latent Space Podcast",
+            url="https://example.test/latent.xml",
+            shape="podcast",
+            is_enabled=True,
+            reader_visible=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.add(SourceConfigRecord(
+            source_id="src_hidden_cfg",
+            source_type="rss",
+            fetcher_id="generic_rss",
+            name="Hidden RSS",
+            url="https://example.test/hidden.xml",
+            is_enabled=True,
+            reader_visible=False,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.add(SourceConfigRecord(
+            source_id="src_provisional",
+            source_type="web",
+            fetcher_id="",
+            name="Provisional Ingest",
+            url="https://example.test/prov",
+            origin="ingest",
+            admission_status="provisional",
+            is_enabled=True,
+            reader_visible=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.add(SourceConfigRecord(
+            source_id="user_rss_alice1",
+            source_type="rss",
+            fetcher_id="generic_rss",
+            name="Alice Private RSS",
+            url="https://example.test/alice.xml",
+            owner_username="alice",
+            is_enabled=True,
+            reader_visible=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        # 两个不同配置源共用同一个 fetcher_id='generic_podcast'，验证状态按 source_id 精确映射
+        session.add(SourceStateRecord(
+            source_id="podcast_latent_space",
+            fetcher_id="generic_podcast",
+            status="healthy",
+            last_completed_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.commit()
+        from services import source_visibility
+        source_visibility.set_source_hidden(session, "src_hidden_cfg", True)
+
+    # 无令牌：排除模板、隐藏源、临时源与全部 user_rss_；包含播客源与预列公共日报
+    public_list = _list_sources_impl(db, subscribed_source_ids=None)
+    by_id = {item["source_id"]: item for item in public_list}
+    assert "generic_rss" not in by_id and "generic_web" not in by_id
+    assert "src_hidden_cfg" not in by_id
+    assert "src_provisional" not in by_id
+    assert "user_rss_alice1" not in by_id
+    assert DAILY_BRIEF_SOURCE_ID in by_id
+    assert "podcast_latent_space" in by_id
+    assert by_id["podcast_latent_space"]["shape"] == "podcast"
+    assert by_id["podcast_latent_space"]["last_fetch_status"] == "healthy"
+    assert by_id["podcast_latent_space"]["last_fetch_time"] == now_iso
+    assert by_id["podcast_latent_space"]["subscribed"] is None
+
+    # GitHub 本周精选产生首期记录后自动出现在目录里
+    seed_article(db, title="Weekly Picks W50", source_id="dorami_trending_picks", content_type="trending_picks")
+    scoped_list = _list_sources_impl(db, subscribed_source_ids=["podcast_latent_space", "user_rss_alice1"])
+    scoped_by_id = {item["source_id"]: item for item in scoped_list}
+    assert "dorami_trending_picks" in scoped_by_id
+    assert scoped_by_id["podcast_latent_space"]["subscribed"] is True
+    assert scoped_by_id["dorami_trending_picks"]["subscribed"] is False
+    assert scoped_by_id["user_rss_alice1"]["subscribed"] is True
+
+
+def test_browse_and_search_enrich_intelligence_and_filter_by_kind_tag_and_min_score():
+    import datetime as dt
+    import json as _json
+    from llm.article_analysis_prompt import CONTENT_VALUE_SCORING_VERSION
+    from models.db import (
+        ArticleAnalysisRecord,
+        ArticleRecord,
+        ArticleTagAssignmentRecord,
+        CmsTagAliasRecord,
+        CmsTagRecord,
+    )
+    from services.title_cache import TITLE_FP_KEY, TITLE_KEY, fingerprint
+    from mcp_server import _browse_articles_impl, _get_article_impl, _search_articles_impl
+
+    db = make_db_sink()
+    today = dt.date.today().isoformat()
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+    paper_title = "DeepSeek-R2 Reinforcement Learning Paper"
+    paper_ext = _json.dumps({
+        TITLE_KEY: "DeepSeek-R2 强化学习论文",
+        TITLE_FP_KEY: fingerprint(paper_title),
+    })
+
+    with Session(db.engine) as session:
+        session.add(ArticleRecord(
+            id="art_paper",
+            title=paper_title,
+            source_id="src_a",
+            content_type="arxiv",
+            source_url="https://arxiv.org/abs/2612.00001",
+            publish_date=f"{today}T08:00:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="Reinforcement learning post-training details for reasoning models.",
+            extensions_json=paper_ext,
+        ))
+        session.add(ArticleRecord(
+            id="art_news_low",
+            title="Minor SDK Patch Note",
+            source_id="src_a",
+            content_type="rss_article",
+            source_url="https://example.test/patch",
+            publish_date=f"{today}T10:00:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="Minor bugfix release for reasoning SDK.",
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="art_podcast",
+            title="Episode 42: Embodied Agents",
+            source_id="src_pod",
+            content_type="podcast_episode",
+            source_url="https://example.test/ep42",
+            publish_date=f"{today}T09:00:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="Show notes about embodied agents.",
+            extensions_json="{}",
+        ))
+        session.flush()
+
+        session.add(ArticleAnalysisRecord(
+            article_id="art_paper",
+            status="succeeded",
+            quality_score=5.5,
+            content_value=8.6,
+            content_value_version=CONTENT_VALUE_SCORING_VERSION,
+            content_genre="research_paper",
+            summary="提出新的强化学习后训练范式，显著提升推理效率。",
+            analyzed_at=now_iso,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.add(ArticleAnalysisRecord(
+            article_id="art_news_low",
+            status="succeeded",
+            quality_score=4.2,
+            content_value=9.0,
+            content_value_version="obsolete-v0",  # 旧尺子版本应被忽略，不冒充当前内容价值
+            content_genre="product_update",
+            summary="常规小版本补丁。",
+            analyzed_at=now_iso,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.add(ArticleAnalysisRecord(
+            article_id="art_podcast",
+            status="succeeded",
+            quality_score=8.1,
+            summary="播客深入探讨具身智能。",
+            analyzed_at=now_iso,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        tag = CmsTagRecord(
+            code="topic.rl_post_training",
+            kind="topic",
+            name_zh="强化学习后训练",
+            name_en="RL Post-Training",
+            normalized_name="rl post-training",
+            status="active",
+            user_selectable=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+        session.add(tag)
+        session.flush()
+        session.add(CmsTagAliasRecord(
+            tag_id=tag.id,
+            kind="topic",
+            alias="RLHF后训练",
+            normalized_alias="rlhf后训练",
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.add(ArticleTagAssignmentRecord(
+            article_id="art_paper",
+            tag_id=tag.id,
+            tag_kind="topic",
+            is_primary=True,
+            relevance=0.95,
+            assignment_source="llm",
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.commit()
+
+    # 1. 按主分降序浏览：论文主分为 content_value=8.6，播客主分为 8.1，旧尺子新闻主分为 4.2
+    ranked = _browse_articles_impl(db, source_ids=["src_a", "src_pod"], sort_by="score")
+    assert [r["id"] for r in ranked] == ["art_paper", "art_podcast", "art_news_low"]
+    assert ranked[0]["title_zh"] == "DeepSeek-R2 强化学习论文"
+    assert ranked[0]["ai_summary"].startswith("提出新的强化学习")
+    assert ranked[0]["kind"] == "paper"
+    assert ranked[0]["primary_score"] == 8.6
+    assert ranked[1]["content_value"] == 8.1 and ranked[1]["news_value"] is None
+    assert ranked[2]["content_value"] is None and ranked[2]["primary_score"] == 4.2
+
+    # 2. min_score=7.5 过滤：严格排除旧尺子 content_value=9.0 的低分快讯
+    high_only = _browse_articles_impl(db, source_ids=["src_a", "src_pod"], min_score=7.5)
+    assert {r["id"] for r in high_only} == {"art_paper", "art_podcast"}
+
+    # 3. kind='paper' 与 tag_code（代码 / 中文名 / 别名）过滤
+    papers = _browse_articles_impl(db, source_ids=["src_a", "src_pod"], kind="paper")
+    assert [r["id"] for r in papers] == ["art_paper"]
+    by_alias = _browse_articles_impl(db, source_ids=["src_a"], tag_code="RLHF后训练")
+    assert [r["id"] for r in by_alias] == ["art_paper"]
+
+    # 4. get_article 同样携带富化智能字段
+    detail = _get_article_impl(db, "art_paper", source_ids=["src_a"])
+    assert detail["primary_score"] == 8.6
+    assert detail["tags"][0]["code"] == "topic.rl_post_training"
+
+    # 5. search_articles 支持 min_score + kind 联合过滤
+    s_hits = run(_search_articles_impl(db, query="reasoning", source_ids=["src_a"], min_score=7.0, kind="paper"))
+    assert [r["id"] for r in s_hits] == ["art_paper"]
+
+
+def test_search_articles_bm25_relevance_multi_queries_short_words_and_deep_excerpt():
+    import datetime as dt
+    from models.db import ArticleRecord
+    from mcp_server import _get_rag_context_impl, _search_articles_impl
+
+    db = make_db_sink()
+    today = dt.date.today()
+    older_day = (today - dt.timedelta(days=2)).isoformat()
+    newer_day = today.isoformat()
+
+    with Session(db.engine) as session:
+        # 稍旧但高频紧扣主题的核心长文（同时测试关键词出现在 2200 字之后的邻文摘录）
+        filler = "Background paragraph without target term. " * 60
+        session.add(ArticleRecord(
+            id="deep_embodied",
+            title="Embodied Robotics Architecture",
+            source_id="src_a",
+            content_type="web_article",
+            source_url="https://example.test/deep",
+            publish_date=f"{older_day}T09:00:00",
+            fetched_date=f"{older_day}T09:05:00",
+            has_content=True,
+            content=(
+                f"{filler} Core section: embodied robotics control loop, "
+                "embodied sensorimotor policy, embodied sim-to-real transfer, "
+                "and embodied world models."
+            ),
+            extensions_json="{}",
+        ))
+        # 更新但只在末尾顺带提过一次的边缘快讯
+        session.add(ArticleRecord(
+            id="casual_mention",
+            title="Weekly Tech Funding Digest",
+            source_id="src_a",
+            content_type="web_article",
+            source_url="https://example.test/digest",
+            publish_date=f"{newer_day}T12:00:00",
+            fetched_date=f"{newer_day}T12:05:00",
+            has_content=True,
+            content="Cloud SaaS, fintech, chip supply chain, and one embodied startup.",
+            extensions_json="{}",
+        ))
+        # 中文语料文章 + 两字短词实体「豆包」
+        session.add(ArticleRecord(
+            id="zh_embodied",
+            title="具身智能大模型年度综述",
+            source_id="src_a",
+            content_type="wechat_article",
+            source_url="https://example.test/zh",
+            publish_date=f"{newer_day}T08:00:00",
+            fetched_date=f"{newer_day}T08:05:00",
+            has_content=True,
+            content="探讨人形机器人与具身智能算法演进。",
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="short_title_hit",
+            title="豆包视觉理解模型技术解读",
+            source_id="src_a",
+            content_type="wechat_article",
+            source_url="https://example.test/doubao1",
+            publish_date=f"{older_day}T08:00:00",
+            fetched_date=f"{older_day}T08:05:00",
+            has_content=True,
+            content="多模态架构剖析。",
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="short_body_only",
+            title="国产助手横评笔记",
+            source_id="src_a",
+            content_type="wechat_article",
+            source_url="https://example.test/doubao2",
+            publish_date=f"{newer_day}T11:00:00",
+            fetched_date=f"{newer_day}T11:05:00",
+            has_content=True,
+            content="测试名单里包含了豆包语音模式。",
+            extensions_json="{}",
+        ))
+        session.commit()
+
+    # 1. 默认 sort_by='relevance'（bm25）：高频核心文排在仅顺嘴提一句的新快讯之前；且深处命中词出现在 summary 窗口
+    rel_hits = run(_search_articles_impl(db, query="embodied", source_ids=["src_a"]))
+    assert [r["id"] for r in rel_hits] == ["deep_embodied", "casual_mention"]
+    assert "embodied" in rel_hits[0]["summary"].lower()
+
+    # 2. sort_by='recent' 显式按日期倒序
+    rec_hits = run(_search_articles_impl(db, query="embodied", source_ids=["src_a"], sort_by="recent"))
+    assert [r["id"] for r in rec_hits] == ["casual_mention", "deep_embodied"]
+
+    # 3. queries 中英双语并集召回（同时验证无短词词项不被另一带短词词项误裁）
+    bilingual = run(_search_articles_impl(
+        db,
+        queries=["具身智能", "RL embodied"],
+        source_ids=["src_a"],
+    ))
+    bilingual_ids = {r["id"] for r in bilingual}
+    assert "zh_embodied" in bilingual_ids
+
+    bilingual_both = run(_search_articles_impl(
+        db,
+        queries=["具身智能", "embodied"],
+        source_ids=["src_a"],
+    ))
+    assert {"deep_embodied", "casual_mention", "zh_embodied"} <= {r["id"] for r in bilingual_both}
+
+    # 4. <3 字符短词（如「豆包」）既能搜标题也能搜正文，且标题命中排在仅正文提及之前
+    short_hits = run(_search_articles_impl(db, query="豆包", source_ids=["src_a"]))
+    assert [r["id"] for r in short_hits] == ["short_title_hit", "short_body_only"]
+
+    # 5. 单串多词严格 AND 无命中时自动拆分子词并集召回
+    relaxed = run(_search_articles_impl(db, query="embodied nonexistent_xyz_token", source_ids=["src_a"]))
+    assert "deep_embodied" in [r["id"] for r in relaxed]
+
+    # 6. get_rag_context 同样能定位 >2000 字深处的关键词邻文，而不是只截开头 filler
+    rag_ctx = run(_get_rag_context_impl(db, query="sensorimotor", source_ids=["src_a"]))
+    assert "sensorimotor" in rag_ctx
+
+
+def test_mcp_hot_events_and_event_detail_require_dfeed_and_meter_calls(monkeypatch, tmp_path):
+    import datetime as dt
+    from dataclasses import replace
+    from api import delivery_metering
+    from api.feed_service import resolve_subscription_sources_by_token
+    from config import RuntimeConfig
+    from models.db import (
+        ArticleAnalysisRecord,
+        ArticleRecord,
+        EventMemberRecord,
+        EventRecord,
+        EventRedirectRecord,
+        SourceConfigRecord,
+        TokenDeliveryUsageRecord,
+    )
+    from sqlmodel import select as sql_select
+    from mcp_server import build_mcp_app
+
+    app_module = __import__("api.app", fromlist=["app"])
+    sink = DatabaseStorage(db_url=f"sqlite:///{tmp_path / 'mcp_events.db'}")
+    monkeypatch.setattr(app_module, "db_sink", sink)
+    monkeypatch.setattr(
+        app_module, "settings", replace(app_module.settings, runtime=RuntimeConfig(role="all"))
+    )
+    set_test_auth_accounts(monkeypatch, app_module)
+
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    stamp = (now - dt.timedelta(hours=2)).isoformat()
+
+    with Session(sink.engine) as session:
+        ev = EventRecord(
+            status="open",
+            title="Major Model Launch",
+            first_seen_at=stamp,
+            last_member_at=stamp,
+            created_at=stamp,
+            updated_at=stamp,
+        )
+        session.add(ev)
+        session.flush()
+        for aid, sid in (("ev_a1", "media_pub_1"), ("ev_a2", "media_pub_2"), ("ev_hidden", "media_hidden")):
+            session.add(ArticleRecord(
+                id=aid,
+                title=f"Report {aid}",
+                content_type="rss_article",
+                source_id=sid,
+                source_url=f"https://example.test/{aid}",
+                publish_date=stamp,
+                fetched_date=stamp,
+                has_content=True,
+                content="Event report body",
+                extensions_json="{}",
+            ))
+            session.flush()
+            session.add(ArticleAnalysisRecord(
+                article_id=aid,
+                status="succeeded",
+                quality_score=8.5,
+                summary=f"Summary {aid}",
+                created_at=stamp,
+                updated_at=stamp,
+            ))
+            session.add(EventMemberRecord(
+                event_id=ev.id,
+                article_id=aid,
+                report_at=stamp,
+                first_seen_at=stamp,
+                assigned_by="llm",
+                created_at=stamp,
+            ))
+        session.add(SourceConfigRecord(
+            source_id="media_hidden",
+            source_type="rss",
+            fetcher_id="generic_rss",
+            name="Hidden Media",
+            url="https://example.test/hidden.xml",
+            is_enabled=True,
+            created_at=stamp,
+            updated_at=stamp,
+        ))
+        from services import source_visibility
+        source_visibility.set_source_hidden(session, "media_hidden", True)
+        old_ev = EventRecord(
+            status="merged",
+            title="Old Merged Event",
+            first_seen_at=stamp,
+            last_member_at=stamp,
+            created_at=stamp,
+            updated_at=stamp,
+        )
+        session.add(old_ev)
+        session.flush()
+        session.add(EventRedirectRecord(
+            old_event_id=old_ev.id,
+            new_event_id=ev.id,
+            reason="manual",
+            created_at=stamp,
+        ))
+        ev_id, old_ev_id = ev.id, old_ev.id
+        session.commit()
+
+    with TestClient(app_module.app) as client:
+        login_test_user(client)
+        dfeed_old = client.post("/api/reader/feed-token/rotate").json()["token"]
+        sub_resp = client.post("/api/subscriptions", json={
+            "name": "Single Sub",
+            "filters": {"source_id": "media_pub_1"},
+        })
+        assert sub_resp.status_code == 200
+        dsub_token = sub_resp.json()["token"]
+
+        mcp = build_mcp_app(
+            sink,
+            subscription_resolver=resolve_subscription_sources_by_token,
+            usage_identity=delivery_metering.resolve_mcp_identity,
+            usage_recorder=delivery_metering.record_mcp_usage,
+        )
+
+        # 1. 无令牌与 dsub_ 单订阅令牌均被拒绝
+        no_tok = _tool_json(run(mcp.call_tool("get_hot_events", {})))
+        assert "error" in no_tok and "dfeed_" in no_tok["error"]
+        wrong_kind = _tool_json(run(mcp.call_tool("get_hot_events", {"subscription_token": dsub_token})))
+        assert "error" in wrong_kind and "dfeed_" in wrong_kind["error"]
+
+        # 2. 有效 dfeed_ 拉取全站热点榜（含成员报道，且隐藏源成员已剔除）
+        board = _tool_json(run(mcp.call_tool("get_hot_events", {"window_hours": 48, "subscription_token": dfeed_old})))
+        assert board["status"] == "success" and board["count"] == 1
+        item = board["items"][0]
+        assert item["event_id"] == ev_id
+        member_sources = {m["source_id"] for m in item["members"]}
+        assert member_sources == {"media_pub_1", "media_pub_2"}
+
+        # 3. get_event_detail 支持旧合并 ID 重定向并标注 merged_into；不存在的事件不记成功调用
+        detail = _tool_json(run(mcp.call_tool("get_event_detail", {"event_id": old_ev_id, "subscription_token": dfeed_old})))
+        assert detail["status"] == "success"
+        assert detail["event"]["event_id"] == ev_id
+        assert detail["event"]["merged_into"] == ev_id
+
+        missing = _tool_json(run(mcp.call_tool("get_event_detail", {"event_id": 999999, "subscription_token": dfeed_old})))
+        assert missing.get("error_code") == "event_not_found"
+
+        # 4. 轮换令牌后，旧 dfeed_ 再调用被记为作废后被拒（rejected=1）
+        dfeed_new = client.post("/api/reader/feed-token/rotate").json()["token"]
+        assert dfeed_new != dfeed_old
+        retired_call = _tool_json(run(mcp.call_tool("get_hot_events", {"subscription_token": dfeed_old})))
+        assert "error" in retired_call
+
+        assert delivery_metering.flush()
+        with Session(sink.engine) as session:
+            rows = session.exec(
+                sql_select(TokenDeliveryUsageRecord).where(TokenDeliveryUsageRecord.username == "user")
+            ).all()
+            by_ch = {r.channel: r for r in rows}
+            assert by_ch["mcp:get_hot_events"].calls == 1
+            assert by_ch["mcp:get_hot_events"].items == 1
+            assert by_ch["mcp:get_hot_events"].rejected == 1
+            assert by_ch["mcp:get_event_detail"].calls == 1
+            assert by_ch["mcp:get_event_detail"].items == 1
+
+
+# ── Issue #362 Wave 1 Codex R1 检视回归测试（覆盖 F1–F16）───────────────────────
+
+def test_wave1_r1_f1_paper_fulltext_summary_cache_never_leaks():
+    """F1: 含 fulltext 论文全文速读缓存且无分析摘要时，浏览/搜索/详情/RAG 均不得泄露 extensions.summary_zh。"""
+    import datetime as dt
+    import json as _json
+    from models.db import ArticleRecord
+    from mcp_server import _browse_articles_impl, _get_article_impl, _get_rag_context_impl, _search_articles_impl
+
+    db = make_db_sink()
+    today = dt.date.today().isoformat()
+    private_summary = "PRIVATE_FULLTEXT_READER_SUMMARY_CACHE_DO_NOT_LEAK"
+    ext = _json.dumps({
+        "summary_zh": private_summary,
+        "paper": {
+            "content_level": "fulltext",
+            "abstract": "Public preserved abstract about transformer scaling.",
+            "arxiv_id": "2612.99999",
+        },
+    })
+    with Session(db.engine) as session:
+        session.add(ArticleRecord(
+            id="paper_ft_1",
+            title="Transformer Scaling Law Revisited",
+            source_id="src_arxiv",
+            content_type="arxiv",
+            source_url="https://arxiv.org/abs/2612.99999",
+            publish_date=f"{today}T08:00:00",
+            fetched_date=f"{today}T08:05:00",
+            has_content=True,
+            content="Full HTML body with internal sections and transformer scaling.",
+            extensions_json=ext,
+        ))
+        session.commit()
+
+    browsed = _browse_articles_impl(db, source_ids=["src_arxiv"])
+    assert browsed[0]["ai_summary"] is None
+    assert private_summary not in _json.dumps(browsed, ensure_ascii=False)
+
+    searched = run(_search_articles_impl(db, query="transformer", source_ids=["src_arxiv"]))
+    assert searched[0]["ai_summary"] is None
+    assert private_summary not in _json.dumps(searched, ensure_ascii=False)
+
+    detail = _get_article_impl(db, "paper_ft_1", source_ids=["src_arxiv"])
+    assert detail["ai_summary"] is None
+    assert private_summary not in _json.dumps(detail, ensure_ascii=False)
+
+    rag = run(_get_rag_context_impl(db, query="transformer", source_ids=["src_arxiv"]))
+    assert private_summary not in rag
+
+
+def test_wave1_r1_f2_f3_f7_f8_http_subscription_search_and_deactivated_account_and_admin_catalog(monkeypatch, tmp_path):
+    """F2/F7: HTTP 单订阅检索减去隐藏源、保留 recent 顺序与 top_k=0/>100 契约；
+    F3: 停用账号与孤儿令牌行拒绝访问并记作废被拒；
+    F8: 管理员无订阅时 list_sources 不把全库公开源/临时源误标为 subscribed=True，且退役源无条件排除。"""
+    import datetime as dt
+    from dataclasses import replace
+    from api import delivery_metering
+    from api.feed_service import (
+        resolve_explicit_subscribed_sources_by_token,
+        resolve_subscription_sources_by_token,
+    )
+    from config import RuntimeConfig
+    from models.db import (
+        ArticleRecord,
+        ReaderFeedTokenRecord,
+        SourceConfigRecord,
+        TokenDeliveryUsageRecord,
+        UserRecord,
+    )
+    from services import source_visibility
+    from sqlmodel import select as sql_select
+    from mcp_server import build_mcp_app
+
+    app_module = __import__("api.app", fromlist=["app"])
+    sink = DatabaseStorage(db_url=f"sqlite:///{tmp_path / 'r1_f2378.db'}")
+    monkeypatch.setattr(app_module, "db_sink", sink)
+    monkeypatch.setattr(
+        app_module, "settings", replace(app_module.settings, runtime=RuntimeConfig(role="all"))
+    )
+    set_test_auth_accounts(monkeypatch, app_module)
+
+    today = dt.date.today()
+    older = (today - dt.timedelta(days=2)).isoformat()
+    newer = today.isoformat()
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+
+    with Session(sink.engine) as session:
+        # 旧文标题命中 vs 新文正文命中（验证 HTTP vector/search 仍按发布日期倒序，且支持 >100）
+        session.add(ArticleRecord(
+            id="old_title_hit",
+            title="Agent Framework Overview",
+            source_id="src_vis",
+            content_type="rss_article",
+            source_url="https://example.test/old",
+            publish_date=f"{older}T09:00:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="General notes.",
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="new_body_hit",
+            title="Daily Release Log",
+            source_id="src_vis",
+            content_type="rss_article",
+            source_url="https://example.test/new",
+            publish_date=f"{newer}T12:00:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="Includes agent framework updates.",
+            extensions_json='{"summary_zh": "PRIVATE_HTTP_FULLTEXT_CACHE_999", "paper": {"content_level": "fulltext", "abstract": "Public agent abstract."}}',
+        ))
+        session.add(ArticleRecord(
+            id="hidden_art",
+            title="Agent Secret Source",
+            source_id="src_hid",
+            content_type="rss_article",
+            source_url="https://example.test/hid",
+            publish_date=f"{newer}T13:00:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="Hidden agent article.",
+            extensions_json="{}",
+        ))
+        # 105 篇额外命中测试 top_k=105 不被截到 100
+        for idx in range(105):
+            session.add(ArticleRecord(
+                id=f"bulk_{idx:03d}",
+                title=f"Bulk Entry {idx}",
+                source_id="src_bulk",
+                content_type="rss_article",
+                source_url=f"https://example.test/b/{idx}",
+                publish_date=f"{older}T01:00:00",
+                fetched_date=now_iso,
+                has_content=True,
+                content="Contains keyword marathon_token_xyz.",
+                extensions_json="{}",
+            ))
+        # 临时源 + 退役源
+        session.add(SourceConfigRecord(
+            source_id="src_prov_admin",
+            source_type="web",
+            fetcher_id="",
+            name="Provisional Unsub",
+            url="https://example.test/prov",
+            origin="ingest",
+            admission_status="provisional",
+            is_enabled=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.add(SourceConfigRecord(
+            source_id="src_retired_sub",
+            source_type="rss",
+            fetcher_id="generic_rss",
+            name="Retired RSS",
+            url="https://example.test/ret.xml",
+            retired_at=now_iso,
+            is_enabled=False,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        # 孤儿令牌行（无对应 UserRecord）
+        from api.tokens import hash_subscription_token
+        session.add(ReaderFeedTokenRecord(
+            owner_username="orphan_ghost_user",
+            token_hash=hash_subscription_token("dfeed_orphan_token_123"),
+            token_preview="...123",
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.commit()
+        source_visibility.set_source_hidden(session, "src_hid", True)
+
+    with TestClient(app_module.app) as client:
+        # F8: 管理员无订阅（登录后清空默认播种订阅）时 list_sources 全部 subscribed=False，且不露出临时源与退役源
+        from models.db import ReaderSubscriptionRecord
+        login_test_admin(client)
+        admin_token = client.post("/api/reader/feed-token/rotate").json()["token"]
+        with Session(sink.engine) as session:
+            for sub_row in session.exec(
+                sql_select(ReaderSubscriptionRecord).where(ReaderSubscriptionRecord.owner_username == "admin")
+            ).all():
+                session.delete(sub_row)
+            session.commit()
+        mcp = build_mcp_app(
+            sink,
+            subscription_resolver=resolve_subscription_sources_by_token,
+            subscribed_resolver=resolve_explicit_subscribed_sources_by_token,
+            usage_identity=delivery_metering.resolve_mcp_identity,
+            usage_recorder=delivery_metering.record_mcp_usage,
+        )
+        admin_sources = _tool_json(run(mcp.call_tool("list_sources", {"subscription_token": admin_token})))
+        admin_by_id = {s["source_id"]: s for s in admin_sources}
+        assert "src_prov_admin" not in admin_by_id
+        assert "src_retired_sub" not in admin_by_id
+        assert all(s["subscribed"] is False for s in admin_sources)
+
+        # 普通用户残留了退役源订阅时，MCP list_sources 仍无条件排除退役源
+        login_test_user(client)
+        user_dfeed = client.post("/api/reader/feed-token/rotate").json()["token"]
+        sub_ret = client.post("/api/subscriptions", json={
+            "name": "Legacy Retired Sub",
+            "filters": {"source_id": "src_vis"},
+        }).json()
+        # 直接在库里把残留订阅改为指向退役源（模拟订阅在先、源退役在后）
+        from models.db import ReaderSubscriptionRecord
+        with Session(sink.engine) as session:
+            sub_rec = session.get(ReaderSubscriptionRecord, sub_ret["id"])
+            sub_rec.filters_json = '{"source_ids": "src_vis,src_retired_sub"}'
+            session.add(sub_rec)
+            session.commit()
+        user_sources_list = _tool_json(run(mcp.call_tool("list_sources", {"subscription_token": user_dfeed})))
+        user_by_id = {s["source_id"]: s for s in user_sources_list}
+        assert "src_retired_sub" not in user_by_id
+        assert user_by_id["src_vis"]["subscribed"] is True
+
+        # F2 + F7: HTTP 单订阅检索排除隐藏源；若显式源全被隐藏则返回空而非放大全库；保持 recent 倒序与 top_k=0 / >100
+        sub_mix = client.post("/api/subscriptions", json={
+            "name": "Mix Sub",
+            "filters": {"source_ids": "src_vis"},
+        }).json()
+        with Session(sink.engine) as session:
+            rec_mix = session.get(ReaderSubscriptionRecord, sub_mix["id"])
+            rec_mix.filters_json = '{"source_ids": "src_vis,src_hid"}'
+            session.add(rec_mix)
+            session.commit()
+        sub_only_hid = client.post("/api/subscriptions", json={
+            "name": "Only Hidden",
+            "filters": {"source_id": "src_vis"},
+        }).json()
+        with Session(sink.engine) as session:
+            rec_hid = session.get(ReaderSubscriptionRecord, sub_only_hid["id"])
+            rec_hid.filters_json = '{"source_id": "src_hid"}'
+            session.add(rec_hid)
+            session.commit()
+        sub_bulk = client.post("/api/subscriptions", json={
+            "name": "Bulk Sub",
+            "filters": {"source_id": "src_bulk"},
+        }).json()
+
+        client.cookies.clear()
+        r_mix = client.post(
+            f"/api/public/subscriptions/{sub_mix['id']}/vector/search",
+            headers={"Authorization": f"Bearer {sub_mix['token']}"},
+            json={"query": "agent", "top_k": 10},
+        ).json()
+        assert r_mix["scoped_source_ids"] == ["src_vis"]
+        assert [x["id"] for x in r_mix["results"]] == ["new_body_hit", "old_title_hit"]
+        assert "PRIVATE_HTTP_FULLTEXT_CACHE_999" not in str(r_mix)
+
+        r_zero = client.post(
+            f"/api/public/subscriptions/{sub_mix['id']}/vector/search",
+            headers={"Authorization": f"Bearer {sub_mix['token']}"},
+            json={"query": "agent", "top_k": 0},
+        ).json()
+        assert r_zero["results"] == []
+
+        r_hid = client.post(
+            f"/api/public/subscriptions/{sub_only_hid['id']}/vector/search",
+            headers={"Authorization": f"Bearer {sub_only_hid['token']}"},
+            json={"query": "agent", "top_k": 10},
+        ).json()
+        assert r_hid["scoped_source_ids"] == [] and r_hid["results"] == []
+
+        r_bulk = client.post(
+            f"/api/public/subscriptions/{sub_bulk['id']}/vector/search",
+            headers={"Authorization": f"Bearer {sub_bulk['token']}"},
+            json={"query": "marathon_token_xyz", "top_k": 105},
+        ).json()
+        assert r_bulk["count"] == 105
+
+        # F3: 先用 user_dfeed 成功调一次留账，随后停用账户；停用账户与孤儿令牌均被拒且停用旧账记 rejected=1
+        ok_ev = _tool_json(run(mcp.call_tool("get_hot_events", {"subscription_token": user_dfeed})))
+        assert ok_ev["status"] == "success"
+        assert delivery_metering.flush()
+
+        orphan_ev = _tool_json(run(mcp.call_tool("get_hot_events", {"subscription_token": "dfeed_orphan_token_123"})))
+        assert "error" in orphan_ev
+
+        with Session(sink.engine) as session:
+            u = session.get(UserRecord, "user")
+            u.is_active = False
+            session.add(u)
+            session.commit()
+
+        disabled_ev = _tool_json(run(mcp.call_tool("get_hot_events", {"subscription_token": user_dfeed})))
+        assert "error" in disabled_ev
+        disabled_browse = _tool_json(run(mcp.call_tool("browse_articles", {"subscription_token": user_dfeed})))
+        first_err = disabled_browse[0] if isinstance(disabled_browse, list) else disabled_browse
+        assert "error" in first_err
+        assert client.get("/api/public/feed/events", headers={"Authorization": f"Bearer {user_dfeed}"}).status_code == 401
+
+        assert delivery_metering.flush()
+        with Session(sink.engine) as session:
+            row = session.exec(
+                sql_select(TokenDeliveryUsageRecord).where(
+                    TokenDeliveryUsageRecord.username == "user",
+                    TokenDeliveryUsageRecord.channel == "mcp:get_hot_events",
+                )
+            ).one()
+            assert row.calls == 1 and row.rejected == 1
+
+        # F3 正常删号：建号 → 签发 dfeed_ 成功调一次 → delete_user → 旧令牌拒绝并落入 deleted:<user> 墓碑计量
+        from services import accounts as accounts_service
+        with Session(sink.engine) as session:
+            accounts_service.create_user(session, "temp_reader", "pass123456", "user")
+        resp_login = client.post("/api/auth/login", json={"username": "temp_reader", "password": "pass123456"})
+        assert resp_login.status_code == 200
+        temp_dfeed = client.post("/api/reader/feed-token/rotate").json()["token"]
+        assert _tool_json(run(mcp.call_tool("get_hot_events", {"subscription_token": temp_dfeed})))["status"] == "success"
+        assert delivery_metering.flush()
+        with Session(sink.engine) as session:
+            accounts_service.delete_user(session, "temp_reader")
+        deleted_ev = _tool_json(run(mcp.call_tool("get_hot_events", {"subscription_token": temp_dfeed})))
+        assert "error" in deleted_ev
+        assert delivery_metering.flush()
+        with Session(sink.engine) as session:
+            tomb_row = session.exec(
+                sql_select(TokenDeliveryUsageRecord).where(
+                    TokenDeliveryUsageRecord.username == "deleted:temp_reader",
+                    TokenDeliveryUsageRecord.channel == "mcp:get_hot_events",
+                )
+            ).one()
+            assert tomb_row.calls == 1 and tomb_row.rejected == 1
+
+
+def test_wave1_r1_f4_f5_f9_f10_f11_f13_f14_f15_f16_edge_cases():
+    """批量覆盖 F4/F5/F9/F10/F11/F13/F14/F15/F16 全部检索、评分空白、计量、预算与边界条件。"""
+    import datetime as dt
+    from llm.article_analysis_prompt import CONTENT_VALUE_SCORING_VERSION
+    from models.db import (
+        ArticleAnalysisRecord,
+        ArticleRecord,
+        ArticleTagAssignmentRecord,
+        CmsTagRecord,
+    )
+    from mcp_server import (
+        _browse_articles_impl,
+        _get_rag_context_impl,
+        _search_articles_impl,
+        build_mcp_app,
+    )
+
+    db = make_db_sink()
+    today = dt.date.today().isoformat()
+    older = (dt.date.today() - dt.timedelta(days=3)).isoformat()
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+
+    with Session(db.engine) as session:
+        # F11: 归档里恰有 source_id='__none__'，零订阅域浏览必须仍为空
+        session.add(ArticleRecord(
+            id="sentinel_art",
+            title="Sentinel Source Article",
+            source_id="__none__",
+            content_type="rss_article",
+            source_url="https://example.test/none",
+            publish_date=f"{today}T08:00:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="Should never match empty scope.",
+            extensions_json="{}",
+        ))
+        # F4: 域外同时含 alpha_term 与 beta_term，域内两篇各含其一；以及全短词 "AI RL" 分别命中
+        session.add(ArticleRecord(
+            id="out_both",
+            title="Out of Scope Both",
+            source_id="src_out",
+            content_type="rss_article",
+            source_url="https://example.test/out",
+            publish_date=f"{today}T09:00:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="Contains alpha_term and beta_term together.",
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="in_alpha",
+            title="In Scope Alpha",
+            source_id="src_in",
+            content_type="rss_article",
+            source_url="https://example.test/a",
+            publish_date=f"{today}T09:00:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="Includes alpha_term and AI discussion.",
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="in_beta",
+            title="In Scope Beta",
+            source_id="src_in",
+            content_type="rss_article",
+            source_url="https://example.test/b",
+            publish_date=f"{today}T10:00:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="Includes beta_term and RL discussion.",
+            extensions_json="{}",
+        ))
+        # F10: 规范标签短词命中 vs 更新的正文弱命中；以及未完整满足短词约束时不虚增 hit_counts
+        tag_k2 = CmsTagRecord(
+            code="entity.k2",
+            kind="entity",
+            name_zh="K2",
+            name_en="K2",
+            normalized_name="k2",
+            status="active",
+            user_selectable=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+        session.add(tag_k2)
+        session.flush()
+        session.add(ArticleRecord(
+            id="tag_hit_older",
+            title="Moonshot Model Release",
+            source_id="src_tag",
+            content_type="rss_article",
+            source_url="https://example.test/k2tag",
+            publish_date=f"{older}T08:00:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="New flagship model architecture.",
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="body_hit_newer",
+            title="General Weekly Notes",
+            source_id="src_tag",
+            content_type="rss_article",
+            source_url="https://example.test/k2body",
+            publish_date=f"{today}T11:00:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="Briefly mentions K2 in passing.",
+            extensions_json="{}",
+        ))
+        session.flush()
+        session.add(ArticleTagAssignmentRecord(
+            article_id="tag_hit_older",
+            tag_id=tag_k2.id,
+            tag_kind="entity",
+            is_primary=True,
+            relevance=0.95,
+            assignment_source="llm",
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        # F10 词组未满足短词不加分：doc_partial 仅含 benchmark_xyz（不含 RL），doc_full 同时含 benchmark_xyz 与 RL
+        session.add(ArticleRecord(
+            id="doc_partial",
+            title="benchmark_xyz benchmark_xyz overview",
+            source_id="src_rank",
+            content_type="rss_article",
+            source_url="https://example.test/p1",
+            publish_date=f"{today}T12:00:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="benchmark_xyz evaluation only.",
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="doc_full",
+            title="Evaluation Report",
+            source_id="src_rank",
+            content_type="rss_article",
+            source_url="https://example.test/p2",
+            publish_date=f"{older}T08:00:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="benchmark_xyz evaluation with RL training.",
+            extensions_json="{}",
+        ))
+        # F13 + F15: 带空白的 content_kind=' tutorial ' / content_type='podcast_episode '，以及 23:59:59.500Z 时间戳
+        session.add(ArticleRecord(
+            id="ws_tutorial",
+            title="Whitespace Kind Tutorial",
+            source_id="src_ws",
+            content_type="rss_article",
+            source_url="https://example.test/wst",
+            publish_date=f"{today}T23:59:59.500Z",
+            fetched_date=now_iso,
+            has_content=True,
+            content="Detailed tutorial content " * 40,
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="ws_podcast",
+            title="Whitespace Podcast Type",
+            source_id="src_ws",
+            content_type="podcast_episode ",
+            source_url="https://example.test/wsp",
+            publish_date=f"{today}T20:00:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="Podcast notes",
+            extensions_json="{}",
+        ))
+        session.flush()
+        session.add(ArticleAnalysisRecord(
+            article_id="ws_tutorial",
+            status="succeeded",
+            quality_score=6.0,
+            content_value=9.0,
+            content_value_version=CONTENT_VALUE_SCORING_VERSION,
+            content_kind=" tutorial ",
+            summary="这是一篇非常详尽的工程实践教程摘要。" * 4,
+            analyzed_at=now_iso,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.add(ArticleAnalysisRecord(
+            article_id="ws_podcast",
+            status="succeeded",
+            quality_score=None,
+            content_value=8.8,
+            content_value_version=CONTENT_VALUE_SCORING_VERSION,
+            analyzed_at=now_iso,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.commit()
+
+    # F11: 空订阅域即使存在 __none__ 源也返回空
+    assert _browse_articles_impl(db, source_ids=[]) == []
+
+    # F4: 域外文章含双词不会压制域内的 AND→OR 回退；全短词 "AI RL" 同样回退并集召回两篇
+    in_hits = run(_search_articles_impl(db, query="alpha_term beta_term", source_ids=["src_in"]))
+    assert {r["id"] for r in in_hits} == {"in_alpha", "in_beta"}
+    short_pair = run(_search_articles_impl(db, query="AI RL", source_ids=["src_in"]))
+    assert {r["id"] for r in short_pair} == {"in_alpha", "in_beta"}
+
+    # F10: 规范标签短词命中（tier=2）排在更新但仅正文提及（tier=3）之前；完整满足双词组的排在单组命中之前
+    k2_hits = run(_search_articles_impl(db, query="K2", source_ids=["src_tag"]))
+    assert [r["id"] for r in k2_hits] == ["tag_hit_older", "body_hit_newer"]
+    multi_q = run(_search_articles_impl(
+        db,
+        queries=["benchmark_xyz", "RL benchmark_xyz"],
+        top_k=1,
+        source_ids=["src_rank"],
+    ))
+    assert [r["id"] for r in multi_q] == ["doc_full"]
+
+    # F13 + F15: 带空白的 content_kind=' tutorial ' SQL 主分为 9.0，podcast_episode 带尾空白无 quality_score 时主分为 None 不被 min_score=8 误放行；
+    # 且 publish_date_end=today 能命中 23:59:59.500Z
+    ws_hits = _browse_articles_impl(
+        db,
+        source_ids=["src_ws"],
+        min_score=8.0,
+        publish_date_start=today,
+        publish_date_end=today,
+    )
+    assert [r["id"] for r in ws_hits] == ["ws_tutorial"]
+    assert ws_hits[0]["primary_score"] == 9.0
+
+    # F14: max_chars=220 时首块与总长均严格 <= 220（含分隔符与 AI 摘要）
+    tight_ctx = run(_get_rag_context_impl(db, query="tutorial", source_ids=["src_ws"], max_chars=220))
+    assert 0 < len(tight_ctx) <= 220
+
+    # F9 + F16: 非法 kind/sort_by 与含 NUL 的查询直接返回错误，且不触发成功调用计量
+    metered: list[tuple] = []
+    mcp = build_mcp_app(
+        db,
+        subscription_resolver=lambda tok: ["src_in"] if tok == "ok_tok" else None,
+        usage_identity=lambda tok: tok,
+        usage_recorder=lambda tok, ident, tool, items, ok: metered.append((tool, items, ok)),
+    )
+    bad_kind = _tool_json(run(mcp.call_tool("browse_articles", {"kind": "not_a_kind", "subscription_token": "ok_tok"})))
+    assert "error" in (bad_kind[0] if isinstance(bad_kind, list) else bad_kind)
+    bad_sort = _tool_json(run(mcp.call_tool("search_articles", {"query": "alpha_term", "sort_by": "bogus", "subscription_token": "ok_tok"})))
+    assert "error" in (bad_sort[0] if isinstance(bad_sort, list) else bad_sort)
+    nul_q = _tool_json(run(mcp.call_tool("search_articles", {"query": "\x00", "subscription_token": "ok_tok"})))
+    assert "error" in (nul_q[0] if isinstance(nul_q, list) else nul_q)
+    too_many_q = _tool_json(run(mcp.call_tool("search_articles", {"queries": [f"term_{i}" for i in range(17)], "subscription_token": "ok_tok"})))
+    assert "error" in (too_many_q[0] if isinstance(too_many_q, list) else too_many_q)
+    assert metered == []
+
+
+def test_wave1_r1_f5_f6_f12_large_out_of_scope_and_sql_pushdown_and_batch_names():
+    """F5: 5005 篇域外高 BM25 文章不得挤掉域内唯一匹配，且全库 recent/score top_k=1 返回最新/最高分；
+    F6: 多组长短混合 queries 走 SQL UNION ALL 下推不拼大 IN；
+    F12: 同一配置源 10 篇文章富化只查 1 次 source_configs，短词 top_k=1 SQL 直接带 LIMIT，且全部 7 个工具均为 async。"""
+    import datetime as dt
+    from sqlalchemy import event, insert
+    from models.db import ArticleAnalysisRecord, ArticleRecord, SourceConfigRecord
+    from mcp_server import _browse_articles_impl, _search_articles_impl, build_mcp_app
+
+    db = make_db_sink()
+    today = dt.date.today().isoformat()
+    older = (dt.date.today() - dt.timedelta(days=5)).isoformat()
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+
+    bulk_rows = [
+        {
+            "id": f"out_{i:04d}",
+            "title": f"quantum_kernel quantum_kernel quantum_kernel {i}",
+            "source_id": "src_noise",
+            "content_type": "rss_article",
+            "source_url": f"https://example.test/n/{i}",
+            "publish_date": f"{older}T01:00:00",
+            "fetched_date": now_iso,
+            "has_content": True,
+            "content": "quantum_kernel repeated high bm25 match AI",
+            "extensions_json": "{}",
+            "archive_revision": 1,
+        }
+        for i in range(5005)
+    ]
+    with Session(db.engine) as session:
+        session.execute(insert(ArticleRecord), bulk_rows)
+        session.add(SourceConfigRecord(
+            source_id="cfg_blog_1",
+            source_type="rss",
+            fetcher_id="generic_rss",
+            name="Configured Tech Blog",
+            url="https://example.test/cfg.xml",
+            is_enabled=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        for j in range(10):
+            aid = f"in_cfg_{j:02d}"
+            is_newest = j == 9
+            session.add(ArticleRecord(
+                id=aid,
+                title=f"Post {j}",
+                source_id="cfg_blog_1",
+                content_type="rss_article",
+                source_url=f"https://example.test/c/{j}",
+                publish_date=f"{today}T12:{j:02d}:00" if is_newest else f"{today}T08:{j:02d}:00",
+                fetched_date=now_iso,
+                has_content=True,
+                content="Brief note mentioning quantum_kernel and AI once.",
+                extensions_json="{}",
+            ))
+            session.flush()
+            if j == 3:
+                session.add(ArticleAnalysisRecord(
+                    article_id=aid,
+                    status="succeeded",
+                    quality_score=9.7,
+                    summary="Top scored in-scope post.",
+                    analyzed_at=now_iso,
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                ))
+        session.commit()
+
+    # F5: 5005 篇域外高相关文章存在时，小订阅域仍能召回域内文章；全库 recent/score top_k=1 精准命中最新/最高分
+    scoped = run(_search_articles_impl(db, query="quantum_kernel", source_ids=["cfg_blog_1"], top_k=5))
+    assert len(scoped) == 5 and all(r["source_id"] == "cfg_blog_1" for r in scoped)
+
+    newest_global = run(_search_articles_impl(db, query="quantum_kernel", sort_by="recent", top_k=1))
+    assert [r["id"] for r in newest_global] == ["in_cfg_09"]
+
+    highest_global = run(_search_articles_impl(db, query="quantum_kernel", sort_by="score", top_k=1))
+    assert [r["id"] for r in highest_global] == ["in_cfg_03"]
+
+    # F6: 多组长短词混合查询走 UNION ALL 正常返回
+    mixed_groups = run(_search_articles_impl(
+        db,
+        queries=[f"AI quantum_kernel" for _ in range(6)] + ["AI", "quantum_kernel"],
+        source_ids=["cfg_blog_1"],
+        top_k=3,
+    ))
+    assert len(mixed_groups) == 3
+
+    # F12: 监听 SQL 语句，确认 10 篇配置源文章浏览仅查 <=1 次 source_configs，且短词 top_k=1 的候选查询包含 LIMIT
+    executed_sql: list[str] = []
+
+    def _capture(_conn, _cursor, statement, _params, _ctx, _many):
+        executed_sql.append(statement)
+
+    event.listen(db.engine, "before_cursor_execute", _capture)
+    try:
+        rows = _browse_articles_impl(db, source_ids=["cfg_blog_1"], limit=10)
+        assert len(rows) == 10
+        assert all(r["source_name"] == "Configured Tech Blog" for r in rows)
+        cfg_queries = [s for s in executed_sql if "source_configs" in s.lower()]
+        assert len(cfg_queries) == 1
+
+        executed_sql.clear()
+        short_top1 = run(_search_articles_impl(db, query="AI", sort_by="recent", top_k=1))
+        assert [r["id"] for r in short_top1] == ["in_cfg_09"]
+        like_selects = [s for s in executed_sql if " like " in s.lower()]
+        assert like_selects and all("limit" in s.lower() for s in like_selects)
+    finally:
+        event.remove(db.engine, "before_cursor_execute", _capture)
+
+    # F12: 全部 7 个注册工具均为 async（不在事件循环上同步执行 SQLite I/O）
+    mcp = build_mcp_app(db, subscription_resolver=lambda _t: ["cfg_blog_1"])
+    for tool_obj in mcp._tool_manager.list_tools():
+        assert tool_obj.is_async is True, f"Tool {tool_obj.name} must be async"
+
+
+def test_wave1_r2_f6_f13_f14_f15_f16_remaining_gaps(monkeypatch, tmp_path):
+    """覆盖 Codex R2 指出的 5 项剩余缺口：
+    F6: 16 个合法词组 × 2500 个来源经 json_each 单参数打包，绑定参数远低于 32766；
+    F13: 全角空格 '\\u3000tutorial\\u3000' 与不换行空格 'podcast_episode\\u00a0' SQL/Python 评分 100% 一致；
+    F14: get_rag_context 在 max_chars=80/0/-1 下严格遵守预算与参数校验（不强抬 200）；
+    F15: 跨时区等价时刻 '15:00:00Z' vs '23:00:00+08:00' 命中，纯日期 '9999-12-31' 不触发 OverflowError；
+    F16: HTTP vector/search 遇到 NUL 或超限分词返回 400 且不记成功调用。"""
+    import datetime as dt
+    from dataclasses import replace
+    from sqlalchemy import event
+    from sqlmodel import select as sql_select
+    from api import delivery_metering
+    from config import RuntimeConfig
+    from llm.article_analysis_prompt import CONTENT_VALUE_SCORING_VERSION
+    from models.db import ArticleAnalysisRecord, ArticleRecord, TokenDeliveryUsageRecord
+    from mcp_server import (
+        _browse_articles_impl,
+        _get_rag_context_impl,
+        _search_articles_impl,
+        build_mcp_app,
+    )
+
+    db = make_db_sink()
+    today = dt.date.today().isoformat()
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+
+    with Session(db.engine) as session:
+        # F13 + F15: 全角空格 '\u3000tutorial\u3000' + '+08:00' 时间戳；不换行空格 'podcast_episode\u00a0'
+        session.add(ArticleRecord(
+            id="u_ws_tut",
+            title="Unicode Space Tutorial",
+            source_id="src_target_2047",
+            content_type="rss_article",
+            source_url="https://example.test/utut",
+            publish_date=f"{today}T23:00:00+08:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="Deep dive into distributed_consensus_xyz and AI architecture." * 10,
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="u_ws_pod",
+            title="NBSP Podcast",
+            source_id="src_target_2047",
+            content_type="podcast_episode\u00a0",
+            source_url="https://example.test/upod",
+            publish_date=f"{today}T22:00:00+08:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="Podcast discussion on distributed_consensus_xyz.",
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="max_date_art",
+            title="Far Future Archive Entry",
+            source_id="src_target_2047",
+            content_type="rss_article",
+            source_url="https://example.test/maxd",
+            publish_date="9999-12-31T23:59:59.500Z",
+            fetched_date=now_iso,
+            has_content=True,
+            content="Max calendar date test distributed_consensus_xyz.",
+            extensions_json="{}",
+        ))
+        # F15 微秒级边界：23:00:00.123789+08:00 (== 15:00:00.123789Z) 与 23:00:00.123400+08:00 (> 15:00:00.123000Z)
+        session.add(ArticleRecord(
+            id="usec_precise",
+            title="Microsecond Exact Boundary",
+            source_id="src_usec",
+            content_type="rss_article",
+            source_url="https://example.test/usec1",
+            publish_date=f"{today}T23:00:00.123789+08:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="usec_token_alpha exact microsecond instant.",
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="usec_neighbor",
+            title="Microsecond 400us Later",
+            source_id="src_usec",
+            content_type="rss_article",
+            source_url="https://example.test/usec2",
+            publish_date=f"{today}T23:00:00.123400+08:00",
+            fetched_date=now_iso,
+            has_content=True,
+            content="usec_token_beta 400 microseconds past boundary.",
+            extensions_json="{}",
+        ))
+        session.flush()
+        session.add(ArticleAnalysisRecord(
+            article_id="u_ws_tut",
+            status="succeeded",
+            quality_score=6.0,
+            content_value=9.0,
+            content_value_version=CONTENT_VALUE_SCORING_VERSION,
+            content_kind="\u3000tutorial\u3000",
+            summary="详尽的全角空白测试摘要。" * 5,
+            analyzed_at=now_iso,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.add(ArticleAnalysisRecord(
+            article_id="u_ws_pod",
+            status="succeeded",
+            quality_score=None,
+            content_value=8.8,
+            content_value_version=CONTENT_VALUE_SCORING_VERSION,
+            analyzed_at=now_iso,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.commit()
+
+    # F6: 16 个合法词组 × 2500 个来源，记录实际 SQLite 绑定参数上限
+    large_sources = [f"src_target_{i}" for i in range(2500)]
+    sixteen_queries = [f"distributed_consensus_xyz term_{i}" for i in range(15)] + ["AI distributed_consensus_xyz"]
+    max_bind_count = 0
+
+    def _count_params(_conn, _cursor, _stmt, params, _ctx, _many):
+        nonlocal max_bind_count
+        if isinstance(params, (tuple, list, dict)):
+            max_bind_count = max(max_bind_count, len(params))
+
+    event.listen(db.engine, "before_cursor_execute", _count_params)
+    try:
+        f6_hits = run(_search_articles_impl(
+            db,
+            queries=sixteen_queries,
+            source_ids=large_sources,
+            min_score=8.0,
+            top_k=10,
+        ))
+    finally:
+        event.remove(db.engine, "before_cursor_execute", _count_params)
+    assert [r["id"] for r in f6_hits] == ["u_ws_tut"]
+    assert f6_hits[0]["primary_score"] == 9.0
+    assert 0 < max_bind_count < 1000  # 远低于 SQLite 32766 上限
+
+    # F13: 浏览侧同样验证全角空格 tutorial 入选（主分 9.0），不换行空格播客（主分 None）被 min_score=8 排除
+    f13_browse = _browse_articles_impl(db, source_ids=["src_target_2047"], min_score=8.0)
+    assert [r["id"] for r in f13_browse] == ["u_ws_tut"]
+
+    # F15: '23:00:00+08:00' 与 UTC '15:00:00Z' 为同一时刻，上界 '15:00:00Z' 必须命中，'14:59:59Z' 必须排除；
+    # 纯日期 '9999-12-31' 不抛 OverflowError
+    tz_hit = _browse_articles_impl(
+        db,
+        source_ids=["src_target_2047"],
+        publish_date_start=f"{today}T15:00:00Z",
+        publish_date_end=f"{today}T15:00:00Z",
+    )
+    assert [r["id"] for r in tz_hit] == ["u_ws_tut"]
+    tz_miss = _browse_articles_impl(
+        db,
+        source_ids=["src_target_2047"],
+        publish_date_end=f"{today}T14:59:59Z",
+    )
+    assert "u_ws_tut" not in [r["id"] for r in tz_miss]
+    tz_search = run(_search_articles_impl(
+        db,
+        query="distributed_consensus_xyz",
+        source_ids=["src_target_2047"],
+        publish_date_gte=f"{today}T15:00:00Z",
+        publish_date_lte=f"{today}T15:00:00Z",
+    ))
+    assert [r["id"] for r in tz_search] == ["u_ws_tut"]
+    max_date_hits = _browse_articles_impl(
+        db,
+        source_ids=["src_target_2047"],
+        publish_date_start="9999-12-31",
+        publish_date_end="9999-12-31",
+    )
+    assert [r["id"] for r in max_date_hits] == ["max_date_art"]
+
+    # F15 微秒边界：23:00:00.123789+08:00 恰好命中上下界 15:00:00.123789Z；23:00:00.123400+08:00 晚于 15:00:00.123000Z 必须排除
+    exact_bound = f"{today}T15:00:00.123789Z"
+    assert [r["id"] for r in _browse_articles_impl(
+        db, source_ids=["src_usec"], publish_date_start=exact_bound, publish_date_end=exact_bound,
+    )] == ["usec_precise"]
+    assert [r["id"] for r in run(_search_articles_impl(
+        db, query="usec_token_alpha", source_ids=["src_usec"],
+        publish_date_gte=exact_bound, publish_date_lte=exact_bound,
+    ))] == ["usec_precise"]
+
+    tight_upper = f"{today}T15:00:00.123000Z"
+    assert _browse_articles_impl(db, source_ids=["src_usec"], publish_date_end=tight_upper) == []
+    assert run(_search_articles_impl(
+        db, query="usec_token_beta", source_ids=["src_usec"], publish_date_lte=tight_upper,
+    )) == []
+
+    # F14: max_chars=80 返回 <=80 字符；max_chars=0 返回空串且 items=0；max_chars=-1 报错且不计调用
+    ctx_80 = run(_get_rag_context_impl(db, query="distributed_consensus_xyz", source_ids=["src_target_2047"], max_chars=80))
+    assert 0 < len(ctx_80) <= 80
+    ctx_0 = run(_get_rag_context_impl(db, query="distributed_consensus_xyz", source_ids=["src_target_2047"], max_chars=0))
+    assert ctx_0 == ""
+
+    rag_metered: list[tuple] = []
+    mcp = build_mcp_app(
+        db,
+        subscription_resolver=lambda tok: ["src_target_2047"] if tok == "ok" else None,
+        usage_identity=lambda tok: tok,
+        usage_recorder=lambda _t, _i, tool, items, ok: rag_metered.append((tool, items, ok)),
+    )
+    res_neg = _tool_text(run(mcp.call_tool("get_rag_context", {"query": "AI", "max_chars": -1, "subscription_token": "ok"})))
+    assert res_neg.startswith("ERROR:")
+    assert rag_metered == []
+    res_zero = _tool_text(run(mcp.call_tool("get_rag_context", {"query": "AI", "max_chars": 0, "subscription_token": "ok"})))
+    assert res_zero == ""
+    assert rag_metered == [("get_rag_context", 0, True)]
+
+    # F16: HTTP vector/search 传 NUL 或 >16 词时回 400，且不落成功调用计量
+    app_module = __import__("api.app", fromlist=["app"])
+    http_sink = DatabaseStorage(db_url=f"sqlite:///{tmp_path / 'r2_f16.db'}")
+    monkeypatch.setattr(app_module, "db_sink", http_sink)
+    monkeypatch.setattr(
+        app_module, "settings", replace(app_module.settings, runtime=RuntimeConfig(role="all"))
+    )
+    set_test_auth_accounts(monkeypatch, app_module)
+    with TestClient(app_module.app) as client:
+        login_test_user(client)
+        sub = client.post("/api/subscriptions", json={
+            "name": "F16 Sub",
+            "filters": {"source_id": "src_target_2047"},
+        }).json()
+        client.cookies.clear()
+        headers = {"Authorization": f"Bearer {sub['token']}"}
+        url = f"/api/public/subscriptions/{sub['id']}/vector/search"
+        resp_nul = client.post(url, headers=headers, json={"query": "\x00"})
+        assert resp_nul.status_code == 400
+        resp_words = client.post(url, headers=headers, json={"query": " ".join(f"word_{i}" for i in range(17))})
+        assert resp_words.status_code == 400
+        assert delivery_metering.flush()
+        with Session(http_sink.engine) as session:
+            usage_rows = session.exec(sql_select(TokenDeliveryUsageRecord)).all()
+            assert usage_rows == []
+
+

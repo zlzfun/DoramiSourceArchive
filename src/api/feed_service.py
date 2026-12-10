@@ -202,9 +202,9 @@ def subscription_token_identity(session: Session, record: ReaderSubscriptionReco
 
 
 def resolve_feed_token_identity(session: Session, token: str) -> Optional[TokenIdentity]:
-    """个人聚合令牌 → 它是谁的、是哪一枚；令牌缺失/无效返回 None。
+    """个人聚合令牌 → 它是谁的、是哪一枚；令牌缺失/无效/账户停用或不存在返回 None。
 
-    令牌行与账号世代(建号时间)用同一条语句取,理由同 ``subscription_token_identity``。
+    令牌行、账号启用态与账号世代(建号时间)用同一条内连接语句取,理由同 ``subscription_token_identity``。
     """
     if not token:
         return None
@@ -216,8 +216,11 @@ def resolve_feed_token_identity(session: Session, token: str) -> Optional[TokenI
             ReaderFeedTokenRecord.token_preview,
             UserRecord.created_at,
         )
-        .join(UserRecord, UserRecord.username == ReaderFeedTokenRecord.owner_username, isouter=True)
-        .where(ReaderFeedTokenRecord.token_hash == token_hash)
+        .join(UserRecord, UserRecord.username == ReaderFeedTokenRecord.owner_username)
+        .where(
+            ReaderFeedTokenRecord.token_hash == token_hash,
+            UserRecord.is_active == True,  # noqa: E712
+        )
     ).first()
     if row is None:
         return None
@@ -227,7 +230,7 @@ def resolve_feed_token_identity(session: Session, token: str) -> Optional[TokenI
         kind=KIND_FEED,
         token_hash=stored_hash,
         preview=preview,
-        account_created_at=account_created_at or "",   # 账号行不在:空串,永远对不上
+        account_created_at=account_created_at or "",
     )
 
 
@@ -256,6 +259,31 @@ def resolve_token_identity(token: str) -> Optional[TokenIdentity]:
         if record:
             return subscription_token_identity(session, record)
         return resolve_feed_token_identity(session, token)
+
+
+def resolve_explicit_subscribed_sources_by_token(token: str) -> Optional[List[str]]:
+    """令牌 → 实际已订阅的 source_id 列表（供 MCP ``list_sources`` 标注 ``subscribed`` 用）。
+
+    与 ``resolve_subscription_sources_by_token`` 的唯一区别：管理员 ``dfeed_`` 令牌虽然在内容检索时
+    享有全库可见域，但在目录里仍按真实订阅行返回（无订阅即为 ``[]``），避免未订阅的临时源被误标为已订阅。
+    """
+    if not token:
+        return None
+    token_hash = hash_subscription_token(token)
+    with Session(deps.get_db_sink().engine) as session:
+        record = session.exec(
+            select(ReaderSubscriptionRecord).where(
+                ReaderSubscriptionRecord.token_hash == token_hash,
+                ReaderSubscriptionRecord.is_active == True,  # noqa: E712
+            )
+        ).first()
+        if record:
+            unavailable = source_visibility.reader_unavailable_source_ids(session)
+            return [sid for sid in subscription_source_ids(record) if sid not in unavailable]
+        owner = resolve_feed_token_owner(session, token)
+        if owner is not None:
+            return resolve_subscribed_source_ids(session, owner)
+    return None
 
 
 def resolve_subscription_sources_by_token(token: str) -> Optional[List[str]]:
