@@ -84,6 +84,7 @@
 
 ## plans/ —— 活跃方案(☐ 进行中 / 排队中;落地后归档)
 
+- ☐ [plans/issue-362-mcp-skills-v2.md](./plans/issue-362-mcp-skills-v2.md) — **MCP Server 2.0 与 Agent 技能包智能升级(issue #362,关联 #223)**:修复 `browse_articles` 来源过滤与 `list_sources` 目录失真,升级 `bm25`/多词并集/短词检索与双评分/摘要/标签富化,全工具补 `readOnlyHint` 并分三波接入热点事件、个人早报/兴趣命中、播客原稿片段、渐进式技能包与桌面/编码 Agent 零摩擦接入。
 - ☐ [plans/issue-298-interest-governance.md](./plans/issue-298-interest-governance.md) — 候选治理、私有条件／话题匹配、审核通知与早报价值优先；持续验证已停止，当前为存量修复与提交整理，工程回归和语义质量分列。
 - ☐ [#313 公共日报跨天去重](plans/issue-313-cross-day-dedup.md) — 逐批取证、双侧事实与盲测验收门槛。
 

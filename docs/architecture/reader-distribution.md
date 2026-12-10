@@ -15,9 +15,9 @@ Reader accounts build a personalized subscription scope over already-archived re
 
 带 `dfeed_` / `dsub_` 令牌的每一次成功取数(文章 feed、热点事件榜、单订阅接口、MCP 内容工具)按「日 × 账号 × 令牌 × 接口」记进 `token_delivery_usage`,管理面在账户抽屉里按令牌、按接口看调用量;读者自己的令牌卡显示最近调用与近 30 天次数。计量不改任何交付接口的请求与返回,写入失败也不影响交付。口径与落点见 [`admin-ops.md`「令牌交付计量」](./admin-ops.md)。
 
-## 热点事件榜的令牌化交付(issue #310)
+## 热点事件榜的令牌化交付(issue #310 / #362)
 
-`GET /api/public/feed/events[/{event_id}]` 用 `dfeed_` 个人聚合令牌拉榜单页「热点事件」那份数据,路由在 `src/api/routers/events.py`,与读者面 `/api/reader/events` 同调 `services/event_board`。榜单是全站口径:令牌只决定能不能拿,不按订阅范围裁剪(读者面本来就对所有读者与游客开放);隐藏 / 私有 / 凭据源成员照旧在读取时剔除。`dsub_` 单订阅令牌与登录会话都不是这里的凭据。读者面榜单载荷的键自此也是对外契约(只加不改不删),契约见 [`contracts/reader_subscription.md`](../contracts/reader_subscription.md)「Hot Events Board」。
+`GET /api/public/feed/events[/{event_id}]` 与 MCP 工具 `get_hot_events` / `get_event_detail` 共用 `dfeed_` 个人聚合令牌拉取榜单页「热点事件」那份数据,底层同调 `services/event_board.read_board` / `read_event`。榜单是全站口径:令牌只决定能不能拿,不按订阅范围裁剪(读者面本来就对所有读者与游客开放);隐藏 / 私有 / 凭据源成员照旧在读取时剔除。`dsub_` 单订阅令牌与登录会话都不是这里的凭据。读者面榜单载荷的键自此也是对外契约(只加不改不删),契约见 [`contracts/reader_subscription.md`](../contracts/reader_subscription.md)「Hot Events Board」。MCP Server(`src/mcp_server.py`)是 `MCP_TOOLS_MANIFEST` 的后端单一事实来源,全部只读工具显式声明 `ToolAnnotations(readOnlyHint=True)`。
 
 ## 令牌接口在设置页的清单(issue #315)
 

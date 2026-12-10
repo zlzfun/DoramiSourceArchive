@@ -187,7 +187,7 @@ from llm.client import set_usage_recorder as _set_llm_usage_recorder
 
 from starlette.responses import JSONResponse as StarletteJSONResponse
 from api.delivery_metering import record_mcp_usage, resolve_mcp_identity
-from mcp_server import build_mcp_app
+from mcp_server import MCP_TOOLS_MANIFEST, build_mcp_app
 from config import settings
 
 # 让应用自有的 dorami.* 日志输出到控制台（uvicorn 默认只配置自己的 logger，
@@ -4675,18 +4675,7 @@ async def get_background_job(job_id: str):
 
 # ==================== MCP Server Management ====================
 
-_MCP_TOOLS_MANIFEST = [
-    {"name": "search_articles",
-     "description": "关键词全文搜索文章（标题+正文，中英文皆可），可按日期/来源/类型过滤；必须携带 subscription_token，结果限定到订阅范围"},
-    {"name": "browse_articles",
-     "description": "按条件过滤浏览文章列表（来源、类型、日期区间），适合日报生成；必须携带 subscription_token，结果限定到订阅范围"},
-    {"name": "get_article",
-     "description": "按 ID 获取单篇文章完整内容（含正文）；必须携带 subscription_token 并校验订阅范围"},
-    {"name": "list_sources",
-     "description": "列出所有已知数据来源，获取可用的 source_id 和 content_type（无需令牌）"},
-    {"name": "get_rag_context",
-     "description": "关键词检索后组装格式化上下文字符串；必须携带 subscription_token，结果限定到订阅范围"},
-]
+_MCP_TOOLS_MANIFEST = MCP_TOOLS_MANIFEST
 
 
 @app.get("/api/mcp/status")
