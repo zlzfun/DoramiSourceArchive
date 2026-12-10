@@ -195,7 +195,9 @@ _VALID_BRIEF_SECTIONS = frozenset(digest_selection.SECTION_ORDER)
 _VALID_BRIEF_LANES = frozenset(lane.value for lane in SelectionLane)
 _ISO_WEEK_RE = re.compile(r"^(\d{4})-[Ww](\d{2})$")
 _URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
-_EMBEDDED_URL_RE = re.compile(r"https?://[^\s「」，。；、）\"'<>]+")
+_URL_START_RE = re.compile(r"https?://", re.IGNORECASE)
+_CJK_OPEN_TO_CLOSE = {"「": "」", "『": "』", "（": "）", "【": "】", "《": "》", "〈": "〉"}
+_CJK_CLOSE_SET = frozenset(_CJK_OPEN_TO_CLOSE.values())
 
 
 def _strict_mcp_float(val: Any) -> float:
@@ -517,10 +519,41 @@ def _sanitize_embedded_urls_in_label(text_val: Optional[str], fallback_sid: str 
     if not text_val or "://" not in text_val:
         return text_val
 
-    def _replace_match(m: re.Match[str]) -> str:
-        raw_url = m.group(0)
-        prefix = text_val[: m.start()]
+    out: list[str] = []
+    pos = 0
+    n = len(text_val)
+    while pos < n:
+        m = _URL_START_RE.search(text_val, pos)
+        if m is None:
+            out.append(text_val[pos:])
+            break
+        start = m.start()
+        out.append(text_val[pos:start])
+        prefix = text_val[:start]
         outer_open_parens = max(0, prefix.count("(") - prefix.count(")"))
+
+        cjk_depths: dict[str, int] = {}
+        i = m.end()
+        while i < n:
+            ch = text_val[i]
+            if ch.isspace() or ord(ch) < 32 or ch in "\"'<>":
+                break
+            if ch in _CJK_OPEN_TO_CLOSE:
+                close_ch = _CJK_OPEN_TO_CLOSE[ch]
+                cjk_depths[close_ch] = cjk_depths.get(close_ch, 0) + 1
+                i += 1
+                continue
+            if ch in _CJK_CLOSE_SET:
+                if cjk_depths.get(ch, 0) > 0:
+                    cjk_depths[ch] -= 1
+                    i += 1
+                    continue
+                break
+            if ch in "，。；、" and sum(cjk_depths.values()) == 0:
+                break
+            i += 1
+
+        raw_url = text_val[start:i]
         peeled_parens = 0
         suffix = ""
         while raw_url:
@@ -537,11 +570,13 @@ def _sanitize_embedded_urls_in_label(text_val: Optional[str], fallback_sid: str 
                 raw_url = raw_url[:-1]
             else:
                 break
-        if not raw_url or "://" not in raw_url:
-            return m.group(0)
-        return _hostname_display_label(raw_url, fallback_sid or "自定义来源") + suffix
+        if not raw_url or "://" not in raw_url or raw_url.lower() in ("http://", "https://"):
+            out.append(text_val[start:i])
+        else:
+            out.append(_hostname_display_label(raw_url, fallback_sid or "自定义来源") + suffix)
+        pos = i
 
-    return _EMBEDDED_URL_RE.sub(_replace_match, text_val)
+    return "".join(out)
 
 
 def _validate_iso_date(raw: Optional[str], field_name: str = "report_date") -> tuple[Optional[str], Optional[str]]:
@@ -2504,8 +2539,16 @@ def _get_personal_brief_impl(
             sid = str(snap.get("source_id") or "")
             if not sid or sid not in allowed_ext:
                 continue
+            orig_snap_source_name = snap.get("source_name")
+            resolved_safe_name = safe_names.get(sid) or _safe_mcp_source_name(sid, orig_snap_source_name)
             if "source_name" in snap:
-                snap["source_name"] = safe_names.get(sid) or _safe_mcp_source_name(sid, snap.get("source_name"))
+                snap["source_name"] = resolved_safe_name
+            raw_url_source_label = (
+                orig_snap_source_name.strip()
+                if isinstance(orig_snap_source_name, str)
+                and _URL_SCHEME_RE.match(orig_snap_source_name.strip())
+                else ""
+            )
             removed_related_here = False
             if "related_sources" in snap and isinstance(snap["related_sources"], list):
                 orig_rel = snap["related_sources"]
@@ -2542,14 +2585,20 @@ def _get_personal_brief_impl(
                 clean_item_lane := str(item.get("selection_lane") or "")
             ) == "breaking" and (removed_related_here or had_excluded_scope)
             if "selection_reason" in snap and isinstance(snap["selection_reason"], str):
-                s_reason = _sanitize_embedded_urls_in_label(snap["selection_reason"], sid)
+                s_reason = snap["selection_reason"]
+                if raw_url_source_label and raw_url_source_label in s_reason:
+                    s_reason = s_reason.replace(raw_url_source_label, resolved_safe_name)
+                s_reason = _sanitize_embedded_urls_in_label(s_reason, sid) or ""
                 if redact_breaking_count:
                     s_reason = re.sub(r"\d+\s*家来源同时报道，\s*", "", s_reason)
                 snap["selection_reason"] = s_reason
 
             clean_item = {**item, "snapshot": snap}
             if "selection_reason" in clean_item and isinstance(clean_item["selection_reason"], str):
-                t_reason = _sanitize_embedded_urls_in_label(clean_item["selection_reason"], sid)
+                t_reason = clean_item["selection_reason"]
+                if raw_url_source_label and raw_url_source_label in t_reason:
+                    t_reason = t_reason.replace(raw_url_source_label, resolved_safe_name)
+                t_reason = _sanitize_embedded_urls_in_label(t_reason, sid) or ""
                 if redact_breaking_count:
                     t_reason = re.sub(r"\d+\s*家来源同时报道，\s*", "", t_reason)
                 clean_item["selection_reason"] = t_reason

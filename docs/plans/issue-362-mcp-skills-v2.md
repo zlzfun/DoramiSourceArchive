@@ -135,3 +135,7 @@
 - **F7(P2,含右括号路径的 feed URL 完整脱敏)**:`_EMBEDDED_URL_RE` 不再将 `)` 视为硬截断符,由 `_sanitize_embedded_urls_in_label` 按前置未闭合 `(` 数剥离外层包裹括号,确保 `feeds(v2)/...` 及路径内含 `)` 的自定源 URL 不残留路径或查询参数。
 - **F9(P2,多词组播客冷热原稿池按下标严格对齐)**:`_mcp_search_cold_podcast_publications_readonly` 固定返回与 `terms` 等长的一一对应列表(保留空词组占位 `[]`),消除多词组冷热轮询合并时的下标错位。
 - **F10(P2,短词检索与标签过滤单 JSON 参数化)**:将短词匹配、`tier` 分级及 `_tag_filter_condition` 全部收敛为 `json_each` 单 JSON 数组绑定参数 + 原生 `LIKE sw.value ESCAPE '\'`,兼具零逐行 UDF 开销与常数级绑定变量数,`SQLITE_LIMIT_VARIABLE_NUMBER=32` + 122 订阅源下带 `query="AI"` + `kind` + `tag_code` + `min_score` + `sort_by="score"` 全链路通过。
+
+### Wave 2 · R4(`codex exec` `gpt-6.2-astra` `xhigh`,复检 `a616d44f..e50401c1`,F6 / F9 / F10 关闭,收口 F7 路径内嵌书名号/引号边界)
+
+- **F7(P2,路径内嵌中文括号/引号的 feed URL 平衡定界扫描)**:将 `_sanitize_embedded_urls_in_label` 升级为配对定界平衡扫描器(跟踪 `「」`/`『』`/`（）`/`【】`/`《》`/`〈〉` 嵌套深度与外层 `()` 未闭合层数),并在 `_get_personal_brief_impl` 先按快照原始 URL 源名做精确替换,确保 `https://feed.example/feeds(v2)/「周报」/rss.xml?topic=design` 在两层 `selection_reason` 中均精确收敛为 `来自订阅源「feed.example」的更新`。

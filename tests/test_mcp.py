@@ -4442,7 +4442,7 @@ def test_wave2_codex_r2_focused_regressions(monkeypatch, tmp_path):
         admin_feed_token = client.post("/api/reader/feed-token/rotate").json()["token"]
 
     ownerless_tok = "dsub_r2_ownerless_mixed"
-    url_feed = "https://privpath.example.test/feeds(v2)/secret-token-free)/rss.xml?channel=vip77&topic=design"
+    url_feed = "https://privpath.example.test/feeds(v2)/「周报」/secret-token-free)/rss.xml?channel=vip77&topic=design"
 
     with Session(sink.engine) as session:
         u = session.get(UserRecord, "user")
@@ -4951,6 +4951,16 @@ def test_wave2_codex_r2_focused_regressions(monkeypatch, tmp_path):
     assert "topic=design" not in pb_dump
     assert ")/rss.xml" not in pb_dump
     assert "feeds(v2)" not in pb_dump
+    assert "「周报」" not in pb_dump
+
+    from mcp_server import _sanitize_embedded_urls_in_label
+
+    assert (
+        _sanitize_embedded_urls_in_label(
+            "来自订阅源「https://feed.example/feeds(v2)/「周报」/rss.xml?topic=design」的更新"
+        )
+        == "来自订阅源「feed.example」的更新"
+    )
 
     pb_sec = _tool_json(run(mcp.call_tool("get_personal_brief", {
         "report_date": yesterday,
@@ -4959,6 +4969,8 @@ def test_wave2_codex_r2_focused_regressions(monkeypatch, tmp_path):
     })))
     assert len(pb_sec["edition"]["items"]) == 1
     assert pb_sec["edition"]["items"][0]["position"] == 0
+    assert pb_sec["edition"]["items"][0]["selection_reason"] == "来自订阅源「privpath.example.test」的更新"
+    assert pb_sec["edition"]["items"][0]["snapshot"]["selection_reason"] == "来自订阅源「privpath.example.test」的更新"
 
     # 4) F9: 70 篇同日冷原稿中排第 70 的目标仍被完整召回；双词组（首词 2 篇热稿 + 次词仅第 70 篇冷稿）top_k=2 轮询不错位
     cold_70_hits = _tool_list(run(mcp.call_tool("search_podcast_transcripts", {
