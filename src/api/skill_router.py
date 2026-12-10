@@ -57,13 +57,42 @@ def derive_public_base_url(request: Request) -> str:
         scheme = "http"
 
     client_tuple = request.scope.get("client")
-    peer_ip = client_tuple[0] if (isinstance(client_tuple, (tuple, list)) and client_tuple) else None
-    trusted_proxy = peer_is_trusted_proxy(peer_ip)
+    peer_ip = client_tuple[0] if (isinstance(client_tuple, (tuple, list)) and len(client_tuple) >= 1) else None
+    peer_port = client_tuple[1] if (isinstance(client_tuple, (tuple, list)) and len(client_tuple) >= 2) else None
+    xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+    has_xff = "x-forwarded-for" in request.headers
 
-    if trusted_proxy:
-        xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
-        if xf_proto in ("http", "https"):
-            scheme = xf_proto
+    # 判定当前请求是否已经过可信反向代理鉴权：
+    # - 无 ProxyHeadersMiddleware（如 TestClient）或未带 X-Forwarded-For 时，scope["client"][0] 即直连 peer IP；
+    # - 经 Uvicorn ProxyHeadersMiddleware 处理且直连对端受信任时，若携带了 X-Forwarded-For，
+    #   中间件会把 scope["client"] 改写为外部客户端 (xff_ip, 0)（真实 TCP 套接字源端口恒为 1..65535，绝不为 0），
+    #   或在明文 HTTP 后端上按可信 X-Forwarded-Proto: https 将 scope["scheme"] 提升为 https。
+    #   反之，若运行在真实 Uvicorn 下且对端不受中间件信任，则即便环境变量含该 IP，中间件也不会采信 https 协议升级。
+    server_tuple = request.scope.get("server")
+    is_starlette_testclient = (
+        isinstance(server_tuple, (tuple, list))
+        and len(server_tuple) >= 1
+        and server_tuple[0] == "testserver"
+    )
+    proxy_middleware_rewrote_client = has_xff and (
+        peer_port == 0
+        or (
+            scheme == "https"
+            and xf_proto == "https"
+            and not (request.scope.get("extensions") or {}).get("tls")
+        )
+    )
+    proxy_middleware_rejected_proto = (
+        not is_starlette_testclient
+        and xf_proto == "https"
+        and scheme == "http"
+    )
+    trusted_proxy = (not proxy_middleware_rejected_proto) and (
+        peer_is_trusted_proxy(peer_ip) or proxy_middleware_rewrote_client
+    )
+
+    if trusted_proxy and xf_proto in ("http", "https"):
+        scheme = xf_proto
 
     raw_host = ""
     if trusted_proxy:

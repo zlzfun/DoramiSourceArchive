@@ -30,6 +30,8 @@ _DNS_HOST_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
 )
+_SAFE_ORIGIN_RE = re.compile(r"^https?://(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::[0-9]{1,5})?$")
+_SAFE_ORIGIN_PATH_RE = re.compile(r"^(?:/[A-Za-z0-9._~-]+)*$")
 
 
 def forwarded_allow_ips(environ=None) -> str:
@@ -71,13 +73,16 @@ def peer_is_trusted_proxy(client_ip: Optional[str], environ=None) -> bool:
 
 
 def parse_strict_authority(raw_authority: str) -> tuple[str, Optional[int]]:
-    """严格按 RFC 3986 / RFC 9110 校验 ``host[:port]``，拒绝任何路径、凭证、多值或控制字符。"""
+    """严格按 RFC 3986 / RFC 9110 校验 ``host[:port]``，拒绝任何路径、凭证、IPv6 zone ID（``%``）、多值、控制字符或 Shell 元字符。"""
     val = (raw_authority or "").strip()
     if (
         not val
         or len(val) > 265
         or any(ord(c) <= 32 or ord(c) >= 127 for c in val)
-        or any(ch in val for ch in ("/", "\\", "@", "?", "#", ",", ";", "'", '"'))
+        or any(
+            ch in val
+            for ch in ("/", "\\", "@", "?", "#", ",", ";", "'", '"', "%", "$", "`", "(", ")", "{", "}", "|", "&", "<", ">")
+        )
     ):
         raise ValueError("Invalid Host header")
     try:
@@ -91,17 +96,19 @@ def parse_strict_authority(raw_authority: str) -> tuple[str, Optional[int]]:
     except ValueError as exc:
         raise ValueError("Invalid Host port") from exc
     host = parsed.hostname or ""
-    if not host:
+    if not host or "%" in host:
         raise ValueError("Invalid Host header")
-    # 校验主机名：合法 IPv4 / IPv6，或合法 DNS 标签（拒绝前导点、双点、非法符号）
+    # 校验主机名：合法无 zone ID 的 IPv4 / IPv6，或合法 DNS 标签（拒绝前导点、双点、非法符号）
     is_ip = False
     try:
         ip_obj = ipaddress.ip_address(host)
+        if getattr(ip_obj, "scope_id", None) is not None:
+            raise ValueError("IPv6 zone ID is not allowed in public origin")
         is_ip = True
         if isinstance(ip_obj, ipaddress.IPv6Address) and not val.startswith("["):
             raise ValueError("IPv6 Host must be bracketed")
     except ValueError as exc:
-        if "bracketed" in str(exc) or ":" in host:
+        if "bracketed" in str(exc) or "zone ID" in str(exc) or ":" in host:
             raise ValueError("Invalid Host header") from exc
     if not is_ip:
         if len(host) > 253 or not _DNS_HOST_RE.fullmatch(host):
@@ -115,14 +122,18 @@ def format_origin(scheme: str, formatted_host: str, port: Optional[int]) -> str:
     if norm_scheme not in ("http", "https"):
         raise ValueError("Unsupported URL scheme")
     if port is not None and not ((norm_scheme == "http" and port == 80) or (norm_scheme == "https" and port == 443)):
-        return f"{norm_scheme}://{formatted_host}:{port}"
-    return f"{norm_scheme}://{formatted_host}"
+        origin = f"{norm_scheme}://{formatted_host}:{port}"
+    else:
+        origin = f"{norm_scheme}://{formatted_host}"
+    if not _SAFE_ORIGIN_RE.fullmatch(origin):
+        raise ValueError("Unsafe formatted origin")
+    return origin
 
 
 def normalize_configured_origin(raw_url: str) -> str:
-    """校验并规范化部署配置的 ``public_base_url``（支持附带子路径前缀，自动去除末尾斜杠）。"""
+    """校验并规范化部署配置的 ``public_base_url``（支持附带安全子路径前缀，自动去除末尾斜杠）。"""
     val = (raw_url or "").strip()
-    if not val or any(ord(c) <= 32 for c in val):
+    if not val or any(ord(c) <= 32 or ord(c) >= 127 for c in val):
         raise ValueError("Empty or invalid configured public_base_url")
     parsed = urlsplit(val)
     scheme = parsed.scheme.lower()
@@ -133,7 +144,13 @@ def normalize_configured_origin(raw_url: str) -> str:
     host, port = parse_strict_authority(parsed.netloc)
     base = format_origin(scheme, host, port)
     clean_path = (parsed.path or "").rstrip("/")
-    if clean_path and (not clean_path.startswith("/") or "//" in clean_path or ".." in clean_path.split("/")):
+    if clean_path and (
+        not clean_path.startswith("/")
+        or "//" in clean_path
+        or ".." in clean_path.split("/")
+        or "." in clean_path.split("/")
+        or not _SAFE_ORIGIN_PATH_RE.fullmatch(clean_path)
+    ):
         raise ValueError("Configured public_base_url has invalid path")
     return f"{base}{clean_path}"
 

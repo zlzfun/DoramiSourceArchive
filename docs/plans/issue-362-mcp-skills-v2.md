@@ -117,3 +117,14 @@
 - **F11(P2,布尔冒充数值拦截与超大 `skip` 防溢出)**:全部 `@mcp.tool` 数值/布尔入参切换为严格类型(`StrictInt` / `StrictBool` / `_McpFloat`),拒绝 `True`/`False` 冒充整数或浮点数(零成功调用入账);`skip` 增加 SQLite 有符号 64 位上界校验防止 `OverflowError`。
 - **F13(P2,`trending_picks` 历史按日 ID 兼容与 `9999-12-31` 防溢出)**:`_safe_trending_week_bounds` 捕获极值日期溢出,并在按 `YYYY-Www` 未命中周刊 ID 时回退匹配该 ISO 周区间内的旧版按日 `trending_picks_YYYY-MM-DD` 记录。
 - **F16 + F17(P3,跨连续空版定位可读早报与历史日期 Prompt 定界)**:`_latest_ready_brief_date` 在 SQL 层排除空偏好版面并循环翻页,跨任意数量连续空版仍能定位最近可读日期(F16);`today_brief` 在传入历史日期时改为调用定界到该日的 `browse_articles` 与 `get_curated_digest`,不再混入滚动 `query_interest_matches` 或今日 24h `get_hot_events`(F17)。
+
+### Wave 2 · R2(`codex exec` `gpt-6.2-astra` `xhigh`,复检 `fc73a628..f3bf3db8`,8/17 关闭、补齐余下 9 项边界)
+
+- **F3(P1,历史无归属 `dsub_` 全入口收窄公开源)**:新增 `feed_service.effective_dsub_source_ids` 与 `_narrow_ownerless_dsub_scope`,将 `owner_username == ""` 的历史单订阅令牌在共享范围解析层及 HTTP 单订阅交付/检索层统一收窄为允许外发的公开非凭证源(剥离全部 `user_rss_*` 与含凭证源),消除 `browse_articles` / `get_article` / `search_articles` / `list_sources` 的无归属令牌私有源访问口。
+- **F4(P1,公共日报扩展白名单、空 `items=[]` 历史版保护与往期 `article_id`/`meta` 对齐)**:`_build_public_daily_brief_extensions` 仅按公开白名单字段构造 `extensions`(彻底杜绝 `translation_zh` / `summary_zh` 等缓存带出已隐藏成员译文);`items=[]` 且无可核对成员 ID 但携带非空正文的历史版统一归入 `omitted_unattributed_legacy=True` 省略正文;`recent_editions` 按 `list_periods` 真实键名(`article_id` / `meta`)复用同一次投影更新计数。
+- **F6(P1,IPv6 zone ID 拦截、Shell 单引号字面量与 Uvicorn `ProxyHeadersMiddleware` 端口保留)**:`parse_strict_authority` 显式拒绝 `%`(含 IPv6 zone ID `scope_id`)与一切 Shell 元字符并校验 `_SAFE_ORIGIN_RE`,`SKILL.md` 改为单引号字面量 `DEFAULT_DORAMI_BASE='{BASE_URL}'`;`derive_public_base_url` 兼容 `ProxyHeadersMiddleware` 采信 `X-Forwarded-For` 改写 `scope["client"] = (ip, 0)` 后的可信反代判定,完整保留 `X-Forwarded-Port: 8443`。
+- **F1 + F7(P2,重大事件 `selection_reason` 来源数与 `snapshot.selection_reason` 内嵌 URL 清洗、分区过滤后 `position` 重排)**:同时清洗顶层与 `snapshot.selection_reason` 中的内嵌 feed URL 并在来源裁切后移除冻结的「N 家来源同时报道，」计数子句;`position` 连续重排(`0..N-1`)移至 `section` 过滤之后。
+- **F9(P2,冷/过期播客原稿分批只读扫描)**:`_mcp_search_cold_podcast_publications_readonly` 改为以 64 篇为批次循环扫描并释放非命中文本对象,峰值内存有界且超过 64 篇同日冷原稿不漏召回。
+- **F10(P2,主分与内容类型表达式单参数化)**:在 SQLite 连接上注册确定性函数 `dorami_item_kind` 与 `dorami_primary_score`(共享单 JSON 绑定参数 `mcp_source_kinds_json`),消除 `kind_expr` 数百个 `IN` 绑定变量重复展开,`SQLITE_LIMIT_VARIABLE_NUMBER=32` 下 `min_score` + `sort_by="score"` + `kind` 全链路通过。
+- **F12(P2,极值日期上下界防溢出)**:`article_time.parse_article_time` 与 `_parse_strict_date_bound` 捕获时区换算 `OverflowError`(`0001-01-01` 下界安全夹紧,`9999-12-31T23:59:59-05:00` 超界偏移返回参数校验错误且零成功入账)。
+- **F13(P2,`trending_picks` 周刊精确匹配优先于同周旧按日回退)**:期次查询按「精确 ID → 精确日期 → 规范周 ID → 周区间回退」四级优先级排序,同周并存时 `YYYY-Www` 稳定命中周刊记录。

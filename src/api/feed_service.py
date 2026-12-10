@@ -21,7 +21,13 @@ from api.articles_view import apply_article_query_filters
 from api.sources import subscription_source_ids
 from api.textutils import _json_loads
 from api.tokens import hash_subscription_token, normalize_delivery_policy
-from models.db import ArticleRecord, ReaderFeedTokenRecord, ReaderSubscriptionRecord, UserRecord
+from models.db import (
+    ArticleRecord,
+    ReaderFeedTokenRecord,
+    ReaderSubscriptionRecord,
+    SourceConfigRecord,
+    UserRecord,
+)
 from services import source_visibility
 from services.accounts import account_username_for
 from services.token_usage import KIND_FEED, KIND_SUBSCRIPTION, TokenIdentity
@@ -56,6 +62,32 @@ def _subscription_owner_is_live_clause():
             UserRecord.role != "guest",
         ),
     )
+
+
+def effective_dsub_source_ids(
+        session: Session,
+        record: ReaderSubscriptionRecord,
+) -> List[str]:
+    """解析单条 ``ReaderSubscriptionRecord`` 对外可见的来源集合：
+    - 统一减去管理面隐藏源；
+    - 历史无归属 ``dsub_``（``owner_username`` 为空）严格收窄为允许外发的公开非凭证源，剥离全部用户自定源与含凭证源。
+    """
+    from services import user_sources
+
+    unavailable = source_visibility.reader_unavailable_source_ids(session)
+    visible = [sid for sid in subscription_source_ids(record) if sid and sid not in unavailable]
+    if not visible:
+        return []
+    owner = (record.owner_username or "").strip()
+    if not owner:
+        all_user_sids = user_sources.user_source_ids(session)
+        public_only = [
+            sid
+            for sid in visible
+            if sid not in all_user_sids and not sid.startswith(user_sources.USER_SOURCE_PREFIX)
+        ]
+        return user_sources.external_ai_allowed_source_ids(session, public_only)
+    return visible
 
 
 def resolve_subscription_by_token(
@@ -119,15 +151,28 @@ def query_subscription_articles(
                 ArticleRecord.source_id.notin_(sorted(unavailable)),
             )
         )
-    # 用户自定源隔离(v3.40 检视返修 F1):未显式圈定来源的订阅=「全库」语义,
-    # 必须减去全部用户源——私有内容只经订阅者本人显式列出的 source_ids 可达
-    # (filters 由订阅 owner 创建,建/改订阅入口已校验用户源归属)。
-    if not filters.get("source_id") and not filters.get("source_ids"):
-        from services.user_sources import exclude_user_sources_condition
+    # 用户自定源隔离(v3.40 检视返修 F1 + #362 R2 F3):
+    # 1. 未显式圈定来源的订阅=「全库」语义，必须减去全部用户源；
+    # 2. 历史无归属旧订阅（owner_username 为空）即便 filters 里曾写入私有源/含凭证源，也严格收窄为允许外发的公开源。
+    ownerless = not (subscription.owner_username or "").strip()
+    if ownerless or (not filters.get("source_id") and not filters.get("source_ids")):
+        from services import user_sources
 
-        cond = exclude_user_sources_condition(session)
+        cond = user_sources.exclude_user_sources_condition(session)
         if cond is not None:
             query = query.where(cond)
+        if ownerless:
+            private_or_cred = set(user_sources.user_source_ids(session))
+            for cfg in session.exec(select(SourceConfigRecord)).all():
+                if user_sources.source_is_credentialed(cfg):
+                    private_or_cred.add(cfg.source_id)
+            if private_or_cred:
+                query = query.where(
+                    or_(
+                        ArticleRecord.source_id.is_(None),
+                        ArticleRecord.source_id.notin_(sorted(private_or_cred)),
+                    )
+                )
     records = session.exec(
         query.order_by(ArticleRecord.fetched_date.desc()).offset(skip).limit(safe_limit)
     ).all()
@@ -305,8 +350,7 @@ def resolve_explicit_subscribed_sources_by_token(token: str) -> Optional[List[st
             )
         ).first()
         if record:
-            unavailable = source_visibility.reader_unavailable_source_ids(session)
-            return [sid for sid in subscription_source_ids(record) if sid not in unavailable]
+            return effective_dsub_source_ids(session, record)
         owner = resolve_feed_token_owner(session, token)
         if owner is not None:
             return resolve_subscribed_source_ids(session, owner)
@@ -333,11 +377,8 @@ def resolve_subscription_sources_by_token(token: str) -> Optional[List[str]]:
             )
         ).first()
         if record:
-            # 减去管理面隐藏的源；减空即空作用域（MCP 契约中空列表 = 应返回空，不会放大）。
-            unavailable = source_visibility.reader_unavailable_source_ids(session)
-            return [
-                sid for sid in subscription_source_ids(record) if sid not in unavailable
-            ]
+            # 减去管理面隐藏源，且无归属旧 dsub_ 严格收窄为允许外发的公开源；减空即空作用域（不会放大）。
+            return effective_dsub_source_ids(session, record)
         owner = resolve_feed_token_owner(session, token)
         if owner is not None:
             user = session.get(UserRecord, owner)

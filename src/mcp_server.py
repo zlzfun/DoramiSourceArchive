@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import re
+from functools import lru_cache
 from itertools import zip_longest
 from typing import Annotated, Any, Iterable, Optional
 from urllib.parse import urlsplit
@@ -284,12 +285,12 @@ def _db_subscription_token_owner_rejected(db_sink: DatabaseStorage, token: Optio
 
 
 def _default_explicit_subscribed(db_sink: DatabaseStorage, token: str) -> Optional[list[str]]:
-    """在当前 ``db_sink`` 上把令牌折算成真实订阅来源集（管理员零订阅即为 ``[]``，不放大到全库）。"""
+    """在当前 ``db_sink`` 上把令牌折算成真实订阅来源集（管理员零订阅即为 ``[]``，不放大到全库；无归属旧 ``dsub_`` 严格收窄为公开源）。"""
     from api.feed_service import (
+        effective_dsub_source_ids,
         resolve_feed_token_owner,
         resolve_subscribed_source_ids,
     )
-    from api.sources import subscription_source_ids
     from api.tokens import hash_subscription_token
 
     if not token:
@@ -306,12 +307,35 @@ def _default_explicit_subscribed(db_sink: DatabaseStorage, token: str) -> Option
             )
         ).first()
         if record is not None:
-            unavailable = source_visibility.reader_unavailable_source_ids(session)
-            return [sid for sid in subscription_source_ids(record) if sid not in unavailable]
+            return effective_dsub_source_ids(session, record)
         owner = resolve_feed_token_owner(session, token)
         if owner is not None:
             return resolve_subscribed_source_ids(session, owner)
     return None
+
+
+def _narrow_ownerless_dsub_scope(
+    db_sink: DatabaseStorage,
+    token: Optional[str],
+    source_ids: Optional[list[str]],
+) -> Optional[list[str]]:
+    """若令牌对应数据库中的历史无归属 ``dsub_``，强制将其作用域收窄至允许外发的公开源（防御自定义 resolver 未剥离 ``user_rss_*``）。"""
+    from api.tokens import hash_subscription_token
+
+    if not token or not source_ids:
+        return source_ids
+    token_hash = hash_subscription_token(token)
+    with Session(db_sink.engine) as session:
+        record = session.exec(
+            select(ReaderSubscriptionRecord).where(
+                ReaderSubscriptionRecord.token_hash == token_hash,
+                ReaderSubscriptionRecord.is_active == True,  # noqa: E712
+            )
+        ).first()
+        if record is None or (record.owner_username or "").strip():
+            return source_ids
+        allowed_pub = _allowed_public_digest_sources(session, source_ids)
+        return [sid for sid in source_ids if sid in allowed_pub]
 
 
 def _escape_like(term: str) -> str:
@@ -528,14 +552,78 @@ def _to_utc_micro_iso(raw: Optional[str]) -> Optional[str]:
     )
 
 
+@lru_cache(maxsize=16)
+def _decode_source_kinds_json(raw_json: str) -> dict[str, str]:
+    try:
+        parsed = json.loads(raw_json or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _sqlite_item_kind(
+    source_id: Optional[str],
+    source_url: Optional[str],
+    content_type: Optional[str],
+    llm_kind: Optional[str],
+    llm_genre: Optional[str],
+    source_kinds_json: Optional[str],
+) -> Optional[str]:
+    rules = _decode_source_kinds_json(source_kinds_json or "{}")
+    return content_classification.classify_item(
+        source_id=source_id,
+        source_url=source_url,
+        content_type=content_type,
+        content_genre=llm_genre,
+        source_kinds=rules,
+        content_kind=llm_kind,
+    ).kind
+
+
+def _sqlite_primary_score(
+    content_type: Optional[str],
+    source_id: Optional[str],
+    source_url: Optional[str],
+    quality_score: Optional[float],
+    content_value: Optional[float],
+    content_value_version: Optional[str],
+    llm_kind: Optional[str],
+    llm_genre: Optional[str],
+    source_kinds_json: Optional[str],
+) -> Optional[float]:
+    try:
+        if (content_type or "").strip() == "podcast_episode":
+            return float(quality_score) if quality_score is not None else None
+        news_val = float(quality_score) if quality_score is not None else None
+        cv_val = (
+            float(content_value)
+            if (content_value is not None and content_value_version == CONTENT_VALUE_SCORING_VERSION)
+            else None
+        )
+        if news_val is None and cv_val is None:
+            return None
+        if (news_val is None) != (cv_val is None):
+            return news_val if news_val is not None else cv_val
+        assert news_val is not None
+        if news_val >= content_classification.PRIMARY_NEWS_OVERRIDE:
+            return news_val
+        kind = _sqlite_item_kind(source_id, source_url, content_type, llm_kind, llm_genre, source_kinds_json)
+        dim = content_classification.primary_dimension(kind, news_val, cv_val)
+        return news_val if dim == "news" else (cv_val if dim == "content" else None)
+    except (TypeError, ValueError):
+        return None
+
+
 def _ensure_sqlite_utc_fn(session: Session) -> None:
-    """在当前 SQLite 连接上幂等注册确定性微秒级 UTC 归一化标量函数 ``dorami_utc_iso``。"""
+    """在当前 SQLite 连接上幂等注册确定性微秒级 UTC 归一化与零变量开销分类/主分函数。"""
     conn = session.connection()
     if conn.dialect.name != "sqlite":
         return
     raw_driver = getattr(conn.connection, "driver_connection", None) or getattr(conn, "connection", None)
     if raw_driver is not None and hasattr(raw_driver, "create_function"):
         raw_driver.create_function("dorami_utc_iso", 1, _to_utc_micro_iso, deterministic=True)
+        raw_driver.create_function("dorami_item_kind", 6, _sqlite_item_kind, deterministic=True)
+        raw_driver.create_function("dorami_primary_score", 9, _sqlite_primary_score, deterministic=True)
 
 
 def _has_time_sep(val: str) -> bool:
@@ -561,7 +649,10 @@ def _parse_strict_date_bound(
         return None, f"{field_name} 日期无效: {raw}"
     if len(val) == 10:
         if not is_upper:
-            bound_dt = dt.datetime.combine(date_part, dt.time.min, tzinfo=SHANGHAI).astimezone(dt.timezone.utc)
+            try:
+                bound_dt = dt.datetime.combine(date_part, dt.time.min, tzinfo=SHANGHAI).astimezone(dt.timezone.utc)
+            except OverflowError:
+                bound_dt = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
         else:
             try:
                 next_day = date_part + dt.timedelta(days=1)
@@ -632,26 +723,44 @@ def _date_upper_condition(col, raw_end: str):
 
 
 def _primary_score_expr(analysis_entity, source_kinds: Optional[dict[str, str]] = None):
-    """与 ``content_classification.score_projection`` 1:1 对齐的主分 SQL 表达式（含空白修剪）。"""
-    news_col = analysis_entity.quality_score
-    cv_col = case(
-        (
-            analysis_entity.content_value_version == CONTENT_VALUE_SCORING_VERSION,
-            analysis_entity.content_value,
-        ),
-        else_=None,
+    """与 ``content_classification.score_projection`` 1:1 对齐的主分 SQL 表达式（单 JSON 参数绑定变量安全）。"""
+    rules = dict(source_kinds if source_kinds is not None else content_classification.source_default_kinds())
+    sk_param = bindparam("mcp_source_kinds_json", json.dumps(rules, ensure_ascii=False, sort_keys=True))
+    return func.dorami_primary_score(
+        ArticleRecord.content_type,
+        ArticleRecord.source_id,
+        ArticleRecord.source_url,
+        analysis_entity.quality_score,
+        analysis_entity.content_value,
+        analysis_entity.content_value_version,
+        analysis_entity.content_kind,
+        analysis_entity.content_genre,
+        sk_param,
     )
-    k_expr = content_classification.kind_expr(source_kinds)
-    trimmed_ctype = func.trim(func.coalesce(ArticleRecord.content_type, ""), _SQL_WS_CHARS)
-    return case(
-        (trimmed_ctype == "podcast_episode", news_col),
-        (and_(news_col.is_(None), cv_col.is_(None)), None),
-        (news_col.is_(None), cv_col),
-        (cv_col.is_(None), news_col),
-        (news_col >= content_classification.PRIMARY_NEWS_OVERRIDE, news_col),
-        (k_expr.in_(sorted(content_classification.CONTENT_PRIMARY_KINDS)), cv_col),
-        else_=news_col,
+
+
+def _mcp_kind_condition(kinds: Iterable[str], source_kinds: Optional[dict[str, str]] = None):
+    """绑定变量安全的 ``kind_condition``（复用单参数 ``dorami_item_kind`` + ``json_each``）。"""
+    from sqlalchemy import false
+
+    wanted = [k for k in content_classification.ITEM_KINDS if k in set(kinds)]
+    if not wanted:
+        return false()
+    rules = dict(source_kinds if source_kinds is not None else content_classification.source_default_kinds())
+    sk_param = bindparam("mcp_source_kinds_json", json.dumps(rules, ensure_ascii=False, sort_keys=True))
+    item_k = func.dorami_item_kind(
+        ArticleRecord.source_id,
+        ArticleRecord.source_url,
+        ArticleRecord.content_type,
+        select(ArticleAnalysisRecord.content_kind)
+        .where(ArticleAnalysisRecord.article_id == ArticleRecord.id)
+        .scalar_subquery(),
+        select(ArticleAnalysisRecord.content_genre)
+        .where(ArticleAnalysisRecord.article_id == ArticleRecord.id)
+        .scalar_subquery(),
+        sk_param,
     )
+    return _json_in_clause(item_k, wanted, "mcp_wanted_kinds_json")
 
 
 def _parse_tag_tokens_or_error(tag_code: Optional[str]) -> tuple[Optional[list[str]], Optional[str]]:
@@ -1167,8 +1276,7 @@ def _browse_articles_impl(
     source_kinds = content_classification.source_default_kinds()
 
     with Session(db_sink.engine) as session:
-        if publish_date_start or publish_date_end:
-            _ensure_sqlite_utc_fn(session)
+        _ensure_sqlite_utc_fn(session)
         q = select(ArticleRecord)
         analysis_alias = aliased(ArticleAnalysisRecord)
         needs_analysis_join = min_score is not None or sort_mode == "score"
@@ -1183,7 +1291,7 @@ def _browse_articles_impl(
         if content_type:
             q = q.where(ArticleRecord.content_type == content_type)
         if parsed_kinds:
-            q = q.where(content_classification.kind_condition(parsed_kinds, source_kinds))
+            q = q.where(_mcp_kind_condition(parsed_kinds, source_kinds))
         if tag_tokens:
             q = q.where(_tag_filter_condition(tag_tokens))
         if min_score is not None and p_score is not None:
@@ -1343,8 +1451,7 @@ def _fts_hit_records(
     source_kinds = content_classification.source_default_kinds()
 
     with Session(db_sink.engine) as session:
-        if publish_date_gte or publish_date_lte:
-            _ensure_sqlite_utc_fn(session)
+        _ensure_sqlite_utc_fn(session)
         base_filters = []
         source_scope_clause = None
         if source_ids is not None:
@@ -1358,7 +1465,7 @@ def _fts_hit_records(
         if content_type:
             base_filters.append(ArticleRecord.content_type == content_type)
         if parsed_kinds:
-            base_filters.append(content_classification.kind_condition(parsed_kinds, source_kinds))
+            base_filters.append(_mcp_kind_condition(parsed_kinds, source_kinds))
         if tag_tokens:
             base_filters.append(_tag_filter_condition(tag_tokens))
         if publish_date_gte:
@@ -2339,9 +2446,21 @@ def _get_personal_brief_impl(
                 if "source_count" in snap:
                     snap["source_count"] = 1 + len(snap.get("related_sources") or [])
 
+            redact_breaking_count = (
+                clean_item_lane := str(item.get("selection_lane") or "")
+            ) == "breaking" and (removed_related_here or had_excluded_scope)
+            if "selection_reason" in snap and isinstance(snap["selection_reason"], str):
+                s_reason = _sanitize_embedded_urls_in_label(snap["selection_reason"], sid)
+                if redact_breaking_count:
+                    s_reason = re.sub(r"\d+\s*家来源同时报道，\s*", "", s_reason)
+                snap["selection_reason"] = s_reason
+
             clean_item = {**item, "snapshot": snap}
             if "selection_reason" in clean_item and isinstance(clean_item["selection_reason"], str):
-                clean_item["selection_reason"] = _sanitize_embedded_urls_in_label(clean_item["selection_reason"], sid)
+                t_reason = _sanitize_embedded_urls_in_label(clean_item["selection_reason"], sid)
+                if redact_breaking_count:
+                    t_reason = re.sub(r"\d+\s*家来源同时报道，\s*", "", t_reason)
+                clean_item["selection_reason"] = t_reason
             if isinstance(clean_item.get("breaking"), dict) and (removed_related_here or had_excluded_scope):
                 brk = dict(clean_item["breaking"])
                 brk.pop("source_count", None)
@@ -2366,8 +2485,6 @@ def _get_personal_brief_impl(
             filtered_items.append(clean_item)
 
         had_excluded_items = len(filtered_items) != stored_item_count
-        for idx, it in enumerate(filtered_items):
-            it["position"] = idx
 
         if had_excluded_scope or had_excluded_items or removed_any_related:
             serialized["selection_stats"] = None
@@ -2390,6 +2507,9 @@ def _get_personal_brief_impl(
                 filtered_items = [it for it in filtered_items if it.get("selection_lane") == lane_target]
             else:
                 filtered_items = [it for it in filtered_items if it.get("section") == clean_sec]
+
+        for idx, it in enumerate(filtered_items):
+            it["position"] = idx
 
         serialized["items"] = filtered_items
 
@@ -2785,20 +2905,58 @@ def _allowed_public_digest_sources(session: Session, candidate_sids: Iterable[st
     return set(_external_ai_allowed_sources_batch(session, pre))
 
 
+def _build_public_daily_brief_extensions(
+    *,
+    report_date: str,
+    items: list[dict[str, Any]],
+    included_article_ids: list[str],
+    articles_count: int,
+    categories_count: int,
+    content_recommendations: Optional[list[dict[str, Any]]] = None,
+    generated_at: Optional[str] = None,
+) -> dict[str, Any]:
+    """仅按公开白名单字段构造公共日报 ``extensions``，杜绝 ``translation_zh`` / ``summary_zh`` / ``image_notes`` 等旧译文或速读缓存带出已隐藏成员文本。"""
+    out: dict[str, Any] = {
+        "report_date": report_date,
+        "articles_count": int(articles_count),
+        "categories_count": int(categories_count),
+        "included_article_ids": list(included_article_ids),
+        "items": list(items),
+    }
+    if content_recommendations is not None:
+        out["content_recommendations"] = list(content_recommendations)
+    if generated_at:
+        out["generated_at"] = str(generated_at)
+    return out
+
+
 def _project_mcp_daily_brief(
     session: Session,
     record: ArticleRecord,
     flow_obj,
-) -> tuple[str, dict[str, Any], str]:
+) -> tuple[str, dict[str, Any], str, str]:
     """在 MCP 出口按当前可见公共来源复核并重投影公共日报（不回写库、不改同步契约）：
     - 出刊后某被收录来源若被隐藏，同步剔除其正文、items、merged_ids/extra_sources、附录 included_article_ids 与 content_recommendations，
       重新确定性渲染 Markdown 并重算收录计数；
-    - 对缺少结构化成员归属的早期存量日报，若无法通过全量 included_article_ids 证实全部成员仍属公开可见源，安全省略正文与扩展。"""
+    - 仅输出公开白名单扩展键（剥离缓存译文/速读），且正文与往期列表共用同一次投影；
+    - 对缺少结构化成员归属（或 ``items=[]`` 却带非空正文）的历史日报，若无法核实全部成员仍属公开可见源，安全省略正文与扩展。"""
     from services import daily_brief as daily_brief_svc
 
     raw_ext = delivery_metadata(record)
     ext = dict(raw_ext) if isinstance(raw_ext, dict) else {}
     report_date = str(ext.get("report_date") or (record.publish_date or "")[:10])
+    gen_at = str(ext.get("generated_at") or "") or None
+
+    def _omitted_legacy_result() -> tuple[str, dict[str, Any], str, str]:
+        redacted_ext = {
+            "report_date": report_date,
+            "articles_count": 0,
+            "categories_count": 0,
+            "items": [],
+            "included_article_ids": [],
+            "omitted_unattributed_legacy": True,
+        }
+        return "", redacted_ext, "", ""
 
     if not isinstance(ext.get("items"), list):
         raw_included = ext.get("included_article_ids")
@@ -2811,21 +2969,27 @@ def _project_mcp_daily_brief(
                     cand_sids = [a.source_id or "" for a in loaded.values()]
                     allowed_pub = _allowed_public_digest_sources(session, cand_sids)
                     if all((a.source_id or "") in allowed_pub for a in loaded.values()):
-                        short_summary, _ = flow_obj.period_summary(ext)
-                        return delivery_body(record), ext, short_summary
-        redacted_ext = {
-            "report_date": report_date,
-            "articles_count": 0,
-            "categories_count": 0,
-            "items": [],
-            "included_article_ids": [],
-            "omitted_unattributed_legacy": True,
-        }
-        return "", redacted_ext, ""
+                        clean_legacy_ext = _build_public_daily_brief_extensions(
+                            report_date=report_date,
+                            items=[],
+                            included_article_ids=inc_ids,
+                            articles_count=int(ext.get("articles_count") or len(inc_ids)),
+                            categories_count=int(ext.get("categories_count") or 0),
+                            generated_at=gen_at,
+                        )
+                        short_summary, meta_row = flow_obj.period_summary(clean_legacy_ext)
+                        return delivery_body(record), clean_legacy_ext, short_summary, meta_row
+        return _omitted_legacy_result()
 
     raw_items = [e for e in ext.get("items") or [] if isinstance(e, dict)]
     raw_included = [str(i) for i in (ext.get("included_article_ids") or []) if isinstance(i, str) and i]
     raw_recs = [r for r in (ext.get("content_recommendations") or []) if isinstance(r, dict)]
+
+    # 若 items / included_article_ids / content_recommendations 全空却存在非空正文（或声称收录数 > 0），无法核实成员可见性，必须按历史无归属版面保护
+    if not raw_items and not raw_included and not raw_recs and (
+        bool((record.content or "").strip()) or int(ext.get("articles_count") or 0) > 0
+    ):
+        return _omitted_legacy_result()
 
     ref_aids: list[str] = list(raw_included)
     for idx, entry in enumerate(raw_items):
@@ -2956,9 +3120,22 @@ def _project_mcp_daily_brief(
     if len(kept_recs) != len(ext.get("content_recommendations") or []):
         changed = True
 
+    has_recs_key = "content_recommendations" in ext
     if not changed:
-        short_summary, _ = flow_obj.period_summary(ext)
-        return delivery_body(record), ext, short_summary
+        unchanged_ext = _build_public_daily_brief_extensions(
+            report_date=report_date,
+            items=kept_item_dicts,
+            included_article_ids=raw_included,
+            articles_count=int(ext.get("articles_count") or len(raw_included) or len(kept_item_dicts)),
+            categories_count=int(
+                ext.get("categories_count")
+                or len({it.classification or it.candidate.content_type for it in kept_scored})
+            ),
+            content_recommendations=kept_recs if has_recs_key else None,
+            generated_at=gen_at,
+        )
+        short_summary, meta_row = flow_obj.period_summary(unchanged_ext)
+        return delivery_body(record), unchanged_ext, short_summary, meta_row
 
     new_included = [it.candidate.id for it in kept_scored] + [c.id for c in kept_appendix]
     new_categories = {it.classification or it.candidate.content_type for it in kept_scored}
@@ -2970,16 +3147,17 @@ def _project_mcp_daily_brief(
         backfilled=backfilled_cnt,
         recommendations=kept_recs,
     )
-    safe_ext = {
-        **ext,
-        "items": kept_item_dicts,
-        "included_article_ids": new_included,
-        "articles_count": len(new_included),
-        "categories_count": len(new_categories),
-        "content_recommendations": kept_recs,
-    }
-    short_summary, _ = flow_obj.period_summary(safe_ext)
-    return rendered_md, safe_ext, short_summary
+    safe_ext = _build_public_daily_brief_extensions(
+        report_date=report_date,
+        items=kept_item_dicts,
+        included_article_ids=new_included,
+        articles_count=len(new_included),
+        categories_count=len(new_categories),
+        content_recommendations=kept_recs if (has_recs_key or kept_recs) else None,
+        generated_at=gen_at,
+    )
+    short_summary, meta_row = flow_obj.period_summary(safe_ext)
+    return rendered_md, safe_ext, short_summary, meta_row
 
 
 def _get_curated_digest_impl(
@@ -3007,21 +3185,35 @@ def _get_curated_digest_impl(
                 "recent_editions": [],
             }
 
+        projection_cache: dict[str, tuple[str, dict[str, Any], str, str]] = {}
+
+        def _get_brief_projection(rec: ArticleRecord) -> tuple[str, dict[str, Any], str, str]:
+            cached = projection_cache.get(rec.id)
+            if cached is None:
+                cached = _project_mcp_daily_brief(session, rec, flow_obj)
+                projection_cache[rec.id] = cached
+            return cached
+
         recent_editions = generation_flows.list_periods(session, flow_obj, page=1, page_size=5)["items"]
         if flow_obj.id == "daily_brief" and recent_editions:
-            recent_ids = [str(p.get("id") or "") for p in recent_editions if isinstance(p, dict) and p.get("id")]
+            recent_ids = [
+                str(p.get("article_id") or p.get("id") or "")
+                for p in recent_editions
+                if isinstance(p, dict) and (p.get("article_id") or p.get("id"))
+            ]
             recent_recs = {a.id: a for a in _load_records_by_ids(session, recent_ids)}
             projected_recent = []
             for p in recent_editions:
                 p_copy = dict(p)
-                r_art = recent_recs.get(str(p_copy.get("id") or ""))
+                aid_key = str(p_copy.get("article_id") or p_copy.get("id") or "")
+                r_art = recent_recs.get(aid_key)
                 if r_art is not None:
-                    _, p_ext, p_short = _project_mcp_daily_brief(session, r_art, flow_obj)
-                    _, p_detail = flow_obj.period_summary(p_ext)
-                    if "summary" in p_copy:
-                        p_copy["summary"] = p_short
+                    _, _, p_short, p_meta = _get_brief_projection(r_art)
+                    p_copy["summary"] = p_short
+                    if "meta" in p_copy:
+                        p_copy["meta"] = p_meta
                     if "detail" in p_copy:
-                        p_copy["detail"] = p_detail
+                        p_copy["detail"] = p_meta
                 projected_recent.append(p_copy)
             recent_editions = projected_recent
 
@@ -3031,25 +3223,32 @@ def _get_curated_digest_impl(
                 base_q.order_by(ArticleRecord.publish_date.desc(), ArticleRecord.id.desc()).limit(1)
             ).first()
         else:
-            key_conds = [
+            exact_id_cond = or_(
                 ArticleRecord.id == clean_key,
                 ArticleRecord.id == f"{flow_obj.id}_{clean_key}",
-                func.substr(ArticleRecord.publish_date, 1, 10) == clean_key,
+            )
+            exact_date_cond = func.substr(ArticleRecord.publish_date, 1, 10) == clean_key
+            key_conds = [exact_id_cond, exact_date_cond]
+            priority_whens = [
+                (exact_id_cond, 0),
+                (exact_date_cond, 1),
             ]
             if flow_obj.id == "trending_picks":
                 bounds = _safe_trending_week_bounds(clean_key)
                 if bounds is not None:
                     week_id, monday_iso, sunday_iso = bounds
-                    key_conds.append(ArticleRecord.id == f"{flow_obj.id}_{week_id}")
-                    key_conds.append(
-                        and_(
-                            func.substr(ArticleRecord.publish_date, 1, 10) >= monday_iso,
-                            func.substr(ArticleRecord.publish_date, 1, 10) <= sunday_iso,
-                        )
+                    week_id_cond = ArticleRecord.id == f"{flow_obj.id}_{week_id}"
+                    week_range_cond = and_(
+                        func.substr(ArticleRecord.publish_date, 1, 10) >= monday_iso,
+                        func.substr(ArticleRecord.publish_date, 1, 10) <= sunday_iso,
                     )
+                    key_conds.extend([week_id_cond, week_range_cond])
+                    priority_whens.append((week_id_cond, 2))
+                    priority_whens.append((week_range_cond, 3))
+            priority_col = case(*priority_whens, else_=4)
             record = session.exec(
                 base_q.where(or_(*key_conds))
-                .order_by(ArticleRecord.publish_date.desc(), ArticleRecord.id.desc())
+                .order_by(priority_col.asc(), ArticleRecord.publish_date.desc(), ArticleRecord.id.desc())
                 .limit(1)
             ).first()
 
@@ -3063,7 +3262,7 @@ def _get_curated_digest_impl(
             }
 
         if flow_obj.id == "daily_brief":
-            body_text, ext, short_summary = _project_mcp_daily_brief(session, record, flow_obj)
+            body_text, ext, short_summary, _ = _get_brief_projection(record)
         else:
             ext = delivery_metadata(record)
             short_summary, _ = flow_obj.period_summary(ext if isinstance(ext, dict) else {})
@@ -3406,61 +3605,72 @@ def _mcp_search_cold_podcast_publications_readonly(
     if publish_date_lte:
         cold_q = cold_q.where(_date_upper_condition(ArticleRecord.publish_date, publish_date_lte))
 
-    cold_rows = list(
-        session.exec(
-            cold_q.order_by(ArticleRecord.fetched_date.desc(), ArticleRecord.id.desc()).limit(
-                _COLD_PODCAST_PUBLICATION_CAP
-            )
-        ).all()
-    )
-    if not cold_rows:
-        return []
-
-    parsed_chunks: list[tuple[dict[str, Any], str, ArticleRecord]] = []
-    pod_cfg = PodcastConfig()
-    for pub, artifact, article in cold_rows:
-        inline_text = artifact.inline_text or ""
-        if hashlib.sha256(inline_text.encode("utf-8")).hexdigest() != artifact.content_hash:
-            continue
-        try:
-            body = _plain_text(artifact, pod_cfg, for_reading=True)
-        except (PodcastTextReaderError, ValueError, TypeError, UnicodeError, RecursionError):
-            continue
-        if not body or not body.strip():
-            continue
-        for c_idx, (c_start, c_end, c_val) in enumerate(podcast_qa._split(body)):
-            norm_cf = (normalize_for_search(c_val) or c_val).casefold()
-            parsed_chunks.append((
-                {
-                    "chunk_key": f"cold:{pub.artifact_id}:{c_idx}",
-                    "episode_id": pub.episode_id,
-                    "kind": pub.kind,
-                    "artifact_id": pub.artifact_id,
-                    "content_hash": artifact.content_hash,
-                    "range_start": c_start,
-                    "range_end": c_end,
-                    "text": c_val,
-                },
-                norm_cf,
-                article,
-            ))
-
-    if not parsed_chunks:
-        return []
-
-    cold_pools: list[list[tuple[dict[str, Any], ArticleRecord]]] = []
-    for term in terms:
+    active_terms: list[tuple[int, list[str]]] = []
+    for t_idx, term in enumerate(terms):
         words = [w.casefold() for w in (normalize_for_search(term) or term).split() if w]
-        if not words:
-            continue
-        matches: list[tuple[dict[str, Any], ArticleRecord]] = []
-        for ev_dict, norm_cf, article in parsed_chunks:
-            if all(w in norm_cf for w in words):
-                matches.append((ev_dict, article))
-                if len(matches) >= limit:
-                    break
-        cold_pools.append(matches)
-    return cold_pools
+        if words:
+            active_terms.append((t_idx, words))
+    if not active_terms:
+        return []
+
+    cold_pools: list[list[tuple[dict[str, Any], ArticleRecord]]] = [[] for _ in active_terms]
+    pod_cfg = PodcastConfig()
+    batch_offset = 0
+    ordered_cold_q = cold_q.order_by(
+        ArticleRecord.fetched_date.desc(),
+        ArticleRecord.id.desc(),
+        PodcastTextPublicationRecord.identity.desc(),
+    )
+
+    while True:
+        cold_rows = list(
+            session.exec(
+                ordered_cold_q.offset(batch_offset).limit(_COLD_PODCAST_PUBLICATION_CAP)
+            ).all()
+        )
+        if not cold_rows:
+            break
+        for pub, artifact, article in cold_rows:
+            inline_text = artifact.inline_text or ""
+            if hashlib.sha256(inline_text.encode("utf-8")).hexdigest() != artifact.content_hash:
+                continue
+            try:
+                body = _plain_text(artifact, pod_cfg, for_reading=True)
+            except (PodcastTextReaderError, ValueError, TypeError, UnicodeError, RecursionError):
+                continue
+            if not body or not body.strip():
+                continue
+            for c_idx, (c_start, c_end, c_val) in enumerate(podcast_qa._split(body)):
+                norm_cf = (normalize_for_search(c_val) or c_val).casefold()
+                ev_dict: Optional[dict[str, Any]] = None
+                for pool_idx, (_t_idx, words) in enumerate(active_terms):
+                    if len(cold_pools[pool_idx]) >= limit:
+                        continue
+                    if all(w in norm_cf for w in words):
+                        if ev_dict is None:
+                            ev_dict = {
+                                "chunk_key": f"cold:{pub.artifact_id}:{c_idx}",
+                                "episode_id": pub.episode_id,
+                                "kind": pub.kind,
+                                "artifact_id": pub.artifact_id,
+                                "content_hash": artifact.content_hash,
+                                "range_start": c_start,
+                                "range_end": c_end,
+                                "text": c_val,
+                            }
+                        cold_pools[pool_idx].append((ev_dict, article))
+            if all(len(pool) >= limit for pool in cold_pools):
+                break
+        if all(len(pool) >= limit for pool in cold_pools) or len(cold_rows) < _COLD_PODCAST_PUBLICATION_CAP:
+            break
+        for pub_row, art_row, _ep_row in cold_rows:
+            if pub_row in session:
+                session.expunge(pub_row)
+            if art_row in session:
+                session.expunge(art_row)
+        batch_offset += _COLD_PODCAST_PUBLICATION_CAP
+
+    return [pool for pool in cold_pools if pool]
 
 
 def _search_podcast_transcripts_impl(
@@ -3859,12 +4069,14 @@ def build_mcp_app(
         return _parse_bearer(auth)
 
     def _resolve_subscription_scope(token: Optional[str]):
-        """返回 (ok, source_ids, token, identity)。内容类工具必须携带有效令牌（含绑定账号启用校验），否则 ok=False。"""
+        """返回 (ok, source_ids, token, identity)。内容类工具必须携带有效令牌（含绑定账号启用校验与无归属旧 dsub_ 公开域收窄），否则 ok=False。"""
         if not token or _has_nul(token):
             return False, None, token, None
         if _db_subscription_token_owner_rejected(db_sink, token):
             return False, None, token, None
         ok, source_ids = _resolve_scope(subscription_resolver, token, require_token=True)
+        if ok and source_ids is not None:
+            source_ids = _narrow_ownerless_dsub_scope(db_sink, token, source_ids)
         identity = None
         if ok and token and usage_identity is not None:
             try:

@@ -40,7 +40,8 @@ When `dorami-archive` MCP tools are available in your environment:
 If `dorami-archive` MCP is not connected, check `$DORAMI_TOKEN` (a `dfeed_` token) and optional `$DORAMI_BASE_URL` in the environment (confirming the target origin matches the user's Dorami instance before sending `$DORAMI_TOKEN`); if `$DORAMI_TOKEN` is unset, ask the user for their `dfeed_` token or suggest connecting `{BASE_URL}/mcp`.
 
 ```bash
-DORAMI_BASE="${DORAMI_BASE_URL:-{BASE_URL}}"
+DEFAULT_DORAMI_BASE='{BASE_URL}'
+DORAMI_BASE="${DORAMI_BASE_URL:-$DEFAULT_DORAMI_BASE}"
 
 # 1) Platform-wide Hot Events board (dfeed_ required)
 curl -sS -H "Authorization: Bearer $DORAMI_TOKEN" \

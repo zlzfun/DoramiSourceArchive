@@ -540,9 +540,10 @@ async def public_subscription_vector_search(
         filters = _json_loads(subscription.filters_json, {})
         raw_source_ids = subscription_source_ids(subscription)
         if raw_source_ids:
-            # 显式指定了来源的订阅：必须减去管理面隐藏源；若全部被隐藏则收敛为空列表（返回零条，不放大）。
-            unavailable = source_visibility_service.reader_unavailable_source_ids(session)
-            source_ids = [sid for sid in raw_source_ids if sid not in unavailable]
+            # 显式指定了来源的订阅：减去隐藏源，且无归属旧 dsub_ 严格收窄为公开非凭证源；若减空则保持空列表（返回零条，不放大）。
+            from api.feed_service import effective_dsub_source_ids
+
+            source_ids = effective_dsub_source_ids(session, subscription)
         else:
             # 空 filters 订阅=「全库」语义:与文章交付端点同口径,收敛为公共可见域
             # (减隐藏源与全部用户源;codex 复检二轮:此前空列表被 FTS 解释为零结果,
@@ -550,6 +551,14 @@ async def public_subscription_vector_search(
             from api.feed_service import resolve_all_visible_source_ids
 
             source_ids = resolve_all_visible_source_ids(session)
+            if not (subscription.owner_username or "").strip():
+                from services import user_sources as user_sources_service
+
+                all_user_sids = user_sources_service.user_source_ids(session)
+                source_ids = user_sources_service.external_ai_allowed_source_ids(
+                    session,
+                    [sid for sid in source_ids if sid not in all_user_sids],
+                )
         sub_id, sub_name = subscription.id, subscription.name
 
     param_err = _validate_search_params(
