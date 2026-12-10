@@ -13,7 +13,7 @@ import hmac
 from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException
-from sqlalchemy import or_
+from sqlalchemy import and_, func, or_
 from sqlmodel import Session, select
 
 from api import deps
@@ -44,6 +44,20 @@ def serialize_subscription(record: ReaderSubscriptionRecord, token: Optional[str
     return data
 
 
+def _subscription_owner_is_live_clause():
+    """单订阅令牌归属校验：历史无归属订阅（owner_username 为空）保持仅可读公开源；
+    凡绑定了非空 owner_username 的订阅，该账号必须真实存在、启用中且非游客保留账号。"""
+    return or_(
+        ReaderSubscriptionRecord.owner_username.is_(None),
+        func.trim(ReaderSubscriptionRecord.owner_username) == "",
+        and_(
+            UserRecord.username.is_not(None),
+            UserRecord.is_active == True,  # noqa: E712
+            UserRecord.role != "guest",
+        ),
+    )
+
+
 def resolve_subscription_by_token(
         session: Session,
         subscription_id: int,
@@ -51,10 +65,17 @@ def resolve_subscription_by_token(
 ) -> ReaderSubscriptionRecord:
     if not token:
         raise HTTPException(status_code=401, detail="缺少订阅源访问令牌")
-    record = session.get(ReaderSubscriptionRecord, subscription_id)
+    record = session.exec(
+        select(ReaderSubscriptionRecord)
+        .outerjoin(UserRecord, UserRecord.username == ReaderSubscriptionRecord.owner_username)
+        .where(
+            ReaderSubscriptionRecord.id == subscription_id,
+            ReaderSubscriptionRecord.is_active == True,  # noqa: E712
+            _subscription_owner_is_live_clause(),
+        )
+    ).first()
     if (
         not record
-        or not record.is_active
         or not hmac.compare_digest(record.token_hash, hash_subscription_token(token))
     ):
         raise HTTPException(status_code=401, detail="订阅源访问令牌无效")
@@ -251,9 +272,12 @@ def resolve_token_identity(token: str) -> Optional[TokenIdentity]:
     token_hash = hash_subscription_token(token)
     with Session(deps.get_db_sink().engine) as session:
         record = session.exec(
-            select(ReaderSubscriptionRecord).where(
+            select(ReaderSubscriptionRecord)
+            .outerjoin(UserRecord, UserRecord.username == ReaderSubscriptionRecord.owner_username)
+            .where(
                 ReaderSubscriptionRecord.token_hash == token_hash,
                 ReaderSubscriptionRecord.is_active == True,  # noqa: E712
+                _subscription_owner_is_live_clause(),
             )
         ).first()
         if record:
@@ -272,9 +296,12 @@ def resolve_explicit_subscribed_sources_by_token(token: str) -> Optional[List[st
     token_hash = hash_subscription_token(token)
     with Session(deps.get_db_sink().engine) as session:
         record = session.exec(
-            select(ReaderSubscriptionRecord).where(
+            select(ReaderSubscriptionRecord)
+            .outerjoin(UserRecord, UserRecord.username == ReaderSubscriptionRecord.owner_username)
+            .where(
                 ReaderSubscriptionRecord.token_hash == token_hash,
                 ReaderSubscriptionRecord.is_active == True,  # noqa: E712
+                _subscription_owner_is_live_clause(),
             )
         ).first()
         if record:
@@ -297,9 +324,12 @@ def resolve_subscription_sources_by_token(token: str) -> Optional[List[str]]:
     token_hash = hash_subscription_token(token)
     with Session(deps.get_db_sink().engine) as session:
         record = session.exec(
-            select(ReaderSubscriptionRecord).where(
+            select(ReaderSubscriptionRecord)
+            .outerjoin(UserRecord, UserRecord.username == ReaderSubscriptionRecord.owner_username)
+            .where(
                 ReaderSubscriptionRecord.token_hash == token_hash,
                 ReaderSubscriptionRecord.is_active == True,  # noqa: E712
+                _subscription_owner_is_live_clause(),
             )
         ).first()
         if record:

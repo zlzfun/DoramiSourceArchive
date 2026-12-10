@@ -14,13 +14,22 @@ HTTPS 部署下恒为 ``http``。
 ``deploy-docker.sh`` 用 ``DORAMI_HTTP_LISTEN=127.0.0.1:8080`` 把站点收进环回时,经宿主
 直连 backend 的请求(健康探针/排障 curl)源 IP 就是它。
 """
+import ipaddress
 import os
+import re
+from typing import Iterable, Optional
+from urllib.parse import urlsplit
 
 # 环境变量名(compose 注入,可覆盖以适配自定义 bridge 网段)
 FORWARDED_ALLOW_IPS_ENV = "DORAMI_FORWARDED_ALLOW_IPS"
 
 # 默认:uvicorn 原白名单(环回)+ docker 默认 bridge 私网段
 DEFAULT_FORWARDED_ALLOW_IPS = "127.0.0.1,172.16.0.0/12"
+
+_DNS_HOST_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
 
 
 def forwarded_allow_ips(environ=None) -> str:
@@ -34,3 +43,112 @@ def forwarded_allow_ips(environ=None) -> str:
     if not entries:
         return DEFAULT_FORWARDED_ALLOW_IPS
     return ",".join(entries)
+
+
+def peer_is_trusted_proxy(client_ip: Optional[str], environ=None) -> bool:
+    """判断直连 peer IP 是否落在可信反向代理白名单 ``forwarded_allow_ips`` 内。"""
+    ip_str = (client_ip or "").strip()
+    if not ip_str:
+        return False
+    allowed_raw = forwarded_allow_ips(environ)
+    entries = [e.strip() for e in allowed_raw.split(",") if e.strip()]
+    if "*" in entries:
+        return True
+    try:
+        peer = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    for entry in entries:
+        try:
+            if "/" in entry:
+                if peer in ipaddress.ip_network(entry, strict=False):
+                    return True
+            elif peer == ipaddress.ip_address(entry):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def parse_strict_authority(raw_authority: str) -> tuple[str, Optional[int]]:
+    """严格按 RFC 3986 / RFC 9110 校验 ``host[:port]``，拒绝任何路径、凭证、多值或控制字符。"""
+    val = (raw_authority or "").strip()
+    if (
+        not val
+        or len(val) > 265
+        or any(ord(c) <= 32 or ord(c) >= 127 for c in val)
+        or any(ch in val for ch in ("/", "\\", "@", "?", "#", ",", ";", "'", '"'))
+    ):
+        raise ValueError("Invalid Host header")
+    try:
+        parsed = urlsplit(f"http://{val}")
+    except ValueError as exc:
+        raise ValueError("Invalid Host header") from exc
+    if parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password:
+        raise ValueError("Invalid Host header")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid Host port") from exc
+    host = parsed.hostname or ""
+    if not host:
+        raise ValueError("Invalid Host header")
+    # 校验主机名：合法 IPv4 / IPv6，或合法 DNS 标签（拒绝前导点、双点、非法符号）
+    is_ip = False
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        is_ip = True
+        if isinstance(ip_obj, ipaddress.IPv6Address) and not val.startswith("["):
+            raise ValueError("IPv6 Host must be bracketed")
+    except ValueError as exc:
+        if "bracketed" in str(exc) or ":" in host:
+            raise ValueError("Invalid Host header") from exc
+    if not is_ip:
+        if len(host) > 253 or not _DNS_HOST_RE.fullmatch(host):
+            raise ValueError("Invalid Host header")
+    formatted_host = f"[{host.lower()}]" if (is_ip and ":" in host) else host.lower()
+    return formatted_host, port
+
+
+def format_origin(scheme: str, formatted_host: str, port: Optional[int]) -> str:
+    norm_scheme = (scheme or "").strip().lower()
+    if norm_scheme not in ("http", "https"):
+        raise ValueError("Unsupported URL scheme")
+    if port is not None and not ((norm_scheme == "http" and port == 80) or (norm_scheme == "https" and port == 443)):
+        return f"{norm_scheme}://{formatted_host}:{port}"
+    return f"{norm_scheme}://{formatted_host}"
+
+
+def normalize_configured_origin(raw_url: str) -> str:
+    """校验并规范化部署配置的 ``public_base_url``（支持附带子路径前缀，自动去除末尾斜杠）。"""
+    val = (raw_url or "").strip()
+    if not val or any(ord(c) <= 32 for c in val):
+        raise ValueError("Empty or invalid configured public_base_url")
+    parsed = urlsplit(val)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc or parsed.query or parsed.fragment:
+        raise ValueError("Configured public_base_url must be a valid http(s) origin")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Configured public_base_url must not contain credentials")
+    host, port = parse_strict_authority(parsed.netloc)
+    base = format_origin(scheme, host, port)
+    clean_path = (parsed.path or "").rstrip("/")
+    if clean_path and (not clean_path.startswith("/") or "//" in clean_path or ".." in clean_path.split("/")):
+        raise ValueError("Configured public_base_url has invalid path")
+    return f"{base}{clean_path}"
+
+
+def host_matches_allowlist(formatted_host: str, port: Optional[int], scheme: str, allowed_hosts: Iterable[str]) -> bool:
+    entries = [str(item or "").strip().lower() for item in allowed_hosts if str(item or "").strip()]
+    if not entries or "*" in entries:
+        return True
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    with_port = f"{formatted_host}:{effective_port}"
+    for entry in entries:
+        if entry == formatted_host or entry == with_port:
+            return True
+        if entry.startswith("*.") and len(entry) > 2:
+            suffix = entry[1:]  # ".example.com"
+            if formatted_host.endswith(suffix) and formatted_host != entry[2:]:
+                return True
+    return False

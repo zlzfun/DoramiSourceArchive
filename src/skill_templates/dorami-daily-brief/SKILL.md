@@ -37,16 +37,18 @@ When `dorami-archive` MCP tools are available in your environment:
 
 ### Fallback: Scoped REST API (only when MCP is NOT connected)
 
-If `dorami-archive` MCP is not connected, check `$DORAMI_TOKEN` (a `dfeed_` token) in the environment; if unset, ask the user for their `dfeed_` token or suggest connecting `{BASE_URL}/mcp`.
+If `dorami-archive` MCP is not connected, check `$DORAMI_TOKEN` (a `dfeed_` token) and optional `$DORAMI_BASE_URL` in the environment (confirming the target origin matches the user's Dorami instance before sending `$DORAMI_TOKEN`); if `$DORAMI_TOKEN` is unset, ask the user for their `dfeed_` token or suggest connecting `{BASE_URL}/mcp`.
 
 ```bash
+DORAMI_BASE="${DORAMI_BASE_URL:-{BASE_URL}}"
+
 # 1) Platform-wide Hot Events board (dfeed_ required)
 curl -sS -H "Authorization: Bearer $DORAMI_TOKEN" \
-  "{BASE_URL}/api/public/feed/events?window_hours=48&limit=10&include_members=true"
+  "${DORAMI_BASE}/api/public/feed/events?window_hours=48&limit=10&include_members=true"
 
 # 2) Subscribed-scope articles (fetch metadata first with include_content=false; pull content selectively)
 curl -sS -H "Authorization: Bearer $DORAMI_TOKEN" \
-  "{BASE_URL}/api/public/feed/articles?publish_date_start=YYYY-MM-DD&publish_date_end=YYYY-MM-DD&include_content=false&limit=100"
+  "${DORAMI_BASE}/api/public/feed/articles?publish_date_start=YYYY-MM-DD&publish_date_end=YYYY-MM-DD&include_content=false&limit=100"
 ```
 
 ---

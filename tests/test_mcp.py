@@ -2727,7 +2727,23 @@ def test_get_curated_digest_search_podcast_transcripts_and_list_favorites(monkey
             fetched_date=now_iso,
             has_content=True,
             content="# 今日公共日报正文\n- 重点一",
-            extensions_json=json.dumps({"items_count": 12}),
+            extensions_json=json.dumps({
+                "report_date": today,
+                "articles_count": 1,
+                "categories_count": 1,
+                "included_article_ids": ["fav_art_rl"],
+                "items": [{
+                    "id": "fav_art_rl",
+                    "source_id": "pub_fav_blog",
+                    "title_cn": "重点一",
+                    "source_url": "https://example.test/fav_rl",
+                    "source": "Fav Blog",
+                    "publish_date": today,
+                    "content_type": "rss_article",
+                    "classification": "research_paper",
+                    "summary": ["RL 实践教程"],
+                }],
+            }),
         ))
         session.add(ArticleRecord(
             id=f"trending_picks_{week_id}",
@@ -3091,4 +3107,1272 @@ def test_public_skill_download_unauthenticated_and_runtime_role_gating(monkeypat
                 assert "{DAILY_BRIEF_STYLE_GUIDE}" not in skill_md
 
 
+def test_wave2_codex_r1_acl_paper_quotes_and_deactivated_dsub_regressions(monkeypatch, tmp_path):
+    """Codex R1 F1 / F2 / F3 / F7 / F8 / F16 / F17 回归测试：
+    - F1: 个人早报出刊后来源被隐藏或读者退订某 user_rss_*，pending 版与 ready 版均彻底剥离该源 ID/名称、
+      readiness.{sources,analysis}、breaking.source_count、连续重排 position 并省略历史 selection_stats；
+    - F2: #41 受限交付论文（fulltext / partial）正文中的自定义兴趣语义引文在 query_interest_matches 与
+      get_personal_brief 双出口均按 delivery_body 剥离，仅允许外发摘要/标题内的句子；
+    - F3: 绑定了 owner_username 的 dsub_ 在账号停用后被立即拒绝（先于未订阅提示与成功计量，记入 rejected），
+      无归属旧 dsub_ 仍只能读取公开源；
+    - F7: 未填写自定名称的正常自定源（cfg.name 为完整 URL 含路径与查询参数）在各工具对外仅投影主机名；
+    - F8: 无 owner、无 user_rss_ 前缀但含凭证的平台配置源在未订阅提示分支中不泄露存在性；
+    - F16: 连续 12 版空偏好版之后仍能向前定位到更早的可读早报日期；
+    - F17: 历史日期的 today_brief Prompt 使用当日定界查询而非滚动近期兴趣或今日热点。"""
+    import datetime as dt
+    import json
+    from mcp.server.fastmcp.exceptions import ToolError
+    from models.analysis_contracts import PersonalDigestStatus
+    from models.custom_interests import InterestArticleMatchRecord
+    from models.db import (
+        AppSettingRecord,
+        ArticleAnalysisRecord,
+        ArticleRecord,
+        PersonalDigestEditionRecord,
+        PersonalDigestItemRecord,
+        PodcastTextArtifactRecord,
+        PodcastTextPublicationRecord,
+        ReaderSubscriptionRecord,
+        SourceConfigRecord,
+        SourceStateRecord,
+        TokenDeliveryUsageRecord,
+        UserRecord,
+    )
+    from api.tokens import hash_subscription_token
+    from llm.article_analysis_prompt import CONTENT_VALUE_SCORING_VERSION
+    from services import custom_interests, interest_governance_llm, source_visibility
+    from services.article_time import SHANGHAI
+    from mcp_server import build_mcp_app
 
+    app_module = __import__("api.app", fromlist=["app"])
+    sink = DatabaseStorage(db_url=f"sqlite:///{tmp_path / 'wave2_r1_acl.db'}")
+    monkeypatch.setattr(app_module, "db_sink", sink)
+    set_test_auth_accounts(monkeypatch, app_module)
+
+    now_sh = dt.datetime.now(SHANGHAI)
+    today = now_sh.date().isoformat()
+    yesterday = (now_sh.date() - dt.timedelta(days=1)).isoformat()
+    older_readable_date = (now_sh.date() - dt.timedelta(days=20)).isoformat()
+    now_iso = now_sh.isoformat()
+    recent_iso = (now_sh - dt.timedelta(hours=2)).isoformat()
+
+    with TestClient(app_module.app) as client:
+        login_test_user(client)
+        feed_token = client.post("/api/reader/feed-token/rotate").json()["token"]
+
+    owned_dsub = "dsub_owned_by_user_r1"
+    url_named_feed = "https://subblog.example.test/secret-feed-path/atom.xml?utm_source=reader&list=42"
+
+    with Session(sink.engine) as session:
+        user_row = session.get(UserRecord, "user")
+        user_row.ai_beta_enabled = True
+        session.add(user_row)
+        session.add(AppSettingRecord(key="ai_beta_enabled", value="true"))
+        session.add(AppSettingRecord(key="personal_digest_enabled", value="true"))
+        session.add(AppSettingRecord(key="article_analysis_enabled", value="true"))
+        session.add(AppSettingRecord(key="llm_base_url", value="https://llm.example.test/v1"))
+        session.add(AppSettingRecord(key="llm_api_key", value="sk-test-dummy"))
+        session.add(AppSettingRecord(key="llm_model", value="deepseek-chat"))
+
+        for row in session.exec(
+            __import__("sqlmodel").select(ReaderSubscriptionRecord).where(ReaderSubscriptionRecord.owner_username == "user")
+        ).all():
+            session.delete(row)
+        session.flush()
+
+        # 来源准备：公开正常源、随后被隐藏的公开源、用户保留且名称为完整 URL 的自定源、用户随后退订的自定源、含凭证平台配置源
+        session.add(SourceConfigRecord(
+            source_id="pub_keep_r1",
+            name="Public Keep R1",
+            source_type="rss",
+            url="https://keep.example.test/rss.xml",
+            fetcher_id="generic_rss",
+            is_active=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.add(SourceConfigRecord(
+            source_id="pub_later_hidden_r1",
+            name="Later Hidden Public Source",
+            source_type="rss",
+            url="https://hidden.example.test/rss.xml",
+            fetcher_id="generic_rss",
+            is_active=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.add(SourceConfigRecord(
+            source_id="user_rss_urlname_r1",
+            name=url_named_feed,
+            source_type="rss",
+            url=url_named_feed,
+            fetcher_id="generic_rss",
+            owner_username="user",
+            is_active=True,
+            params_json=json.dumps({"credentialed_private": False}),
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.add(SourceConfigRecord(
+            source_id="user_rss_unsubbed_r1",
+            name="Unsubbed User RSS",
+            source_type="rss",
+            url="https://unsubbed.example.test/rss.xml",
+            fetcher_id="generic_rss",
+            owner_username="user",
+            is_active=True,
+            params_json=json.dumps({"credentialed_private": False}),
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.add(SourceConfigRecord(
+            source_id="plat_cred_pod_r1",
+            name="Platform Credentialed Podcast",
+            source_type="podcast",
+            url="https://plat.example.test/pod.xml?api_key=plat_secret_999",
+            fetcher_id="generic_podcast_rss",
+            owner_username="",
+            is_active=True,
+            params_json=json.dumps({"credentialed_private": True}),
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.add(SourceConfigRecord(
+            source_id="pod_open_r1",
+            name="Open Podcast R1",
+            source_type="podcast",
+            url="https://pod.example.test/open.xml",
+            fetcher_id="generic_podcast_rss",
+            owner_username="",
+            is_active=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        for sid in ("pub_keep_r1", "pub_later_hidden_r1", "user_rss_urlname_r1", "user_rss_unsubbed_r1"):
+            session.add(SourceStateRecord(
+                source_id=sid,
+                fetcher_id="generic_rss",
+                status="never_run",
+                updated_at=now_iso,
+            ))
+
+        # 用户当前只订阅 pub_keep_r1 与 user_rss_urlname_r1（模拟 user_rss_unsubbed_r1 已退订），以及有 owner 的播客 dsub_
+        session.add(ReaderSubscriptionRecord(
+            owner_username="user",
+            name="Active Sub",
+            description="",
+            filters_json=json.dumps({"source_ids": "pub_keep_r1,user_rss_urlname_r1"}),
+            delivery_policy_json="{}",
+            token_hash="hash_active_r1",
+            token_preview="dsub_...act1",
+            is_active=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.add(ReaderSubscriptionRecord(
+            owner_username="user",
+            name="Owned Podcast Dsub",
+            description="",
+            filters_json=json.dumps({"source_ids": "pod_open_r1"}),
+            delivery_policy_json="{}",
+            token_hash=hash_subscription_token(owned_dsub),
+            token_preview="dsub_...ownd",
+            is_active=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+
+        # 隐藏 pub_later_hidden_r1（模拟早报冻结之后才被隐藏）
+        source_visibility.set_source_hidden(session, "pub_later_hidden_r1", True)
+
+        # #41 受限交付论文：content 为全文 HTML 提取文本，extensions 仅允许外发 abstract
+        abstract_sentence = "Abstract summary sentence allowed for external delivery."
+        private_fulltext_sentence = "Fulltext section 4 theorem sentence strictly forbidden outside reader."
+        paper_art = ArticleRecord(
+            id="paper_41_restricted",
+            title="Restricted ArXiv HTML Paper",
+            source_id="pub_keep_r1",
+            content_type="arxiv",
+            source_url="https://arxiv.org/abs/2612.99999",
+            publish_date=recent_iso,
+            fetched_date=now_iso,
+            has_content=True,
+            content=f"{abstract_sentence}\n\n{private_fulltext_sentence}",
+            extensions_json=json.dumps({
+                "paper": {
+                    "abstract": abstract_sentence,
+                    "content_level": "fulltext",
+                },
+                "summary_zh": "私有全文速读缓存不可外发",
+            }),
+        )
+        url_named_art = ArticleRecord(
+            id="art_from_url_source",
+            title="Indie Post Without Custom Feed Name",
+            source_id="user_rss_urlname_r1",
+            content_type="rss_article",
+            source_url="https://subblog.example.test/posts/1",
+            publish_date=recent_iso,
+            fetched_date=now_iso,
+            has_content=True,
+            content="Content from URL-named custom RSS.",
+            extensions_json="{}",
+        )
+        hidden_art = ArticleRecord(
+            id="art_from_hidden_r1",
+            title="Hidden Source Breaking Item",
+            source_id="pub_later_hidden_r1",
+            content_type="rss_article",
+            source_url="https://hidden.example.test/1",
+            publish_date=recent_iso,
+            fetched_date=now_iso,
+            has_content=True,
+            content="Should not appear or count in readiness.analysis.",
+            extensions_json="{}",
+        )
+        unsub_art = ArticleRecord(
+            id="art_from_unsub_r1",
+            title="Unsubscribed User RSS Item",
+            source_id="user_rss_unsubbed_r1",
+            content_type="rss_article",
+            source_url="https://unsubbed.example.test/1",
+            publish_date=recent_iso,
+            fetched_date=now_iso,
+            has_content=True,
+            content="Unsubscribed private feed item.",
+            extensions_json="{}",
+        )
+        pod_ep = ArticleRecord(
+            id="ep_owned_dsub_r1",
+            title="Open Podcast Episode",
+            source_id="pod_open_r1",
+            content_type="podcast_episode",
+            source_url="https://pod.example.test/ep1",
+            publish_date=recent_iso,
+            fetched_date=now_iso,
+            has_content=True,
+            content="Show notes",
+            extensions_json="{}",
+        )
+        for a in (paper_art, url_named_art, hidden_art, unsub_art, pod_ep):
+            session.add(a)
+        session.flush()
+
+        session.add(ArticleAnalysisRecord(
+            article_id="paper_41_restricted",
+            status="succeeded",
+            tagging_status="succeeded",
+            quality_score=8.8,
+            content_value=9.0,
+            content_value_version=CONTENT_VALUE_SCORING_VERSION,
+            content_genre="research_paper",
+            summary="公开入库摘要",
+            analyzed_at=now_iso,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        pod_text = "Podcast transcript discussing agentic_verification_token_r1 in depth."
+        pod_hash = __import__("hashlib").sha256(pod_text.encode("utf-8")).hexdigest()
+        session.add(PodcastTextArtifactRecord(
+            id="art_ep_owned_dsub_r1",
+            episode_id="ep_owned_dsub_r1",
+            authority_id="auth_r1",
+            kind="publisher_transcript",
+            version=1,
+            language="en",
+            inline_text=pod_text,
+            content_hash=pod_hash,
+            created_at=now_iso,
+        ))
+        session.flush()
+        session.add(PodcastTextPublicationRecord(
+            identity="ep_owned_dsub_r1:publisher_transcript",
+            episode_id="ep_owned_dsub_r1",
+            kind="publisher_transcript",
+            authority_id="auth_r1",
+            artifact_id="art_ep_owned_dsub_r1",
+            status="published",
+            published_at=now_iso,
+            updated_at=now_iso,
+        ))
+
+        # 绑定自定义兴趣语义命中到 #41 论文：一条引文在摘要（允许），一条引文仅在全文（必须剥离）
+        cond = custom_interests.save_condition(
+            session,
+            "user",
+            custom_interests.ConditionInput(
+                name="受限论文测试兴趣",
+                condition=custom_interests.ConditionAST(all_of=[{"any_of": ["theorem", "summary"]}]),
+            ),
+        )
+        session.flush()
+        cond_id = cond.id
+        cond_rev = cond.revision
+        policy = interest_governance_llm.current_verifier_policy(session)
+        fp_paper, _, _ = custom_interests.evidence_snapshot(session, paper_art, binding_version=2)
+        raw_paper_ev = {
+            "method": "semantic",
+            "scope": "main",
+            "verifier_policy": policy,
+            "evidence_binding_version": 2,
+            "fingerprint": fp_paper,
+            "evidence": [
+                {"kind": "text", "quote": private_fulltext_sentence},
+            ],
+        }
+        session.add(InterestArticleMatchRecord(
+            owner_username="user",
+            condition_id=cond.id,
+            condition_revision=cond.revision,
+            article_id="paper_41_restricted",
+            fingerprint=fp_paper,
+            matcher_version=custom_interests.MATCHER_VERSION,
+            outcome="core",
+            evidence_json=json.dumps(raw_paper_ev),
+            updated_at=now_iso,
+        ))
+
+        # F16: 构造 12 版连续空偏好早报 + 1 版更早（20 天前）的可读非空早报
+        older_ed = PersonalDigestEditionRecord(
+            owner_username="user",
+            report_date=older_readable_date,
+            revision=1,
+            status=PersonalDigestStatus.READY.value,
+            expected_source_ids_json=json.dumps(["pub_keep_r1"]),
+            due_source_ids_json=json.dumps(["pub_keep_r1"]),
+            interest_snapshot_json="[]",
+            check_after=now_iso,
+            cutoff_at=now_iso,
+            generated_at=now_iso,
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+        session.add(older_ed)
+        session.flush()
+        session.add(PersonalDigestItemRecord(
+            edition_id=older_ed.id,
+            article_id="paper_41_restricted",
+            position=0,
+            section="学术论文",
+            selection_lane="quality",
+            quality_score_snapshot=8.8,
+            snapshot_json=json.dumps({"title": "Restricted ArXiv HTML Paper", "source_id": "pub_keep_r1"}),
+            created_at=now_iso,
+        ))
+        for offset_d in range(3, 15):
+            empty_d = (now_sh.date() - dt.timedelta(days=offset_d)).isoformat()
+            session.add(PersonalDigestEditionRecord(
+                owner_username="user",
+                report_date=empty_d,
+                revision=1,
+                status=PersonalDigestStatus.READY.value,
+                expected_source_ids_json="[]",
+                due_source_ids_json="[]",
+                interest_snapshot_json="[]",
+                check_after=now_iso,
+                cutoff_at=now_iso,
+                generated_at=now_iso,
+                created_at=now_iso,
+                updated_at=now_iso,
+            ))
+
+        # 今日为 PENDING 版（验证 pending_sources / readiness.sources / readiness.analysis 三重权限过滤与 URL 名称脱敏）
+        pending_today = PersonalDigestEditionRecord(
+            owner_username="user",
+            report_date=today,
+            revision=1,
+            status=PersonalDigestStatus.PENDING.value,
+            expected_source_ids_json=json.dumps([
+                "pub_keep_r1",
+                "pub_later_hidden_r1",
+                "user_rss_urlname_r1",
+                "user_rss_unsubbed_r1",
+            ]),
+            due_source_ids_json=json.dumps([
+                "pub_keep_r1",
+                "pub_later_hidden_r1",
+                "user_rss_urlname_r1",
+                "user_rss_unsubbed_r1",
+            ]),
+            interest_snapshot_json="[]",
+            check_after=now_iso,
+            cutoff_at=now_iso,
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+        session.add(pending_today)
+
+        # 昨日为 READY 版（含隐藏源条目、已退订自定源条目、#41 论文全文引文、关联报道与历史 selection_stats）
+        ready_yest = PersonalDigestEditionRecord(
+            owner_username="user",
+            report_date=yesterday,
+            revision=1,
+            status=PersonalDigestStatus.READY.value,
+            expected_source_ids_json=json.dumps([
+                "pub_keep_r1",
+                "pub_later_hidden_r1",
+                "user_rss_urlname_r1",
+                "user_rss_unsubbed_r1",
+            ]),
+            due_source_ids_json=json.dumps(["pub_keep_r1", "pub_later_hidden_r1"]),
+            interest_snapshot_json=json.dumps([
+                {"custom_interest_id": cond_id, "revision": cond_rev, "name": "受限论文测试兴趣"}
+            ]),
+            selection_stats_json=json.dumps({"candidates": 42, "selected": 4}),
+            check_after=now_iso,
+            cutoff_at=now_iso,
+            generated_at=now_iso,
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+        session.add(ready_yest)
+        session.flush()
+        ready_yest_id = ready_yest.id
+
+        session.add(PersonalDigestItemRecord(
+            edition_id=ready_yest.id,
+            article_id="art_from_hidden_r1",
+            position=0,
+            section="重大事件",
+            selection_lane="breaking",
+            quality_score_snapshot=9.2,
+            snapshot_json=json.dumps({"title": "Hidden Breaking", "source_id": "pub_later_hidden_r1"}),
+            created_at=now_iso,
+        ))
+        session.add(PersonalDigestItemRecord(
+            edition_id=ready_yest.id,
+            article_id="paper_41_restricted",
+            position=1,
+            section="重大事件",
+            selection_lane="breaking",
+            quality_score_snapshot=8.8,
+            ranking_features_json=json.dumps({
+                "breaking": {"basis": "corroborated", "source_count": 3, "subscribed": True},
+                "custom_interest_refs": [{"kind": "custom", "id": str(cond.id)}],
+                "custom_interest_evidence": {str(cond.id): raw_paper_ev},
+            }),
+            snapshot_json=json.dumps({
+                "title": "Restricted ArXiv HTML Paper",
+                "source_id": "pub_keep_r1",
+                "source_name": "Public Keep R1",
+                "source_count": 3,
+                "related_sources": [
+                    {"source_id": "pub_later_hidden_r1", "source_name": "Later Hidden", "url": "https://hidden.example.test/1"},
+                    {"source_id": "user_rss_unsubbed_r1", "source_name": "Unsubbed", "url": "https://unsubbed.example.test/1"},
+                    {"source_id": "user_rss_urlname_r1", "source_name": url_named_feed, "url": "https://subblog.example.test/posts/1"},
+                ],
+            }),
+            created_at=now_iso,
+        ))
+        session.add(PersonalDigestItemRecord(
+            edition_id=ready_yest.id,
+            article_id="art_from_unsub_r1",
+            position=2,
+            section="行业动态",
+            selection_lane="interest",
+            quality_score_snapshot=8.1,
+            snapshot_json=json.dumps({"title": "Unsubbed Item", "source_id": "user_rss_unsubbed_r1"}),
+            created_at=now_iso,
+        ))
+        session.add(PersonalDigestItemRecord(
+            edition_id=ready_yest.id,
+            article_id="art_from_url_source",
+            position=3,
+            section="技术博客",
+            selection_lane="quality",
+            quality_score_snapshot=8.0,
+            selection_reason=f"来自 {url_named_feed} 的精选更新",
+            snapshot_json=json.dumps({
+                "title": "Indie Post",
+                "source_id": "user_rss_urlname_r1",
+                "source_name": url_named_feed,
+            }),
+            created_at=now_iso,
+        ))
+        session.commit()
+
+    mcp = build_mcp_app(
+        sink,
+        subscription_resolver=app_module.resolve_subscription_sources_by_token,
+        subscribed_resolver=app_module.resolve_explicit_subscribed_sources_by_token,
+        usage_identity=app_module.resolve_mcp_identity,
+        usage_recorder=app_module.record_mcp_usage,
+    )
+
+    # 1) F7 + F16: get_my_preferences 中自定源名称不泄露路径与查询参数；跨 12 版空早报仍能找到更早可读版（昨日与 20 天前）
+    prefs = _tool_json(run(mcp.call_tool("get_my_preferences", {"subscription_token": feed_token})))
+    sub_by_id = {s["source_id"]: s for s in prefs["subscribed_sources"]}
+    assert set(sub_by_id) == {"pub_keep_r1", "user_rss_urlname_r1", "pod_open_r1"}
+    assert sub_by_id["user_rss_urlname_r1"]["name"] == "subblog.example.test"
+    assert "secret-feed-path" not in json.dumps(prefs, ensure_ascii=False)
+    assert "utm_source" not in json.dumps(prefs, ensure_ascii=False)
+
+    # 若把昨日版也改成空版，必须跨过 12 版空早报定位到 older_readable_date（F16）
+    with Session(sink.engine) as session:
+        from services import personal_digest_refresh as _dr
+        from mcp_server import _latest_ready_brief_date
+
+        # 直接验证：昨日存在可读版时返回 yesterday；临时将昨日版标 superseded 后跨 12 空版定位到 older_readable_date
+        assert _latest_ready_brief_date(session, "user") == yesterday
+        y_row = session.get(PersonalDigestEditionRecord, ready_yest_id)
+        y_row.status = PersonalDigestStatus.SUPERSEDED.value
+        session.add(y_row)
+        session.flush()
+        assert _latest_ready_brief_date(session, "user") == older_readable_date
+        y_row.status = PersonalDigestStatus.READY.value
+        session.add(y_row)
+        session.commit()
+
+    # 2) F1 + F7: 今日 PENDING 早报 — 隐藏源与已退订 user_rss_ 不出现在 expected/due/pending_sources，也不计入 readiness.analysis
+    pending_res = _tool_json(run(mcp.call_tool("get_personal_brief", {
+        "report_date": today,
+        "subscription_token": feed_token,
+    })))
+    assert pending_res["status"] == "pending"
+    p_ed = pending_res["edition"]
+    assert p_ed["expected_source_ids"] == ["pub_keep_r1", "user_rss_urlname_r1"]
+    assert p_ed["due_source_ids"] == ["pub_keep_r1", "user_rss_urlname_r1"]
+    pending_sids = [p["source_id"] for p in p_ed["readiness"]["sources"]["pending_sources"]]
+    assert pending_sids == ["pub_keep_r1", "user_rss_urlname_r1"]
+    assert p_ed["readiness"]["sources"]["total"] == 2
+    # readiness.analysis 只统计允许的 2 个源下的 2 篇文章（paper_41_restricted 已完成分析 = 1/2），不计入隐藏源与退订源文章！
+    assert p_ed["readiness"]["analysis"] == {"total": 2, "completed": 1, "pending": 1}
+    assert "secret-feed-path" not in json.dumps(pending_res, ensure_ascii=False)
+
+    # 3) F1 + F2 + F7: 昨日 READY 早报 — 剥离隐藏源/退订源条目、重排 position 为 [0, 1]、省略 selection_stats 与 breaking.source_count，且剥离 #41 论文全文引文
+    ready_res = _tool_json(run(mcp.call_tool("get_personal_brief", {
+        "report_date": yesterday,
+        "subscription_token": feed_token,
+    })))
+    assert ready_res["status"] == "ready"
+    r_ed = ready_res["edition"]
+    assert [it["article_id"] for it in r_ed["items"]] == ["paper_41_restricted", "art_from_url_source"]
+    assert [it["position"] for it in r_ed["items"]] == [0, 1]
+    assert r_ed["selection_stats"] is None
+    paper_item = r_ed["items"][0]
+    assert "source_count" not in (paper_item.get("breaking") or {})
+    assert [rel["source_id"] for rel in paper_item["snapshot"]["related_sources"]] == ["user_rss_urlname_r1"]
+    assert paper_item["snapshot"]["related_sources"][0]["source_name"] == "subblog.example.test"
+    assert paper_item["snapshot"]["source_count"] == 2
+    # F2: #41 全文句子绝不出现在个人早报冻结引文里
+    assert paper_item["interest_evidence"][str(cond_id)]["quotes"] == []
+    assert paper_item["interest_evidence"][str(cond_id)]["redaction"] == "evidence_unavailable"
+    assert private_fulltext_sentence not in json.dumps(ready_res, ensure_ascii=False)
+    assert "secret-feed-path" not in json.dumps(ready_res, ensure_ascii=False)
+
+    # 4) F2: query_interest_matches 同样剥离 #41 论文全文引文
+    int_res = _tool_json(run(mcp.call_tool("query_interest_matches", {
+        "days": 7,
+        "subscription_token": feed_token,
+    })))
+    assert [it["id"] for it in int_res["items"]] == ["paper_41_restricted"]
+    ev_out = int_res["items"][0]["matched_interests"][0]["evidence"]
+    assert ev_out["quotes"] == []
+    assert ev_out["redaction"] == "evidence_unavailable"
+    assert private_fulltext_sentence not in json.dumps(int_res, ensure_ascii=False)
+
+    # 5) F8: 含凭证的平台配置源（无 owner、无 user_rss_ 前缀）不会触发 source_not_subscribed 泄露存在性
+    plat_cred_probe = _tool_list(run(mcp.call_tool("search_podcast_transcripts", {
+        "query": "agentic_verification_token_r1",
+        "source_id": "plat_cred_pod_r1",
+        "subscription_token": owned_dsub,
+    })))
+    assert plat_cred_probe == []
+
+    # 6) F3: 启用态下有 owner 的 dsub_ 可检索播客；停用该账号后同一 dsub_ 立即被拒且记入 rejected（先于未订阅提示）
+    ok_before = _tool_list(run(mcp.call_tool("search_podcast_transcripts", {
+        "query": "agentic_verification_token_r1",
+        "subscription_token": owned_dsub,
+    })))
+    assert [h["id"] for h in ok_before] == ["ep_owned_dsub_r1"]
+    from api import delivery_metering
+
+    assert delivery_metering.flush()
+    with Session(sink.engine) as session:
+        u = session.get(UserRecord, "user")
+        u.is_active = False
+        session.add(u)
+        session.commit()
+
+    denied_after = _tool_list(run(mcp.call_tool("search_podcast_transcripts", {
+        "query": "agentic_verification_token_r1",
+        "source_id": "pod_open_r1",
+        "subscription_token": owned_dsub,
+    })))
+    assert "error" in denied_after[0] and denied_after[0].get("error_code") != "source_not_subscribed"
+    assert delivery_metering.flush()
+    with Session(sink.engine) as session:
+        usage_row = session.exec(
+            __import__("sqlmodel").select(TokenDeliveryUsageRecord).where(
+                TokenDeliveryUsageRecord.username == "user",
+                TokenDeliveryUsageRecord.channel == "mcp:search_podcast_transcripts",
+            )
+        ).one()
+        # 活跃态调用了 2 次（plat_cred_probe + ok_before），停用后第 3 次调用仅增加 rejected、不增加 calls
+        assert (usage_row.calls, usage_row.rejected) == (2, 1)
+
+    # 7) F17: 历史日期的 today_brief Prompt 不混入滚动兴趣或今日 24h 热点
+    hist_prompt = run(mcp.get_prompt("today_brief", {"report_date": "2026-01-15"}))
+    hist_text = hist_prompt.messages[0].content.text
+    assert "2026-01-15" in hist_text
+    assert "publish_date_start='2026-01-15'" in hist_text
+    assert "get_hot_events" not in hist_text
+    assert "query_interest_matches(days=2" not in hist_text
+
+    # F11: 布尔冒充数值、超界 skip 均拒绝且零成功调用入账
+    with Session(sink.engine) as session:
+        u = session.get(UserRecord, "user")
+        u.is_active = True
+        session.add(u)
+        session.commit()
+    for tool_name, bad_args in (
+        ("query_interest_matches", {"days": True, "subscription_token": feed_token}),
+        ("query_interest_matches", {"min_score": True, "subscription_token": feed_token}),
+        ("search_podcast_transcripts", {"query": "test", "top_k": True, "subscription_token": feed_token}),
+        ("list_favorites", {"limit": True, "subscription_token": feed_token}),
+    ):
+        with pytest.raises(ToolError):
+            run(mcp.call_tool(tool_name, bad_args))
+
+    overflow_fav = _tool_json(run(mcp.call_tool("list_favorites", {
+        "skip": 1 << 63,
+        "subscription_token": feed_token,
+    })))
+    assert "error" in overflow_fav
+    assert delivery_metering.flush()
+    with Session(sink.engine) as session:
+        fav_usage = session.exec(
+            __import__("sqlmodel").select(TokenDeliveryUsageRecord).where(
+                TokenDeliveryUsageRecord.channel == "mcp:list_favorites"
+            )
+        ).all()
+        assert fav_usage == []
+
+
+def test_wave2_codex_r1_curated_digest_podcast_readonly_and_sql_limits(monkeypatch, tmp_path):
+    """Codex R1 F4 / F5 / F6 / F9 / F10 / F12 / F13 / F14 / F15 回归测试：
+    - F4: 公共日报在某成员来源出刊后被隐藏时，重渲染 Markdown 正文、items、extra_sources、included_article_ids、
+      content_recommendations 与收录计数；缺少结构化归属的旧版面安全省略正文；
+    - F5: 播客搜索在冷索引、热索引、过期索引三种状态下全程零写锁、零写操作（PRAGMA query_only=ON 且外部持写锁亦立即返回）；
+    - F6: 公开技能包 derive_public_base_url 采信 public_base_url / 可信反代端口并拦截畸形或白名单外 Host（400）；
+    - F9 + F12 + F15: 播客日期窗超过 500 集不漏召回；拒绝紧凑/反向日期串且兼容小写 t/z；排版连字符（U+2011）精确命中且多片段 0 字符重叠；
+    - F10 + F14: 低 SQLite 绑定变量上限（32）下百源查询不报错；兴趣近期排序按规范化 UTC 时刻降序并排除未来异常日期；
+    - F13: trending_picks 按 ISO 周次反查旧节点按日 ID 记录，9999-12-31 不溢出。"""
+    import datetime as dt
+    import hashlib
+    import io
+    import json
+    import sqlite3
+    import zipfile
+    from dataclasses import replace
+    from sqlalchemy import event
+    from config import RuntimeConfig
+    from models.db import (
+        ArticleAnalysisRecord,
+        ArticleRecord,
+        ArticleTagAssignmentRecord,
+        CmsTagRecord,
+        PodcastQaIndexRecord,
+        PodcastTextArtifactRecord,
+        PodcastTextPublicationRecord,
+        ReaderFavoriteRecord,
+        SourceConfigRecord,
+        UserInterestTagRecord,
+    )
+    from services import podcast_qa, source_visibility, trending_picks
+    from services.article_time import SHANGHAI
+    from mcp_server import build_mcp_app
+
+    app_module = __import__("api.app", fromlist=["app"])
+    db_file = tmp_path / "wave2_r1_pod_digest.db"
+    sink = DatabaseStorage(db_url=f"sqlite:///{db_file}")
+    monkeypatch.setattr(app_module, "db_sink", sink)
+    set_test_auth_accounts(monkeypatch, app_module)
+
+    now_sh = dt.datetime.now(SHANGHAI)
+    today = now_sh.date().isoformat()
+    yesterday = (now_sh.date() - dt.timedelta(days=1)).isoformat()
+    two_days_ago = (now_sh.date() - dt.timedelta(days=2)).isoformat()
+    legacy_day = (now_sh.date() - dt.timedelta(days=14)).isoformat()
+    legacy_week_id, _, _ = trending_picks.week_bounds_of(legacy_day)
+    now_iso = now_sh.isoformat()
+
+    with TestClient(app_module.app) as client:
+        login_test_user(client)
+        feed_token = client.post("/api/reader/feed-token/rotate").json()["token"]
+        login_test_admin(client)
+        admin_token = client.post("/api/reader/feed-token/rotate").json()["token"]
+
+    with Session(sink.engine) as session:
+        # F4: 公共日报包含可见源条目（并入了隐藏源 extra_sources）、隐藏源独立条目、隐藏源附录条目、隐藏源深读推荐，外加一期无 items 归属的旧日报
+        for sid, name in (("pub_vis_b", "Visible News"), ("pub_hid_b", "Hidden News")):
+            session.add(SourceConfigRecord(
+                source_id=sid,
+                name=name,
+                source_type="rss",
+                url=f"https://{sid}.example.test/rss.xml",
+                fetcher_id="generic_rss",
+                is_active=True,
+                created_at=now_iso,
+                updated_at=now_iso,
+            ))
+        for aid, sid, title, url in (
+            ("b_vis_main", "pub_vis_b", "Visible Headline", "https://vis.example.test/main"),
+            ("b_hid_merged", "pub_hid_b", "Hidden Merged Story", "https://hid.example.test/merged"),
+            ("b_hid_item", "pub_hid_b", "Hidden Standalone Story", "https://hid.example.test/standalone"),
+            ("b_vis_app", "pub_vis_b", "Visible Appendix", "https://vis.example.test/appendix"),
+            ("b_hid_app", "pub_hid_b", "Hidden Appendix", "https://hid.example.test/appendix"),
+            ("b_vis_rec", "pub_vis_b", "Visible Deep Read", "https://vis.example.test/rec"),
+            ("b_hid_rec", "pub_hid_b", "Hidden Deep Read", "https://hid.example.test/rec"),
+        ):
+            session.add(ArticleRecord(
+                id=aid,
+                title=title,
+                source_id=sid,
+                content_type="rss_article",
+                source_url=url,
+                publish_date=today,
+                fetched_date=now_iso,
+                has_content=True,
+                content=f"{title} body",
+                extensions_json="{}",
+            ))
+        session.add(ArticleRecord(
+            id=f"daily_brief_{today}",
+            title=f"哆啦美 AI 资讯日报 · {today}",
+            source_id="dorami_daily_brief",
+            content_type="daily_brief",
+            source_url="",
+            publish_date=today,
+            fetched_date=now_iso,
+            has_content=True,
+            content="# 原始预渲染含 Hidden Standalone Story 与 https://hid.example.test/merged",
+            extensions_json=json.dumps({
+                "report_date": today,
+                "articles_count": 4,
+                "categories_count": 2,
+                "included_article_ids": ["b_vis_main", "b_hid_item", "b_vis_app", "b_hid_app"],
+                "items": [
+                    {
+                        "id": "b_vis_main",
+                        "source_id": "pub_vis_b",
+                        "title_cn": "可见头条报道",
+                        "source_url": "https://vis.example.test/main",
+                        "source": "Visible News",
+                        "publish_date": today,
+                        "content_type": "rss_article",
+                        "classification": "industry_news",
+                        "summary": ["可见核心事实"],
+                        "comment": "点评保留",
+                        "score": 8.9,
+                        "merged_ids": ["b_hid_merged"],
+                        "extra_sources": ["https://hid.example.test/merged"],
+                    },
+                    {
+                        "id": "b_hid_item",
+                        "source_id": "pub_hid_b",
+                        "title_cn": "必须被隐藏的正选报道",
+                        "source_url": "https://hid.example.test/standalone",
+                        "source": "Hidden News",
+                        "publish_date": today,
+                        "content_type": "rss_article",
+                        "classification": "research_paper",
+                        "summary": ["隐藏源机密摘要"],
+                        "score": 8.5,
+                    },
+                ],
+                "content_recommendations": [
+                    {
+                        "id": "b_vis_rec",
+                        "selection_lane": "read",
+                        "title": "Visible Deep Read",
+                        "source_id": "pub_vis_b",
+                        "source": "Visible News",
+                        "source_url": "https://vis.example.test/rec",
+                        "publish_date": today,
+                        "content_type": "rss_article",
+                        "content_kind": "tutorial",
+                        "content_value": 8.4,
+                        "summary": "可见深读摘要",
+                        "reason": "值得一读",
+                    },
+                    {
+                        "id": "b_hid_rec",
+                        "selection_lane": "read",
+                        "title": "Hidden Deep Read",
+                        "source_id": "pub_hid_b",
+                        "source": "Hidden News",
+                        "source_url": "https://hid.example.test/rec",
+                        "publish_date": today,
+                        "content_type": "rss_article",
+                        "content_kind": "tutorial",
+                        "content_value": 9.1,
+                        "summary": "隐藏深读摘要",
+                        "reason": "不可外发",
+                    },
+                ],
+            }, ensure_ascii=False),
+        ))
+        session.add(ArticleRecord(
+            id=f"daily_brief_{yesterday}",
+            title=f"早期无归属日报 · {yesterday}",
+            source_id="dorami_daily_brief",
+            content_type="daily_brief",
+            source_url="",
+            publish_date=yesterday,
+            fetched_date=now_iso,
+            has_content=True,
+            content="# 早期无归属的预渲染正文可能包含隐藏源",
+            extensions_json=json.dumps({"articles_count": 5}),
+        ))
+        source_visibility.set_source_hidden(session, "pub_hid_b", True)
+
+        # F13: 旧节点同步来的按日 ID GitHub 周选
+        session.add(ArticleRecord(
+            id=f"trending_picks_{legacy_day}",
+            title="旧节点按日 ID 周选",
+            source_id="dorami_trending_picks",
+            content_type="trending_picks",
+            source_url="",
+            publish_date=legacy_day,
+            fetched_date=now_iso,
+            has_content=True,
+            content="# 旧节点周选正文",
+            extensions_json=json.dumps({"picks_count": 5, "repo_count": 20}),
+        ))
+
+        # F14: 混合时区时间戳与未来异常日期的兴趣命中排序
+        tag_tz = CmsTagRecord(
+            code="topic.tz_order",
+            name_zh="时序测试",
+            name_en="TZ Order",
+            normalized_name="tz_order",
+            kind="topic",
+            status="active",
+            activation_mode="manual",
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+        session.add(tag_tz)
+        session.flush()
+        session.add(UserInterestTagRecord(
+            owner_username="user",
+            tag_id=tag_tz.id,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        # older_sh 字符串以 '23:' 开头（在同日字典序上大于 '16:'），但真实 UTC 时刻为 15:00Z，比 newer_utc (16:00Z) 早 1 小时！
+        base_day = (now_sh - dt.timedelta(days=1)).date().isoformat()
+        older_sh = f"{base_day}T23:00:00+08:00"
+        newer_utc = f"{base_day}T16:00:00Z"
+        future_anom = (now_sh + dt.timedelta(days=5)).isoformat()
+        for aid, pub_val in (
+            ("tz_older_offset", older_sh),
+            ("tz_newer_utc", newer_utc),
+            ("tz_future_anomaly", future_anom),
+        ):
+            session.add(ArticleRecord(
+                id=aid,
+                title=f"Article {aid}",
+                source_id="pub_vis_b",
+                content_type="rss_article",
+                source_url=f"https://example.test/{aid}",
+                publish_date=pub_val,
+                fetched_date=now_iso,
+                has_content=True,
+                content="Timezone test body",
+                extensions_json="{}",
+            ))
+            session.flush()
+            session.add(ArticleTagAssignmentRecord(
+                article_id=aid,
+                tag_id=tag_tz.id,
+                tag_kind="topic",
+                relevance=0.95,
+                is_primary=True,
+                assignment_source="llm",
+                created_at=now_iso,
+                updated_at=now_iso,
+            ))
+
+        # F5 + F9 + F12 + F15: 播客源 + 520 集日期窗内单集 + 窗外高频命中集 + 排版连字符 U+2011 与多处不重叠命中
+        session.add(SourceConfigRecord(
+            source_id="pod_scale_r1",
+            name="Scale Podcast R1",
+            source_type="podcast",
+            url="https://podscale.example.test/rss.xml",
+            fetcher_id="generic_podcast_rss",
+            is_active=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        # 80 集窗外（two_days_ago）带高频词，旨在填满无日期下推时的 LIMIT 窗口
+        for idx in range(80):
+            ep_id = f"pod_out_{idx:03d}"
+            txt = "window_520_probe " * 120
+            ch = hashlib.sha256(txt.encode("utf-8")).hexdigest()
+            session.add(ArticleRecord(
+                id=ep_id,
+                title=f"Out {idx}",
+                source_id="pod_scale_r1",
+                content_type="podcast_episode",
+                source_url=f"https://podscale.example.test/{ep_id}",
+                publish_date=f"{two_days_ago}T12:00:00Z",
+                fetched_date=now_iso,
+                has_content=True,
+                content="notes",
+                extensions_json="{}",
+            ))
+            session.add(PodcastTextArtifactRecord(
+                id=f"art_{ep_id}",
+                episode_id=ep_id,
+                authority_id="auth_s",
+                kind="publisher_transcript",
+                version=1,
+                language="en",
+                inline_text=txt,
+                content_hash=ch,
+                created_at=now_iso,
+            ))
+            session.add(PodcastTextPublicationRecord(
+                identity=f"{ep_id}:publisher_transcript",
+                episode_id=ep_id,
+                kind="publisher_transcript",
+                authority_id="auth_s",
+                artifact_id=f"art_{ep_id}",
+                status="published",
+                published_at=now_iso,
+                updated_at=now_iso,
+            ))
+
+        # 520 集日期窗内（yesterday）：前 519 集不含目标词，第 520 集含目标词 + 第 920 字之后的 U+2011 排版词 `cross‑modal` 及两处邻近命中
+        for idx in range(519):
+            ep_id = f"pod_in_{idx:03d}"
+            txt = f"Filler transcript episode {idx} without target phrase."
+            ch = hashlib.sha256(txt.encode("utf-8")).hexdigest()
+            session.add(ArticleRecord(
+                id=ep_id,
+                title=f"In {idx}",
+                source_id="pod_scale_r1",
+                content_type="podcast_episode",
+                source_url=f"https://podscale.example.test/{ep_id}",
+                publish_date=f"{yesterday}T08:00:00Z",
+                fetched_date=now_iso,
+                has_content=True,
+                content="notes",
+                extensions_json="{}",
+            ))
+            session.add(PodcastTextArtifactRecord(
+                id=f"art_{ep_id}",
+                episode_id=ep_id,
+                authority_id="auth_s",
+                kind="publisher_transcript",
+                version=1,
+                language="en",
+                inline_text=txt,
+                content_hash=ch,
+                created_at=now_iso,
+            ))
+            session.add(PodcastTextPublicationRecord(
+                identity=f"{ep_id}:publisher_transcript",
+                episode_id=ep_id,
+                kind="publisher_transcript",
+                authority_id="auth_s",
+                artifact_id=f"art_{ep_id}",
+                status="published",
+                published_at=now_iso,
+                updated_at=now_iso,
+            ))
+
+        # 第 520 集：前 930 字为无关键词填充，第 930 字起出现 U+2011 `cross\u2011modal` 与 `window_520_probe`，后续再出现两处命中
+        prefix_930 = ("Introductory spoken monologue without keywords. " * 22)[:930]
+        mid_pad = (" Detailed architecture reasoning context." * 22)[:850]
+        target_txt = (
+            f"{prefix_930}First hit on cross\u2011modal alignment and window_520_probe here."
+            f"{mid_pad}Second hit on cross\u2011modal scaling."
+            f"{mid_pad}Third hit on cross\u2011modal evaluation."
+        )
+        target_ch = hashlib.sha256(target_txt.encode("utf-8")).hexdigest()
+        session.add(ArticleRecord(
+            id="pod_in_target_520",
+            title="Target Episode 520",
+            source_id="pod_scale_r1",
+            content_type="podcast_episode",
+            source_url="https://podscale.example.test/target520",
+            publish_date=f"{yesterday}t15:00:00z",
+            fetched_date=now_iso,
+            has_content=True,
+            content="notes",
+            extensions_json="{}",
+        ))
+        session.add(PodcastTextArtifactRecord(
+            id="art_pod_in_target_520",
+            episode_id="pod_in_target_520",
+            authority_id="auth_s",
+            kind="publisher_transcript",
+            version=1,
+            language="en",
+            inline_text=target_txt,
+            content_hash=target_ch,
+            created_at=now_iso,
+        ))
+        session.add(PodcastTextPublicationRecord(
+            identity="pod_in_target_520:publisher_transcript",
+            episode_id="pod_in_target_520",
+            kind="publisher_transcript",
+            authority_id="auth_s",
+            artifact_id="art_pod_in_target_520",
+            status="published",
+            published_at=now_iso,
+            updated_at=now_iso,
+        ))
+
+        # F10: 额外播种 120 个配置源与收藏，以测试 SQLITE_LIMIT_VARIABLE_NUMBER = 32
+        for s_idx in range(120):
+            sid = f"bulk_cfg_src_{s_idx:03d}"
+            session.add(SourceConfigRecord(
+                source_id=sid,
+                name=f"Bulk Source {s_idx}",
+                source_type="rss",
+                url=f"https://bulk{s_idx}.example.test/rss.xml",
+                fetcher_id="generic_rss",
+                is_active=True,
+                created_at=now_iso,
+                updated_at=now_iso,
+            ))
+            if s_idx < 40:
+                aid = f"bulk_art_{s_idx:03d}"
+                session.add(ArticleRecord(
+                    id=aid,
+                    title=f"Bulk Art {s_idx}",
+                    source_id=sid,
+                    content_type="rss_article",
+                    source_url=f"https://bulk{s_idx}.example.test/1",
+                    publish_date=today,
+                    fetched_date=now_iso,
+                    has_content=True,
+                    content="bulk content",
+                    extensions_json="{}",
+                ))
+                session.flush()
+                session.add(ReaderFavoriteRecord(
+                    owner_username="user",
+                    article_id=aid,
+                    created_at=f"{today}T09:{s_idx:02d}:00",
+                ))
+        session.commit()
+
+    mcp = build_mcp_app(
+        sink,
+        subscription_resolver=app_module.resolve_subscription_sources_by_token,
+        subscribed_resolver=app_module.resolve_explicit_subscribed_sources_by_token,
+        usage_identity=app_module.resolve_mcp_identity,
+        usage_recorder=app_module.record_mcp_usage,
+    )
+
+    # 1) F4: 公共日报隐藏成员来源复核重渲染 + 无归属旧版面安全省略
+    curated_today = _tool_json(run(mcp.call_tool("get_curated_digest", {
+        "flow": "daily_brief",
+        "edition_key": today,
+        "subscription_token": feed_token,
+    })))
+    assert curated_today["status"] == "success"
+    ed_today = curated_today["edition"]
+    assert ed_today["summary"] == "收录 2 条"
+    assert ed_today["extensions"]["articles_count"] == 2
+    assert ed_today["extensions"]["included_article_ids"] == ["b_vis_main", "b_vis_app"]
+    assert [it["id"] for it in ed_today["extensions"]["items"]] == ["b_vis_main"]
+    assert ed_today["extensions"]["items"][0]["merged_ids"] == []
+    assert ed_today["extensions"]["items"][0]["extra_sources"] == []
+    assert [r["id"] for r in ed_today["extensions"]["content_recommendations"]] == ["b_vis_rec"]
+    serialized_today_str = json.dumps(curated_today, ensure_ascii=False)
+    for forbidden in ("pub_hid_b", "必须被隐藏的正选报道", "hid.example.test", "Hidden Deep Read", "Hidden Appendix"):
+        assert forbidden not in serialized_today_str
+
+    curated_legacy = _tool_json(run(mcp.call_tool("get_curated_digest", {
+        "flow": "daily_brief",
+        "edition_key": yesterday,
+        "subscription_token": feed_token,
+    })))
+    assert curated_legacy["status"] == "success"
+    assert curated_legacy["edition"]["content"] == ""
+    assert curated_legacy["edition"]["extensions"]["omitted_unattributed_legacy"] is True
+
+    # 2) F13: trending_picks 按 ISO 周次找到旧节点按日 ID 记录，9999-12-31 不溢出
+    tp_legacy = _tool_json(run(mcp.call_tool("get_curated_digest", {
+        "flow": "trending_picks",
+        "edition_key": legacy_week_id,
+        "subscription_token": feed_token,
+    })))
+    assert tp_legacy["status"] == "success"
+    assert tp_legacy["edition"]["id"] == f"trending_picks_{legacy_day}"
+
+    tp_max_date = _tool_json(run(mcp.call_tool("get_curated_digest", {
+        "flow": "trending_picks",
+        "edition_key": "9999-12-31",
+        "subscription_token": feed_token,
+    })))
+    assert tp_max_date["status"] == "not_found"
+
+    # 3) F14: query_interest_matches 按规范化 UTC 时刻排序（tz_newer_utc 排在 tz_older_offset 之前，且排除未来异常日期）
+    tz_res = _tool_json(run(mcp.call_tool("query_interest_matches", {
+        "tag_codes": ["topic.tz_order"],
+        "sort_by": "recent",
+        "limit": 10,
+        "subscription_token": feed_token,
+    })))
+    assert [it["id"] for it in tz_res["items"]] == ["tz_newer_utc", "tz_older_offset"]
+    tz_top1 = _tool_json(run(mcp.call_tool("query_interest_matches", {
+        "tag_codes": ["topic.tz_order"],
+        "sort_by": "recent",
+        "limit": 1,
+        "subscription_token": feed_token,
+    })))
+    assert [it["id"] for it in tz_top1["items"]] == ["tz_newer_utc"]
+
+    # 4) F12: 播客日期参数拒绝紧凑串与反向区间
+    for bad_dates in (
+        {"publish_date_gte": "20261210"},
+        {"publish_date_lte": "not-a-date"},
+        {"publish_date_gte": today, "publish_date_lte": yesterday},
+    ):
+        bad_pod = _tool_list(run(mcp.call_tool("search_podcast_transcripts", {
+            "query": "cross-modal",
+            "subscription_token": admin_token,
+            **bad_dates,
+        })))
+        assert "error" in bad_pod[0]
+
+    # 5) F5 + F9 + F12 + F15: 在 PRAGMA query_only=ON + 外部 BEGIN IMMEDIATE 写锁下，测试冷索引、热索引、过期索引三种状态
+    def _assert_podcast_hit_with_write_lock_and_query_only(expected_phrase: str):
+        query_only_sink = DatabaseStorage(db_url=f"sqlite:///{db_file}")
+
+        @event.listens_for(query_only_sink.engine, "connect")
+        def _set_query_only(dbapi_conn, _rec):
+            dbapi_conn.execute("PRAGMA query_only = ON")
+
+        ro_mcp = build_mcp_app(
+            query_only_sink,
+            subscription_resolver=app_module.resolve_subscription_sources_by_token,
+        )
+        blocker = sqlite3.connect(db_file, timeout=0.2, isolation_level=None)
+        blocker.execute("BEGIN IMMEDIATE")
+        try:
+            hits = _tool_list(run(ro_mcp.call_tool("search_podcast_transcripts", {
+                "query": expected_phrase,
+                "publish_date_gte": f"{yesterday}t00:00:00z",
+                "publish_date_lte": f"{yesterday}t23:59:59z",
+                "subscription_token": admin_token,
+            })))
+        finally:
+            blocker.execute("ROLLBACK")
+            blocker.close()
+        return hits
+
+    # (a) 冷索引态：库中尚无任何 PodcastQaIndexRecord，纯内存只读命中 >500 集窗口内的第 520 集，且 U+2011 命中词必在片段内、多片段 0 字符重叠
+    with Session(sink.engine) as session:
+        assert session.exec(__import__("sqlmodel").select(PodcastQaIndexRecord)).all() == []
+    cold_hits = _assert_podcast_hit_with_write_lock_and_query_only("cross-modal")
+    assert [h["id"] for h in cold_hits] == ["pod_in_target_520"]
+    with Session(sink.engine) as session:
+        assert session.exec(__import__("sqlmodel").select(PodcastQaIndexRecord)).all() == []
+    cold_snips = cold_hits[0]["snippets"]
+    assert len(cold_snips) == 3
+    for s in cold_snips:
+        assert "cross\u2011modal" in s["text"]
+        assert len(s["text"]) <= 800
+    for i in range(len(cold_snips)):
+        for j in range(i + 1, len(cold_snips)):
+            assert min(cold_snips[i]["range_end"], cold_snips[j]["range_end"]) <= max(
+                cold_snips[i]["range_start"], cold_snips[j]["range_start"]
+            )
+
+    # (b) 热索引态：后台建好索引后，>500 集日期窗口下推到 SQL LIMIT 前，不被 80 集窗外高频集挤占，且同样零写锁
+    podcast_qa._ensure_indexes(sink.engine, source_ids=["pod_scale_r1"])
+    hot_hits = _assert_podcast_hit_with_write_lock_and_query_only("window_520_probe")
+    assert [h["id"] for h in hot_hits] == ["pod_in_target_520"]
+
+    # (c) 过期索引态：发布不可变新版本制品 v2 且写入过期的 PodcastQaIndexRecord（projection_version=0），仍零写锁纯只读命中新词
+    with Session(sink.engine) as session:
+        new_txt = target_txt + "\nFreshly republished stale_index_marker_v2 sentence."
+        new_hash = hashlib.sha256(new_txt.encode("utf-8")).hexdigest()
+        session.add(PodcastTextArtifactRecord(
+            id="art_pod_in_target_520_v2",
+            episode_id="pod_in_target_520",
+            authority_id="auth_s",
+            kind="publisher_transcript",
+            version=2,
+            language="en",
+            inline_text=new_txt,
+            content_hash=new_hash,
+            created_at=now_iso,
+        ))
+        session.flush()
+        pub_row = session.get(PodcastTextPublicationRecord, "pod_in_target_520:publisher_transcript")
+        pub_row.artifact_id = "art_pod_in_target_520_v2"
+        pub_row.updated_at = now_iso
+        session.add(pub_row)
+        session.add(PodcastQaIndexRecord(
+            artifact_id="art_pod_in_target_520_v2",
+            episode_id="pod_in_target_520",
+            content_hash="0" * 64,
+            projection_version=0,
+            valid=True,
+        ))
+        session.commit()
+    stale_hits = _assert_podcast_hit_with_write_lock_and_query_only("stale_index_marker_v2")
+    assert [h["id"] for h in stale_hits] == ["pod_in_target_520"]
+    assert any("stale_index_marker_v2" in s["text"] for s in stale_hits[0]["snippets"])
+
+    # 6) F10: 将 SQLite 连接的 SQLITE_LIMIT_VARIABLE_NUMBER 压低至 32，验证三大入口不触发 too many SQL variables
+    low_var_sink = DatabaseStorage(db_url=f"sqlite:///{db_file}")
+
+    @event.listens_for(low_var_sink.engine, "connect")
+    def _set_low_var_limit(dbapi_conn, _rec):
+        if hasattr(dbapi_conn, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_VARIABLE_NUMBER"):
+            dbapi_conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 32)
+
+    low_mcp = build_mcp_app(
+        low_var_sink,
+        subscription_resolver=app_module.resolve_subscription_sources_by_token,
+    )
+    fav_low = _tool_json(run(low_mcp.call_tool("list_favorites", {
+        "shape": "article",
+        "limit": 10,
+        "subscription_token": feed_token,
+    })))
+    assert fav_low["status"] == "success" and fav_low["total"] == 40
+    int_low = _tool_json(run(low_mcp.call_tool("query_interest_matches", {
+        "days": 7,
+        "subscription_token": feed_token,
+    })))
+    assert int_low["status"] == "success" and int_low["count"] == 2
+    pod_low = _tool_list(run(low_mcp.call_tool("search_podcast_transcripts", {
+        "query": "cross-modal",
+        "subscription_token": admin_token,
+    })))
+    assert [h["id"] for h in pod_low] == ["pod_in_target_520"]
+
+    # 7) F6: 公开技能包 derive_public_base_url 安全校验（权威配置覆盖、可信反代非默认端口、拦截非法或非白名单 Host）
+    monkeypatch.setattr(app_module, "settings", replace(app_module.settings, runtime=RuntimeConfig(role="all")))
+    monkeypatch.setenv("DORAMI_PUBLIC_BASE_URL", "https://canonical.dorami.example:8443")
+    with TestClient(app_module.app) as client:
+        r_cfg = client.get("/api/public/skill/daily-brief", headers={"Host": "untrusted-alias.invalid"})
+        assert r_cfg.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(r_cfg.content)) as zf:
+            md_cfg = zf.read("dorami-daily-brief/SKILL.md").decode("utf-8")
+        assert "https://canonical.dorami.example:8443" in md_cfg
+        assert "untrusted-alias.invalid" not in md_cfg
+
+    monkeypatch.delenv("DORAMI_PUBLIC_BASE_URL", raising=False)
+    monkeypatch.setenv("DORAMI_ALLOWED_HOSTS", "reader.dorami.example")
+    with TestClient(app_module.app) as client:
+        assert client.get("/api/public/skill/daily-brief", headers={"Host": "evil.attacker.example"}).status_code == 400
+        assert client.get("/api/public/skill/daily-brief", headers={"Host": "reader.dorami.example/inject"}).status_code == 400
+        r_allow = client.get("/api/public/skill/daily-brief", headers={"Host": "reader.dorami.example:9443"})
+        # 端口未在白名单显式列出时，同域名不同端口应通过或按主机名匹配
+        assert r_allow.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(r_allow.content)) as zf:
+            md_allow = zf.read("dorami-daily-brief/SKILL.md").decode("utf-8")
+        assert "http://reader.dorami.example:9443" in md_allow
+    monkeypatch.delenv("DORAMI_ALLOWED_HOSTS", raising=False)

@@ -168,15 +168,32 @@ def friendly_source_names(source_ids, session=None) -> Dict[str, str]:
 def _config_source_names(source_ids, session=None) -> Dict[str, str]:
     """一次查询取一批配置源的展示名;任何失败静默返回空映射(取名绝不阻断主流程)。"""
     try:
+        import json
+
+        from sqlalchemy import bindparam, func, literal_column
         from sqlmodel import Session, select
 
         from models.db import SourceConfigRecord
 
-        stmt = select(SourceConfigRecord.source_id, SourceConfigRecord.name).where(
-            SourceConfigRecord.source_id.in_(list(source_ids))
-        )
+        unique_ids = list(dict.fromkeys(str(s) for s in source_ids if s))
+        if not unique_ids:
+            return {}
+
+        def _query(active_session: Session):
+            if active_session.connection().dialect.name == "sqlite":
+                param = bindparam("cfg_src_names_json", json.dumps(unique_ids, ensure_ascii=False))
+                subq = select(literal_column("value")).select_from(func.json_each(param))
+                stmt = select(SourceConfigRecord.source_id, SourceConfigRecord.name).where(
+                    SourceConfigRecord.source_id.in_(subq)
+                )
+            else:
+                stmt = select(SourceConfigRecord.source_id, SourceConfigRecord.name).where(
+                    SourceConfigRecord.source_id.in_(unique_ids)
+                )
+            return active_session.exec(stmt).all()
+
         if session is not None:
-            rows = session.exec(stmt).all()
+            rows = _query(session)
         else:
             from api import deps
 
@@ -184,7 +201,7 @@ def _config_source_names(source_ids, session=None) -> Dict[str, str]:
             if sink is None:
                 return {}
             with Session(sink.engine) as own:
-                rows = own.exec(stmt).all()
+                rows = _query(own)
         return {str(sid): str(name) for sid, name in rows if name}
     except Exception:  # noqa: BLE001 - 同上
         return {}
