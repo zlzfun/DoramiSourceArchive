@@ -1,28 +1,30 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { Check, ChevronRight, Copy } from 'lucide-react';
 import { fetchMcpStatus, toggleMcp } from '../../api';
-import { MCP_URL } from '../../config';
+import { API_BASE_URL } from '../../config';
 import { copyText } from '../../utils/clipboard';
 import { runAction } from '../../utils/runAction';
 import {
   MCP_CLIENT_FORMATS,
   MCP_PROMPTS,
+  MCP_TOKEN_PLACEHOLDER,
   MCP_TOOLS,
   MCP_TOOL_GROUPS,
-  buildMcpClientConfig,
+  buildMcpClientBundle,
   formatMcpParams,
   mcpToolScopeLabel,
+  resolveMcpEndpointUrl,
 } from '../../utils/mcpTools';
 
 /** 复制小钮：图标随复制状态在 Copy / Check 间切换。 */
-function CopyBtn({ text, label, copiedKey, itemKey, onCopy, title }) {
+function CopyBtn({ text, label, copiedKey, itemKey, onCopy, title, disabled = false }) {
   return (
     <button
       type="button"
       className="copybtn"
       title={title || `复制${label}`}
       onClick={() => onCopy(text, itemKey, label)}
-      disabled={!text}
+      disabled={disabled || !text}
     >
       {copiedKey === itemKey ? <Check /> : <Copy />}
     </button>
@@ -46,18 +48,19 @@ function McpEntryRow({ entry }) {
 
 /**
  * MCP 接入（设置柜·接入集成组）：端点 + 桌面/编码 Agent 客户端配置 + 13 工具分组清单 + 4 快捷提示词。
- * canManage（管理台界面的 admin）时头部渲染启停 switch（switch 即状态，替代状态章）；
- * 若同次设置会话内刚在「聚合接口」签发了明文 dfeed_ 令牌，经 plainToken 自动带入配置代码块，实现一键复制直连。
+ * - canManage（管理台界面的 admin）控制启停开关；adminScope（账号真实角色）统一决定取数范围标签与范围说明；
+ * - 若会话内已签发明文令牌但用户在「聚合接口」点了隐藏（revealed=false），屏上仅渲染脱敏预览，点复制按钮仍复制完整可用配置；
+ * - 状态尚未确认前禁用配置复制，端点回退由 API_BASE_URL + 当前站点 origin 推导（绝不盲退到 127.0.0.1:8088）。
  */
 export default function McpAccessSection({
   showToast,
   canManage = false,
   adminScope = false,
-  plainToken = '',
+  sessionToken = null,
   onOpenFeed,
 }) {
   const [status, setStatus] = useState(null);
-  const [codeKind, setCodeKind] = useState('claude');
+  const [codeKind, setCodeKind] = useState('cli');
   const [stoppedConfigOpen, setStoppedConfigOpen] = useState(false);
   const [copiedKey, setCopiedKey] = useState('');
   const [toggling, setToggling] = useState(false);
@@ -100,9 +103,17 @@ export default function McpAccessSection({
     onSuccess: () => { setCopiedKey(key); setTimeout(() => setCopiedKey(''), 1600); },
   });
 
-  const mcpUrl = status?.url ?? MCP_URL;
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const endpointConfirmed = status !== null;
+  const mcpUrl = resolveMcpEndpointUrl(status?.url, API_BASE_URL, origin);
   const activeFormat = MCP_CLIENT_FORMATS.find((item) => item.key === codeKind) || MCP_CLIENT_FORMATS[0];
-  const codeText = buildMcpClientConfig(activeFormat.key, mcpUrl, plainToken);
+
+  const livePlainToken = sessionToken?.token || '';
+  const screenToken = livePlainToken
+    ? (sessionToken?.revealed ? livePlainToken : (sessionToken?.tokenPreview || MCP_TOKEN_PLACEHOLDER))
+    : '';
+  const displayBundle = buildMcpClientBundle(activeFormat.key, mcpUrl, screenToken);
+  const copyBundle = buildMcpClientBundle(activeFormat.key, mcpUrl, livePlainToken);
 
   const enabled = status?.enabled ?? false;
   const mcpStamp = status === null
@@ -111,7 +122,7 @@ export default function McpAccessSection({
       ? { cls: 'stamp-ok', label: '运行中' }
       : { cls: 'stamp-bad', label: '已停止' };
   const showConfig = enabled || stoppedConfigOpen;
-  const copyProps = { copiedKey, onCopy: handleCopy };
+  const copyProps = { copiedKey, onCopy: handleCopy, disabled: !endpointConfirmed };
 
   const configBlock = (
     <>
@@ -121,14 +132,25 @@ export default function McpAccessSection({
         <CopyBtn text={mcpUrl} label="MCP 端点" itemKey="mcp-endpoint" {...copyProps} />
       </div>
       <div className="codeblock">
-        {codeText}
+        {displayBundle.primaryText}
         <CopyBtn
-          text={codeText}
+          text={copyBundle.primaryText}
           label={activeFormat.copyLabel}
-          itemKey="mcp-code"
+          itemKey="mcp-code-primary"
           {...copyProps}
         />
       </div>
+      {displayBundle.secondaryText && (
+        <div className="codeblock">
+          {displayBundle.secondaryText}
+          <CopyBtn
+            text={copyBundle.secondaryText}
+            label={activeFormat.secondaryCopyLabel || '环境变量命令'}
+            itemKey="mcp-code-secondary"
+            {...copyProps}
+          />
+        </div>
+      )}
     </>
   );
 
@@ -151,16 +173,20 @@ export default function McpAccessSection({
         )}
         {showConfig && (
           <span className="mini-seg" style={{ marginLeft: 'auto' }} role="group" aria-label="配置格式">
-            {MCP_CLIENT_FORMATS.map((fmt) => (
-              <button
-                key={fmt.key}
-                type="button"
-                className={`mini-seg-btn ${activeFormat.key === fmt.key ? 'is-on' : ''}`}
-                onClick={() => setCodeKind(fmt.key)}
-              >
-                {fmt.label}
-              </button>
-            ))}
+            {MCP_CLIENT_FORMATS.map((fmt) => {
+              const isSelected = activeFormat.key === fmt.key;
+              return (
+                <button
+                  key={fmt.key}
+                  type="button"
+                  aria-pressed={isSelected}
+                  className={`mini-seg-btn ${isSelected ? 'is-on' : ''}`}
+                  onClick={() => setCodeKind(fmt.key)}
+                >
+                  {fmt.label}
+                </button>
+              );
+            })}
           </span>
         )}
       </div>
@@ -221,13 +247,13 @@ export default function McpAccessSection({
 
       <details className="scope-note">
         <summary>启停与取数范围</summary>
-        {canManage ? (
+        {adminScope ? (
           <p>
-            MCP 服务随后端进程启停，全部工具均为纯只读（已声明 <code className="font-mono">readOnlyHint</code>）。「个人偏好与早报」「全站热点与精选」要求 <code className="font-mono">dfeed_</code> 个人聚合令牌（<code className="font-mono">list_sources</code> 可直接列公开来源目录）；「订阅检索与播客」同时支持 <code className="font-mono">dfeed_</code> 与 <code className="font-mono">dsub_</code>，管理员的 <code className="font-mono">dfeed_</code> 令牌可检索全站公开内容。隐藏来源与带私有凭据的来源一律不对外返回。
+            MCP 服务随后端进程启停（全部工具均为纯只读，已声明 <code className="font-mono">readOnlyHint</code>）。「个人偏好与早报」「全站热点与精选」要求 <code className="font-mono">dfeed_</code> 个人聚合令牌（<code className="font-mono">list_sources</code> 可直接列公开来源目录），并自动剔除隐藏来源与带私有凭据的来源；「订阅检索与播客」同时支持 <code className="font-mono">dfeed_</code> 与 <code className="font-mono">dsub_</code>，管理员的 <code className="font-mono">dfeed_</code> 令牌检索全站公开内容（播客原稿同样排除带私有凭据的来源）。
           </p>
         ) : (
           <p>
-            MCP 服务由管理员统一开启，全部工具均为纯只读。「个人偏好与早报」与「全站热点与精选」使用你的 <code className="font-mono">dfeed_</code> 个人聚合令牌（<code className="font-mono">list_sources</code> 可直接列公开来源目录）；「订阅检索与播客」限定在你已订阅的来源范围内。
+            MCP 服务由管理员统一开启，全部工具均为纯只读。「个人偏好与早报」「全站热点与精选」与播客原稿检索使用你的 <code className="font-mono">dfeed_</code> 令牌，并自动排除隐藏来源与带私有凭据的来源（<code className="font-mono">list_sources</code> 可直接列公开来源目录）；文章浏览、搜索、单篇与上下文工具返回你本人已订阅的全部可见来源（含你本人订阅的自定来源，交出令牌前请留意其可读范围）。
           </p>
         )}
       </details>

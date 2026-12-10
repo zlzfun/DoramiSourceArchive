@@ -1,7 +1,14 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDownUp, BookOpenText, Info, KeyRound, Lock, MessageSquare, Package, Palette, Plug2, Rss, User, X } from 'lucide-react';
 import Modal from './Modal';
 import { markFeedbackSeen } from '../api';
+import {
+  applyIssuedSessionToken,
+  createEmptySessionTokenState,
+  reconcileSessionTokenWithServer,
+  resetSessionTokenState,
+  setSessionTokenRevealed,
+} from '../utils/mcpTools';
 import AccountSection from './settings/AccountSection';
 import AppearanceSection from './settings/AppearanceSection';
 import ReadingSection from './settings/ReadingSection';
@@ -81,18 +88,38 @@ export default function SettingsModal({ open, initialSection, onClose, theme, on
   );
 
   const [active, setActive] = useState('account');
-  // 本次设置柜打开期间刚签发/重置的明文 dfeed_ 令牌（关闭弹窗或切换账号即清空），方便紧接着切到「MCP 接入」直接复制带真令牌的配置。
-  const [sessionFeedToken, setSessionFeedToken] = useState('');
+  // 本次设置柜打开期间由父组件唯一持有的明文 dfeed_ 令牌会话态（带 epoch 与 username 校验，关闭弹窗、重开或换号即递增 epoch 并清空，杜绝在途请求迟到回写）。
+  const [sessionToken, setSessionToken] = useState(() => createEmptySessionTokenState(0, username));
+  const openRef = useRef(open);
+  const usernameRef = useRef(username);
+  useEffect(() => { openRef.current = open; }, [open]);
+  useEffect(() => { usernameRef.current = username; }, [username]);
 
-  // 打开时落到深链分区；关闭或换号时清空内存明文令牌。
+  // 打开时落到深链分区并刷新会话代次；关闭或切换账号时递增代次并清空明文。
   useEffect(() => {
     if (open) setActive(initialSection || 'account');
-    else setSessionFeedToken('');
   }, [open, initialSection]);
 
   useEffect(() => {
-    setSessionFeedToken('');
-  }, [username]);
+    setSessionToken((prev) => resetSessionTokenState(prev, username));
+  }, [open, username]);
+
+  const handleTokenIssued = useCallback((payload) => {
+    setSessionToken((prev) =>
+      applyIssuedSessionToken(prev, payload, {
+        isOpen: Boolean(openRef.current),
+        currentUsername: usernameRef.current,
+      }),
+    );
+  }, []);
+
+  const handleToggleTokenReveal = useCallback(() => {
+    setSessionToken((prev) => setSessionTokenRevealed(prev, !prev.revealed));
+  }, []);
+
+  const handleServerTokenStatus = useCallback((serverStatus) => {
+    setSessionToken((prev) => reconcileSessionTokenWithServer(prev, serverStatus));
+  }, []);
 
   // 打开反馈分区即视为已读:上报 mark-seen(fire-and-forget)+ 通知 App 清角标。
   useEffect(() => {
@@ -169,8 +196,11 @@ export default function SettingsModal({ open, initialSection, onClose, theme, on
               <FeedTokenSection
                 showToast={showToast}
                 adminScope={isAdmin}
-                sessionPlainToken={sessionFeedToken}
-                onPlainTokenChange={setSessionFeedToken}
+                username={username}
+                sessionToken={sessionToken}
+                onTokenIssued={handleTokenIssued}
+                onToggleReveal={handleToggleTokenReveal}
+                onServerTokenStatus={handleServerTokenStatus}
                 onOpenMcp={() => setActive('mcp')}
               />
             )}
@@ -179,7 +209,7 @@ export default function SettingsModal({ open, initialSection, onClose, theme, on
                 showToast={showToast}
                 canManage={adminConsole && collectorEnabled}
                 adminScope={isAdmin}
-                plainToken={sessionFeedToken}
+                sessionToken={sessionToken}
                 onOpenFeed={() => setActive('feed')}
               />
             )}

@@ -1,11 +1,11 @@
-// 设置 → MCP 接入 / Agent 技能包的清单对账守卫（issue #362 Wave 3）。
-// 直接解析 src/mcp_server.py、src/services/token_usage.py 与 src/api/skill_router.py 源码，锁住四件事：
-//   1. 13 个 MCP 工具与 4 个 MCP Prompt 同后端 MCP_TOOLS_MANIFEST / MCP_PROMPTS_MANIFEST 及
-//      build_mcp_app 里的 @mcp.tool / @mcp.prompt 注册一一对应，一条不多一条不少；
-//   2. 每个工具与 Prompt 的必填参数、可选参数及顺序与 Python 函数签名完全一致；
-//   3. 每个工具的鉴权解析器（dfeed_ 专属 vs dfeed_/dsub_ 订阅域 vs 可选令牌）与交付计量（mcp:<name> → GROUP_MCP）一一对上；
-//   4. 桌面/编码 Agent 配置生成（Claude CLI / Claude & Cursor JSON / Codex TOML / OpenCode JSON / URL）、
-//      同次设置会话明文令牌自动带入、Shell 单引号转义与公开技能包端点全部自洽，且读者面文案零架构词泄漏。
+// 设置 → MCP 接入 / Agent 技能包的清单与安全状态机对账守卫（issue #362 Wave 3）。
+// 直接解析 src/mcp_server.py、src/services/token_usage.py、src/api/skill_router.py 与 src/api/app.py 源码，锁住六件事：
+//   1. 13 个 MCP 工具与 4 个 MCP Prompt 同后端 Manifest 及装饰器注册一一对应；
+//   2. 每个工具与 Prompt 的必填/可选参数及顺序、_READONLY_ANNOTATIONS 四项只读布尔真值与后端完全一致；
+//   3. 每个工具唯一调用对应的鉴权解析器，且成功（True）与拒绝（False）两条计量路径均上报 mcp:<tool_name> → GROUP_MCP("mcp")；
+//   4. 公开技能包路由必须为匿名可达的 HTTP GET，按钮与 mktemp 安装命令共用 API_BASE_URL 解析（兼容同源与跨源部署）；
+//   5. 设置弹窗明文令牌状态机防迟到回写、防换号串号、跨页保持显示/隐藏态、状态读取失败禁无确认轮换、他处轮换自动失效；
+//   6. 项目级 .mcp.json 恒用 ${DORAMI_TOKEN} 防入库泄密，Codex 主框纯 TOML 不落明文注释，读者面组件与折叠说明零架构禁词。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -20,11 +20,21 @@ import {
   MCP_TOOL_GROUPS,
   PUBLIC_SKILL_PATH,
   SKILL_TARGETS,
+  applyIssuedSessionToken,
+  buildExportTokenCommand,
+  buildMcpClientBundle,
   buildMcpClientConfig,
   buildSkillDownloadUrl,
   buildSkillInstallCommand,
+  createEmptySessionTokenState,
   formatMcpParams,
   mcpToolScopeLabel,
+  reconcileSessionTokenWithServer,
+  resetSessionTokenState,
+  resolveApiRoot,
+  resolveMcpEndpointUrl,
+  sanitizeMcpUrl,
+  setSessionTokenRevealed,
   shellSingleQuote,
 } from '../src/utils/mcpTools.js';
 import { DELIVERY_GROUPS, channelLabel } from '../src/utils/deliveryChannels.js';
@@ -81,6 +91,18 @@ function splitTopLevel(body) {
     .filter(Boolean);
 }
 
+function parseKeywordDict(body) {
+  const out = {};
+  for (const piece of splitTopLevel(body)) {
+    const eq = topLevelIndexes(piece, '=')[0];
+    if (eq === undefined) continue;
+    const key = piece.slice(0, eq).trim();
+    const val = piece.slice(eq + 1).trim();
+    if (/^\w+$/.test(key)) out[key] = val;
+  }
+  return out;
+}
+
 function parseManifestNames(code, varName) {
   const decl = new RegExp(`^${varName}(?:\\s*:[^=]+)?\\s*=\\s*\\[`, 'm').exec(code);
   assert.ok(decl, `mcp_server.py: 未找到 ${varName}。${UPDATE}`);
@@ -112,6 +134,13 @@ export function parseBackendMcp(rawPython) {
   const manifestTools = parseManifestNames(code, 'MCP_TOOLS_MANIFEST');
   const manifestPrompts = parseManifestNames(code, 'MCP_PROMPTS_MANIFEST');
 
+  // 解析 _READONLY_ANNOTATIONS = ToolAnnotations(...) 的真实关键字参数真值
+  const annDecl = /^_READONLY_ANNOTATIONS\s*=\s*ToolAnnotations\(/m.exec(code);
+  assert.ok(annDecl, `mcp_server.py: 未找到 _READONLY_ANNOTATIONS 定义。${UPDATE}`);
+  const annArgs = parseKeywordDict(
+    parenBody(code, annDecl.index + annDecl[0].length - 1, '_READONLY_ANNOTATIONS').content,
+  );
+
   const factoryIdx = code.search(/^def build_mcp_app\(/m);
   assert.ok(factoryIdx !== -1, `mcp_server.py: 未找到 build_mcp_app。${UPDATE}`);
   const factoryCode = code.slice(factoryIdx);
@@ -133,27 +162,44 @@ export function parseBackendMcp(rawPython) {
     const sig = parenBody(factoryCode, sigOpen, fnName);
     const { requiredParams, optionalParams } = parseSignatureParams(sig.content, fnName);
 
-    // 截取本注册函数体（到下一个 4 空格缩进的 @mcp. 或 return mcp 为止）
     const restAfterSig = factoryCode.slice(sig.close + 1);
     const bodyEnd = restAfterSig.search(/\n {4}(?:@mcp\.|return mcp\b)/);
     const fnBody = restAfterSig.slice(0, bodyEnd === -1 ? undefined : bodyEnd);
 
     if (kind === 'tool') {
       const explicitName = /\bname\s*=\s*"([^"]+)"/.exec(decArgs.content)?.[1] || fnName;
-      let auth = 'unknown';
-      if (fnBody.includes('_resolve_feed_identity(')) auth = 'feed_token';
-      else if (fnBody.includes('_resolve_subscription_scope(')) auth = 'subscription_token';
-      else if (fnBody.includes('_resolve_actual_subscriptions(')) auth = 'optional_token';
+      const resolvers = [];
+      if (fnBody.includes('_resolve_feed_identity(')) resolvers.push('feed_token');
+      if (fnBody.includes('_resolve_subscription_scope(')) resolvers.push('subscription_token');
+      if (fnBody.includes('_resolve_actual_subscriptions(')) resolvers.push('optional_token');
 
-      const meteredNames = [...fnBody.matchAll(/_record_usage\([^,]+,\s*[^,]+,\s*"([^"]+)"/g)].map((hit) => hit[1]);
+      const usageCalls = [];
+      for (const hit of fnBody.matchAll(/_record_usage\(/g)) {
+        const callArgs = splitTopLevel(
+          parenBody(fnBody, hit.index + hit[0].length - 1, `${explicitName}._record_usage`).content,
+        );
+        assert.equal(callArgs.length, 5, `${explicitName}: _record_usage 实参数量异常`);
+        const toolLit = /^"([^"]+)"$/.exec(callArgs[2])?.[1] || null;
+        const okLit = callArgs[4];
+        usageCalls.push({ toolName: toolLit, okExpr: okLit });
+      }
+
+      const usesSharedReadonly =
+        parseKeywordDict(decArgs.content).annotations === '_READONLY_ANNOTATIONS' &&
+        annArgs.readOnlyHint === 'True' &&
+        annArgs.destructiveHint === 'False' &&
+        annArgs.idempotentHint === 'True' &&
+        annArgs.openWorldHint === 'False';
+
       tools.push({
         name: explicitName,
         isAsync,
-        hasReadOnlyAnnotations: decArgs.content.includes('annotations=_READONLY_ANNOTATIONS'),
+        isStrictlyReadOnly: usesSharedReadonly,
         requiredParams,
         optionalParams,
-        auth,
-        meteredNames: [...new Set(meteredNames)],
+        resolvers,
+        auth: resolvers.length === 1 ? resolvers[0] : `ambiguous(${resolvers.join(',')})`,
+        usageCalls,
       });
     } else {
       const promptName = /\bname\s*=\s*"([^"]+)"/.exec(decArgs.content)?.[1] || fnName;
@@ -165,38 +211,65 @@ export function parseBackendMcp(rawPython) {
     }
   }
 
-  return { manifestTools, manifestPrompts, tools, prompts };
+  return { manifestTools, manifestPrompts, annArgs, tools, prompts };
 }
 
-const backend = parseBackendMcp(read('src/mcp_server.py'));
+export function parseTokenUsageMcpGroup(rawUsagePython) {
+  const code = pyCode(rawUsagePython);
+  const consts = new Map(
+    [...code.matchAll(/^([A-Z_]+)\s*=\s*"([^"]+)"\s*$/gm)].map((m) => [m[1], m[2]]),
+  );
+  const prefix = consts.get('MCP_PREFIX');
+  const cgStart = code.search(/^def channel_group\(/m);
+  assert.ok(cgStart !== -1, `token_usage.py: 未找到 channel_group。${UPDATE}`);
+  const cgRest = code.slice(cgStart + 1);
+  const cgEnd = cgRest.search(/\n(?:def |class |@)/);
+  const cgBody = cgRest.slice(0, cgEnd === -1 ? undefined : cgEnd);
+  const branch = /if\s+\w+\.startswith\(MCP_PREFIX\):\s*\n\s*return\s+(\w+)/.exec(cgBody);
+  assert.ok(branch, `token_usage.channel_group: 未找到 startswith(MCP_PREFIX) 分支。${UPDATE}`);
+  const groupConst = branch[1];
+  const groupValue = consts.get(groupConst) ?? null;
+  return { prefix, groupConst, groupValue };
+}
 
-test('解析器反向自检：增删工具、改参数名或必填属性均能被立即捕获', () => {
-  const sample = [
-    'MCP_TOOLS_MANIFEST: list[dict[str, str]] = [{"name": "alpha", "description": "d"}]',
-    'MCP_PROMPTS_MANIFEST: list[dict[str, str]] = [{"name": "p1", "description": "d"}]',
-    'def build_mcp_app(db_sink):',
-    '    @mcp.tool(annotations=_READONLY_ANNOTATIONS)',
-    '    async def alpha(x: int, y: Optional[str] = None) -> dict:',
-    '        """doc with @mcp.tool( fake )"""',
-    '        ok, tok, ident = _resolve_feed_identity(y)',
-    '        _record_usage(tok, ident, "alpha", 1, True)',
-    '        return {}',
-    '    @mcp.prompt(name="p1")',
-    '    def p1(topic: str, days: int = 7) -> str:',
-    '        return topic',
-    '    return mcp',
-  ].join('\n');
-  const parsed = parseBackendMcp(sample);
-  assert.deepEqual(parsed.manifestTools, ['alpha']);
-  assert.deepEqual(parsed.tools[0].requiredParams, ['x']);
-  assert.deepEqual(parsed.tools[0].optionalParams, ['y']);
-  assert.equal(parsed.tools[0].auth, 'feed_token');
-  assert.deepEqual(parsed.prompts[0].requiredParams, ['topic']);
-  assert.deepEqual(parsed.prompts[0].optionalParams, ['days']);
+export function parsePublicSkillRoute(rawSkillPython) {
+  const code = pyCode(rawSkillPython);
+  const routes = [];
+  for (const m of code.matchAll(/^@router\.(get|post|put|delete|patch|api_route)\(\s*"([^"]+)"/gm)) {
+    routes.push({ method: m[1].toUpperCase(), path: m[2] });
+  }
+  return routes;
+}
 
-  // 反向突变：若参数从必填改为可选，requiredParams 立即变化，与原契约不等
-  const mutated = parseBackendMcp(sample.replace('x: int', 'x: int = 1'));
-  assert.notDeepEqual(mutated.tools[0].requiredParams, parsed.tools[0].requiredParams);
+const rawMcpPy = read('src/mcp_server.py');
+const rawUsagePy = read('src/services/token_usage.py');
+const rawSkillPy = read('src/api/skill_router.py');
+const backend = parseBackendMcp(rawMcpPy);
+
+test('解析器反向突变自检：readOnlyHint 改假、mcp 归组改文章、公开技能下载改 POST、改参数必填均立即失败', () => {
+  // 1) readOnlyHint=True -> False 必须使 isStrictlyReadOnly 变 false
+  const mutatedReadOnly = parseBackendMcp(rawMcpPy.replace('readOnlyHint=True', 'readOnlyHint=False'));
+  assert.equal(mutatedReadOnly.tools[0].isStrictlyReadOnly, false);
+
+  // 2) channel_group 把 MCP_PREFIX 归入 GROUP_ARTICLES 必须被检出不等于 'mcp'
+  const mutatedGroup = parseTokenUsageMcpGroup(
+    rawUsagePy.replace('return GROUP_MCP', 'return GROUP_ARTICLES'),
+  );
+  assert.equal(mutatedGroup.groupValue, 'articles');
+  assert.notEqual(mutatedGroup.groupValue, 'mcp');
+
+  // 3) 公开技能下载从 @router.get 改为 @router.post 必须使 GET 匹配消失
+  const mutatedSkill = parsePublicSkillRoute(
+    rawSkillPy.replace(`@router.get("${PUBLIC_SKILL_PATH}")`, `@router.post("${PUBLIC_SKILL_PATH}")`),
+  );
+  assert.ok(!mutatedSkill.some((r) => r.method === 'GET' && r.path === PUBLIC_SKILL_PATH));
+
+  // 4) 参数从必填改为可选立即改变 requiredParams
+  const mutatedParam = parseBackendMcp(
+    rawMcpPy.replace('async def get_article(article_id: str,', 'async def get_article(article_id: str = "",'),
+  );
+  const ga = mutatedParam.tools.find((t) => t.name === 'get_article');
+  assert.deepEqual(ga.requiredParams, []);
 });
 
 test('13 个 MCP 工具与 4 个 MCP Prompt 同后端 Manifest 及装饰器注册完全一致', () => {
@@ -213,28 +286,33 @@ test('13 个 MCP 工具与 4 个 MCP Prompt 同后端 Manifest 及装饰器注�
   assert.deepEqual(frontendPromptNames, backend.prompts.map((p) => p.name).sort(), '前端 MCP_PROMPTS 与后端 @mcp.prompt 注册不一致');
 });
 
-test('每个工具与 Prompt 的必填/可选参数、只读注解、鉴权作用域与交付计量通道逐项对齐', () => {
+test('每个工具与 Prompt 的参数签名、只读注解真值、唯一鉴权解析器与成功/拒绝双路径计量逐项对齐', () => {
   const byBackendTool = new Map(backend.tools.map((t) => [t.name, t]));
   for (const tool of MCP_TOOLS) {
     const bt = byBackendTool.get(tool.name);
     assert.ok(bt, `${tool.name} 在后端未注册`);
     assert.ok(bt.isAsync, `${tool.name} 必须为 async def（线程池非阻塞）`);
-    assert.ok(bt.hasReadOnlyAnnotations, `${tool.name} 必须声明 annotations=_READONLY_ANNOTATIONS`);
+    assert.ok(bt.isStrictlyReadOnly, `${tool.name} 必须绑定 readOnlyHint=True 且 destructiveHint=False 的只读注解`);
     assert.deepEqual(tool.requiredParams, bt.requiredParams, `${tool.name} 的必填参数与后端签名不一致`);
     assert.deepEqual(tool.optionalParams, bt.optionalParams, `${tool.name} 的可选参数（或顺序）与后端签名不一致`);
+    assert.equal(bt.resolvers.length, 1, `${tool.name} 必须且只能调用一种鉴权解析器，实际: ${bt.resolvers}`);
     assert.equal(tool.auth, bt.auth, `${tool.name} 的鉴权级别（${tool.auth}）与后端（${bt.auth}）不一致`);
 
     if (tool.auth === 'optional_token') {
       assert.equal(tool.channel, null);
-      assert.deepEqual(bt.meteredNames, []);
+      assert.deepEqual(bt.usageCalls, []);
     } else {
-      assert.deepEqual(bt.meteredNames, [tool.name], `${tool.name} 的 _record_usage 计量名必须与工具名一致`);
+      assert.ok(bt.usageCalls.length >= 2, `${tool.name} 必须同时具备鉴权失败(False)与调用成功(True)计量`);
+      for (const call of bt.usageCalls) {
+        assert.equal(call.toolName, tool.name, `${tool.name} 的 _record_usage 工具名不匹配: ${call.toolName}`);
+      }
+      assert.ok(bt.usageCalls.some((c) => c.okExpr === 'False'), `${tool.name} 缺少 rejected(ok=False) 计量`);
+      assert.ok(bt.usageCalls.some((c) => c.okExpr === 'True'), `${tool.name} 缺少成功(ok=True) 计量`);
       assert.equal(tool.channel, `mcp:${tool.name}`);
       assert.equal(channelLabel(tool.channel), `mcp · ${tool.name}`);
     }
   }
 
-  // 分组边界与鉴权级别自洽：订阅组必须走 subscription_token，个人组走 feed_token
   for (const group of MCP_TOOL_GROUPS) {
     for (const tool of group.tools) {
       if (group.key === 'personal') assert.equal(tool.auth, 'feed_token', `${tool.name} 属于个人偏好与早报组，必须仅认 dfeed_`);
@@ -242,11 +320,11 @@ test('每个工具与 Prompt 的必填/可选参数、只读注解、鉴权作�
     }
   }
 
-  // token_usage.py 中 mcp: 前缀归入 GROUP_MCP，且前端 DELIVERY_GROUPS 有对应 mcp 组
-  const usagePy = pyCode(read('src/services/token_usage.py'));
-  assert.ok(/MCP_PREFIX\s*=\s*"mcp:"/.test(usagePy), 'token_usage.py 必须维持 MCP_PREFIX = "mcp:"');
-  assert.ok(usagePy.includes('startswith(MCP_PREFIX)'), 'token_usage.channel_group 必须将 mcp: 前缀归入 GROUP_MCP');
-  assert.equal(DELIVERY_GROUPS.find((g) => g.key === 'mcp')?.name, 'MCP');
+  const usageInfo = parseTokenUsageMcpGroup(rawUsagePy);
+  assert.equal(usageInfo.prefix, 'mcp:');
+  assert.equal(usageInfo.groupConst, 'GROUP_MCP');
+  assert.equal(usageInfo.groupValue, 'mcp', 'mcp: 前缀在 token_usage.channel_group 中必须归入 mcp 组');
+  assert.equal(DELIVERY_GROUPS.find((g) => g.key === usageInfo.groupValue)?.name, 'MCP');
 
   const byBackendPrompt = new Map(backend.prompts.map((p) => [p.name, p]));
   for (const prompt of MCP_PROMPTS) {
@@ -257,47 +335,124 @@ test('每个工具与 Prompt 的必填/可选参数、只读注解、鉴权作�
   }
 });
 
-test('桌面/编码 Agent 配置生成、同次会话明文令牌带入与 Shell 安全转义', () => {
-  const url = 'https://reader.example:8443/mcp';
+test('设置柜明文令牌会话状态机：迟到响应拦截、换号隔离、隐藏态跨页保持与服务端轮换对账', () => {
+  // 1) 打开弹窗（alice, epoch=1），发起签发后在响应返回前关闭弹窗（epoch=2），迟到响应不得回写，重开后（epoch=3）仍为空
+  let st = createEmptySessionTokenState(0, 'alice');
+  st = resetSessionTokenState(st, 'alice');
+  assert.equal(st.epoch, 1);
+  const inFlightEpoch = st.epoch;
 
-  // 1) 未带会话明文令牌时使用统一占位符
-  const cliDefault = buildMcpClientConfig('cli', url);
+  // 关闭弹窗
+  st = resetSessionTokenState(st, 'alice');
+  assert.equal(st.epoch, 2);
+  assert.equal(st.token, '');
+
+  // 迟到响应到达（弹窗已关 isOpen=false，且 epoch=1 !== 2）
+  st = applyIssuedSessionToken(
+    st,
+    { token: 'dfeed_late_leak', tokenPreview: 'dfeed_...leak', epoch: inFlightEpoch, username: 'alice' },
+    { isOpen: false, currentUsername: 'alice' },
+  );
+  assert.equal(st.token, '');
+
+  // 即便此时用户已重新打开弹窗（isOpen=true, epoch=3），旧 epoch=1 的迟到响应依然被拦截
+  st = resetSessionTokenState(st, 'alice');
+  assert.equal(st.epoch, 3);
+  st = applyIssuedSessionToken(
+    st,
+    { token: 'dfeed_late_leak', tokenPreview: 'dfeed_...leak', epoch: inFlightEpoch, username: 'alice' },
+    { isOpen: true, currentUsername: 'alice' },
+  );
+  assert.equal(st.token, '');
+
+  // 2) 弹窗打开期间从 alice 切换到 bob：alice 的在途响应不得写入 bob 会话
+  const aliceEpoch = st.epoch;
+  st = resetSessionTokenState(st, 'bob');
+  st = applyIssuedSessionToken(
+    st,
+    { token: 'dfeed_alice_tok', tokenPreview: 'dfeed_...alic', epoch: aliceEpoch, username: 'alice' },
+    { isOpen: true, currentUsername: 'bob' },
+  );
+  assert.equal(st.token, '');
+
+  // 3) 正常当期签发成功：默认 revealed=true；点隐藏后跨页保持 revealed=false；另一标签页轮换后 token_preview 变化立即清空旧明文
+  const bobEpoch = st.epoch;
+  st = applyIssuedSessionToken(
+    st,
+    { token: 'dfeed_bob_live_1', tokenPreview: 'dfeed_...bob1', epoch: bobEpoch, username: 'bob' },
+    { isOpen: true, currentUsername: 'bob' },
+  );
+  assert.equal(st.token, 'dfeed_bob_live_1');
+  assert.equal(st.revealed, true);
+
+  st = setSessionTokenRevealed(st, false);
+  assert.equal(st.revealed, false);
+  // 同预览对账保持不变且保持隐藏态
+  st = reconcileSessionTokenWithServer(st, { exists: true, token_preview: 'dfeed_...bob1' });
+  assert.equal(st.token, 'dfeed_bob_live_1');
+  assert.equal(st.revealed, false);
+
+  // 另一标签页轮换导致服务端返回新 token_preview -> 自动清除缓存旧明文
+  st = reconcileSessionTokenWithServer(st, { exists: true, token_preview: 'dfeed_...bob2' });
+  assert.equal(st.token, '');
+  assert.equal(st.tokenPreview, '');
+  assert.equal(st.revealed, false);
+});
+
+test('桌面/编码 Agent 配置生成：.mcp.json 防入库泄密、Codex 纯 TOML 与环境变量分离、端点可靠推导与非法 URL 拦截', () => {
+  // 1) 端点可靠推导：同源 /api 与跨源 https://api.example/api 均不落回 127.0.0.1:8088
+  assert.equal(resolveApiRoot('/api', 'https://www.dorami.cloud'), 'https://www.dorami.cloud/api');
+  assert.equal(resolveApiRoot('https://api.dorami.cloud/api/', 'https://read.dorami.cloud'), 'https://api.dorami.cloud/api');
+  assert.equal(resolveMcpEndpointUrl(null, '/api', 'https://www.dorami.cloud'), 'https://www.dorami.cloud/mcp');
+  assert.equal(resolveMcpEndpointUrl('', 'https://api.dorami.cloud/api', 'https://read.dorami.cloud'), 'https://api.dorami.cloud/mcp');
+  assert.equal(resolveMcpEndpointUrl('https://edge.dorami.cloud:8443/mcp', '/api', 'https://www.dorami.cloud'), 'https://edge.dorami.cloud:8443/mcp');
+
+  const url = 'https://reader.example:8443/mcp';
+  const liveTok = 'dfeed_LiveSessionToken_99';
+
+  // 2) Claude CLI 本机用户级（--scope user，多行续行防顶栏复制钮遮挡）
   assert.equal(
-    cliDefault,
-    `claude mcp add --transport http dorami-archive 'https://reader.example:8443/mcp' --header 'Authorization: Bearer ${MCP_TOKEN_PLACEHOLDER}'`,
+    buildMcpClientConfig('cli', url, liveTok),
+    [
+      'claude mcp add --scope user --transport http',
+      "dorami-archive 'https://reader.example:8443/mcp'",
+      `--header 'Authorization: Bearer ${liveTok}'`,
+    ].join(' \\\n  '),
   );
 
-  const jsonDefault = JSON.parse(buildMcpClientConfig('claude', url));
-  assert.deepEqual(jsonDefault, {
-    mcpServers: {
-      'dorami-archive': {
-        type: 'http',
-        url,
-        headers: { Authorization: `Bearer ${MCP_TOKEN_PLACEHOLDER}` },
-      },
-    },
-  });
-
-  // 2) 同次设置会话内刚签发明文 dfeed_ 令牌时，四种配置全部自动带入真实令牌
-  const liveTok = 'dfeed_LiveSessionToken_99';
-  assert.ok(buildMcpClientConfig('cli', url, liveTok).includes(`Bearer ${liveTok}`));
+  // 3) 项目级 .mcp.json：即使会话中已有真令牌，主框也绝不写入明文令牌，固定写 Bearer ${DORAMI_TOKEN}；环境变量命令在次框提供
+  const projBundle = buildMcpClientBundle('claude_project', url, liveTok);
+  assert.ok(!projBundle.primaryText.includes(liveTok), '.mcp.json 主框不得写入个人真令牌');
   assert.equal(
-    JSON.parse(buildMcpClientConfig('claude', url, liveTok)).mcpServers['dorami-archive'].headers.Authorization,
+    JSON.parse(projBundle.primaryText).mcpServers['dorami-archive'].headers.Authorization,
+    'Bearer ${DORAMI_TOKEN}',
+  );
+  assert.equal(projBundle.secondaryText, `export DORAMI_TOKEN='${liveTok}'`);
+
+  // 4) Codex：主框为不含任何明文令牌的纯 TOML，次框为独立可执行 export 命令；含换行/控制字符的非法 URL 抛出异常
+  const codexBundle = buildMcpClientBundle('codex', url, liveTok);
+  assert.ok(!codexBundle.primaryText.includes(liveTok) && !codexBundle.primaryText.includes('export DORAMI_TOKEN'));
+  assert.ok(codexBundle.primaryText.includes('[mcp_servers.dorami-archive]'));
+  assert.ok(codexBundle.primaryText.includes(`url = "${url}"`));
+  assert.ok(codexBundle.primaryText.includes('bearer_token_env_var = "DORAMI_TOKEN"'));
+  assert.equal(codexBundle.secondaryText, `export DORAMI_TOKEN='${liveTok}'`);
+  assert.throws(() => sanitizeMcpUrl('https://evil.example/mcp\n[injected]'), /MCP 端点 URL 非法/);
+
+  // 5) Cursor / OpenCode / URL
+  assert.equal(
+    JSON.parse(buildMcpClientConfig('cursor', url, liveTok)).mcpServers['dorami-archive'].headers.Authorization,
     `Bearer ${liveTok}`,
   );
   assert.equal(
     JSON.parse(buildMcpClientConfig('opencode', url, liveTok)).mcp['dorami-archive'].headers.Authorization,
     `Bearer ${liveTok}`,
   );
-  const codexLive = buildMcpClientConfig('codex', url, liveTok);
-  assert.ok(codexLive.includes(`url = "${url}"`));
-  assert.ok(codexLive.includes(`export DORAMI_TOKEN=${liveTok}`));
-  assert.equal(buildMcpClientConfig('url', url, liveTok), url);
-
-  // 3) Shell 单引号安全转义（含单引号或 $(...) 字符也不会逃逸单引号上下文）
+  const urlBundle = buildMcpClientBundle('url', url, liveTok);
+  assert.equal(urlBundle.primaryText, url);
+  assert.equal(urlBundle.secondaryText, `Authorization: Bearer ${liveTok}`);
+  assert.equal(buildExportTokenCommand(''), `export DORAMI_TOKEN='${MCP_TOKEN_PLACEHOLDER}'`);
   assert.equal(shellSingleQuote("a'b$(id)"), "'a'\\''b$(id)'");
 
-  // 4) 参数格式化与范围签
   assert.equal(formatMcpParams({ requiredParams: ['event_id'], optionalParams: ['window_hours'] }), 'event_id, window_hours?');
   assert.equal(formatMcpParams({ requiredParams: [], optionalParams: [] }), '（无参数）');
   const [personalGroup, globalGroup, subGroup] = MCP_TOOL_GROUPS;
@@ -305,35 +460,59 @@ test('桌面/编码 Agent 配置生成、同次会话明文令牌带入与 Shell
   assert.equal(mcpToolScopeLabel(globalGroup, false), '全站公开内容');
   assert.equal(mcpToolScopeLabel(subGroup, false), '已订阅来源');
   assert.equal(mcpToolScopeLabel(subGroup, true), '全站公开内容');
-  assert.equal(MCP_CLIENT_FORMATS.length, 5);
+  assert.equal(MCP_CLIENT_FORMATS.length, 6);
 });
 
-test('公开技能包端点与桌面/编码 Agent 安装命令对账，且设置组件与读者文案零漂移', () => {
-  const skillPy = pyCode(read('src/api/skill_router.py'));
+test('公开技能包匿名 GET 路由、同源/跨源 API_BASE_URL 下载地址、mktemp 防串包命令与读者面禁词全覆盖', () => {
+  // 1) 路由必须为 HTTP GET，且落在 app.py 免登录会话的 /api/public/ 前缀下
+  const skillRoutes = parsePublicSkillRoute(rawSkillPy);
   assert.ok(
-    skillPy.includes(`"${PUBLIC_SKILL_PATH}"`),
-    `skill_router.py 未声明公开技能下载路由 ${PUBLIC_SKILL_PATH}`,
+    skillRoutes.some((r) => r.method === 'GET' && r.path === PUBLIC_SKILL_PATH),
+    `skill_router.py 必须以 @router.get 暴露 ${PUBLIC_SKILL_PATH}`,
   );
-  assert.equal(buildSkillDownloadUrl('https://reader.example/'), 'https://reader.example/api/public/skill/daily-brief');
+  const appPy = pyCode(read('src/api/app.py'));
+  assert.ok(appPy.includes('"/api/public/"'), 'app.py 必须维持 /api/public/ 免管理会话放行前缀');
+
+  // 2) 同源相对 /api 与跨源绝对 API_BASE_URL 两种部署均正确拼接
+  assert.equal(
+    buildSkillDownloadUrl('/api', 'https://reader.example/'),
+    'https://reader.example/api/public/skill/daily-brief',
+  );
+  assert.equal(
+    buildSkillDownloadUrl('https://api.example.com/api', 'https://static.example.com'),
+    'https://api.example.com/api/public/skill/daily-brief',
+  );
+
+  // 3) 安装命令必须使用 mktemp 私有临时文件 + EXIT trap 清理，绝不硬编码共享 /tmp/dorami-daily-brief.zip
   for (const target of SKILL_TARGETS) {
     assert.ok(target.dir.startsWith('~/') && target.dir.endsWith('/skills/'), `${target.key} 目录格式异常: ${target.dir}`);
-    const cmd = buildSkillInstallCommand('https://reader.example', target.key);
-    assert.ok(cmd.includes("'https://reader.example/api/public/skill/daily-brief'"));
+    const cmd = buildSkillInstallCommand('https://api.example.com/api', 'https://static.example.com', target.key);
+    assert.ok(cmd.includes('mktemp -t dorami-skill.XXXXXX') && cmd.includes('trap \'rm -f "$tmp"\' EXIT'));
+    assert.ok(!cmd.includes('/tmp/dorami-daily-brief.zip'), '安装命令不得共用固定 /tmp 文件名');
+    assert.ok(cmd.includes("'https://api.example.com/api/public/skill/daily-brief'"));
     assert.ok(cmd.includes(`mkdir -p ${target.dir}`) && cmd.includes(`-d ${target.dir}`));
   }
 
-  // 组件必须从 utils/mcpTools.js 渲染，不再内联手写工具清单或旧私有下载地址
+  // 4) 组件接线、无障碍 aria-pressed、状态失败保护与全量读者面文案禁词扫描（含范围签与折叠说明）
   const mcpSection = read('frontend/src/components/settings/McpAccessSection.jsx');
   const skillSection = read('frontend/src/components/settings/SkillSection.jsx');
+  const feedSection = read('frontend/src/components/settings/FeedTokenSection.jsx');
+
   assert.ok(mcpSection.includes("from '../../utils/mcpTools'"));
   assert.ok(mcpSection.includes('MCP_TOOL_GROUPS.map(') && mcpSection.includes('MCP_PROMPTS.map('));
-  assert.ok(!/const TOOLS\s*=/.test(mcpSection), 'McpAccessSection.jsx 不应再手写静态 TOOLS 数组');
-  assert.ok(skillSection.includes('PUBLIC_SKILL_PATH') && !skillSection.includes("'/api/skill/daily-brief'"));
+  assert.ok(mcpSection.includes('aria-pressed={isSelected}'), 'McpAccessSection 格式分段按钮应带 aria-pressed');
+  assert.ok(skillSection.includes('aria-pressed={isSelected}'), 'SkillSection 目标分段按钮应带 aria-pressed');
+  assert.ok(!skillSection.includes("'/api/skill/daily-brief'") && skillSection.includes('buildSkillDownloadUrl(API_BASE_URL'));
+  assert.ok(
+    /const unknown = !loading && loadFailed;/.test(feedSection),
+    'FeedTokenSection 在读取失败时必须无条件进入 unknown 重试态，不得因缓存明文跳过确认',
+  );
 
-  // 读者面文案纪律（AGENTS.md 硬规则 2）：不漏内部架构词（归档/采集/分发/层），统一叫「兴趣」不叫「关注」
   const forbiddenReaderWords = /归档|采集|分发|层|关注/;
   for (const group of MCP_TOOL_GROUPS) {
     assert.ok(!forbiddenReaderWords.test(group.label), `工具组名含禁用词: ${group.label}`);
+    assert.ok(!forbiddenReaderWords.test(mcpToolScopeLabel(group, false)), `范围签含禁用词`);
+    assert.ok(!forbiddenReaderWords.test(mcpToolScopeLabel(group, true)), `管理员范围签含禁用词`);
     for (const tool of group.tools) {
       assert.ok(!forbiddenReaderWords.test(tool.desc), `${tool.name} 描述含禁用词: ${tool.desc}`);
     }
@@ -341,4 +520,9 @@ test('公开技能包端点与桌面/编码 Agent 安装命令对账，且设置
   for (const prompt of MCP_PROMPTS) {
     assert.ok(!forbiddenReaderWords.test(prompt.desc), `${prompt.name} 描述含禁用词: ${prompt.desc}`);
   }
+
+  // 剥离单行/块注释后检查组件 JSX 可见中文文本，确保折叠说明（scope-note）与按钮文案同样零禁词
+  const stripJsComments = (src) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+  assert.ok(!forbiddenReaderWords.test(stripJsComments(mcpSection)), 'McpAccessSection JSX 文案含禁用架构词或「关注」');
+  assert.ok(!forbiddenReaderWords.test(stripJsComments(skillSection)), 'SkillSection JSX 文案含禁用架构词或「关注」');
 });

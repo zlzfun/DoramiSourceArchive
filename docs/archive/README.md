@@ -7,7 +7,7 @@
 
 ## MCP Server 2.0 与 Agent 技能包智能升级(2026-12,issue #362,关联 #223)
 
-- [issue-362-mcp-skills-v2.md](./issue-362-mcp-skills-v2.md) — 对外 MCP Server 与可下载技能包面向桌面/编码 Agent(Claude Code / Claude Desktop / Cursor / Codex)的三批闭环升级:背景与旧版 5 工具断代诊断(§1)、拍板红线(100% 纯只读与零付费副作用、订阅域与早报/兴趣透镜双层权限边界、播客已发布原稿 ≤3×800 字片段粒度;§2)、混版本零同步流影响分析(§3)、三批落地(Wave 1 PR #363 基础修缮 + `bm25`/多词并集/短词补召回 + 双评分/摘要/标签投影 + `readOnlyHint` + 热点事件工具;Wave 2 PR #364 个人偏好/纯只读早报/跨公开源兴趣命中/公共精编/播客原稿片段/收藏夹/4 个 MCP Prompts/免 Cookie 公开技能包下载与 v2 模板;Wave 3 设置柜同会话明文令牌自动填充、`Claude CLI` 一行直装、13 工具按范围分组 + `mcpTools.test.mjs` 源码对账守卫与多客户端技能安装命令;§4),以及三批 Codex(`gpt-6.2-astra` `xhigh`)协商式交叉检视记录(§5)。
+- [issue-362-mcp-skills-v2.md](./issue-362-mcp-skills-v2.md) — 对外 MCP Server 与可下载技能包面向桌面/编码 Agent(Claude Code / Claude Desktop / Cursor / Codex)的三批闭环升级:背景与旧版 5 工具断代诊断(§1)、拍板红线(100% 纯只读与零付费副作用、订阅域与早报/兴趣透镜双层权限边界、播客已发布原稿 ≤3×800 字片段粒度;§2)、混版本零同步流影响分析(§3)、三批落地(Wave 1 PR #363 基础修缮 + `bm25`/多词并集/短词补召回 + 双评分/摘要/标签投影 + `readOnlyHint` + 热点事件工具;Wave 2 PR #364 个人偏好/纯只读早报/跨公开源兴趣命中/公共精编/播客原稿片段/收藏夹/4 个 MCP Prompts/免 Cookie 公开技能包下载与 v2 模板;Wave 3 设置柜父组件会话代次校验的明文令牌自动填充、`Claude CLI` 与六档桌面/编码 Agent 配置、13 工具按范围分组 + 源码与运行时双重对账守卫与多客户端技能安装命令;§4),以及三批 Codex(`gpt-6.2-astra` `xhigh`)协商式交叉检视记录(§5)。
 
 ## 外网跨境与小带宽接入加速(2026-12,issue #358)
 

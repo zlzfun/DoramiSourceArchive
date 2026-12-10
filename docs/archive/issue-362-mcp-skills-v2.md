@@ -1,6 +1,6 @@
 # MCP Server 2.0 与 Agent 技能包智能升级方案(issue #362)
 
-> 状态:归档(2026-12-10 三批全部落地:Wave 1 PR #363、Wave 2 PR #364、Wave 3 前端接入与对账守卫,开发版 3.72.0-alpha)
+> 状态:归档(2026-12-10:Wave 1 PR #363、Wave 2 PR #364 已合入 main;Wave 3 前端接入与对账守卫实现完成待用户沙箱目检放行,开发版 3.72.0-alpha)
 > 关联 Issue:[#362](https://github.com/zlzfun/DoramiSourceArchive/issues/362) · [#223](https://github.com/zlzfun/DoramiSourceArchive/issues/223)(事件层 wave 3 MCP 查询)
 > 实现方:Antigravity Gemini 4 Carbon High;检视方:Codex(`gpt-6.2-astra` `xhigh`)
 
@@ -140,3 +140,14 @@
 ### Wave 2 · R4 / R5(`codex exec` `gpt-6.2-astra` `xhigh`,终审结论:**同意合入**)
 
 - **F7(P2,路径内嵌中文括号/引号的 feed URL 平衡定界扫描)**:R4 确认 `F6`、`F9`、`F10`(单条 SQL 绑定参数峰值降至 14)全部关闭,并将 `_sanitize_embedded_urls_in_label` 升级为配对定界平衡扫描器(跟踪 `「」`/`『』`/`（）`/`【】`/`《》`/`〈〉` 嵌套深度与外层 `()` 未闭合层数),同时在 `_get_personal_brief_impl` 先按快照原始 URL 源名做精确替换;提交 `f70f2750` 后 R5 实测确认两层 `selection_reason` 逐字收敛为 `来自订阅源「feed.example」的更新`,同意合入。
+
+### Wave 3 · R1(`codex exec` `gpt-6.2-astra` `xhigh`,基线 `17821bbf` → `dfb5819a`,0 P0 / 3 P1 / 8 P2 / 4 P3)
+
+15 条意见逐条核实后全部接受并批量修复:
+
+- **F1 + F4 + F5(P1/P2,设置柜明文令牌单点状态机、迟到回写拦截与跨页隐藏/失败保护)**:移除 `FeedTokenSection` 本地明文与显示副本,改由 `SettingsModal` 唯一持有带会话代次(`epoch`)与 `username` 的 `sessionToken` 状态机(`createEmptySessionTokenState` / `resetSessionTokenState` / `applyIssuedSessionToken` / `setSessionTokenRevealed` / `reconcileSessionTokenWithServer`),弹窗关闭或切换账号即递增 `epoch` 丢弃在途签发响应(F1);跨分区共享 `revealed` 态,隐藏时 `McpAccessSection` 屏上仅渲染脱敏预览而复制按钮复制完整可用配置(F4);状态重读失败(`loadFailed`)无条件进入 `unknown` 重试态禁止跳过确认直接轮换,且服务端 `token_preview` 因他处轮换变化时同步清空缓存旧明文(F5)。
+- **F2 + F12(P1/P3,带凭据自定源交付边界与管理员范围文案统一)**:`McpAccessSection` 折叠说明改按真实账号角色 `adminScope` 分支(管理员切阅读器界面时与范围签一致),并连同 `docs-site/features/integrations.md` 如实区分「本人订阅文章接口返回本人已订阅的全部可见源(含本人订阅的自定源)」与「个人偏好/早报/兴趣/收藏、播客原稿及全站热点/精选自动剔除隐藏源与带私有凭据源」;`reader-distribution.md` 明确拆列 1 个可选令牌目录工具、5 个订阅域工具与 7 个 `dfeed_` 专属工具。
+- **F3 + F7 + F8(P1/P2,客户端配置规范与入库泄密防护)**:`MCP_CLIENT_FORMATS` 拆分为 6 档精确格式——`Claude CLI` 显式加 `--scope user` 写入本机用户级配置;`项目 .mcp.json`(`claude_project`)主框恒定输出 `Bearer ${DORAMI_TOKEN}` 绝不写入个人真令牌(防入库提交泄密,环境变量命令由次框独立复制,F3);`Cursor` 单独成档(移除不兼容该 JSON 的 `Cline` / `Windsurf` / `Claude Desktop` 标签,`Claude Desktop` 自定义连接器归入带 Bearer 凭据次框的 `URL` 档,F7);`Codex` 主框仅输出不含明文注释的纯 TOML(并校验 URL 不含换行或控制字符),`export DORAMI_TOKEN=...` 拆至独立可复制次框(F8)。
+- **F6 + F9 + F10(P2,可靠端点推导、`API_BASE_URL` 跨源技能下载与 `mktemp` 防串包)**:新增 `resolveApiRoot` 与 `resolveMcpEndpointUrl`,在 `/api/mcp/status` 尚未返回前禁用配置复制且回退地址由 `API_BASE_URL` + 当前站点 origin 推导(不再盲退到 `127.0.0.1:8088`,F6);`SkillSection` 按钮下载与终端命令统一走 `buildSkillDownloadUrl(API_BASE_URL, origin)` 兼容同源代理与跨源 API 部署(F10),终端安装命令改用子 Shell `mktemp -t dorami-skill.XXXXXX` + `EXIT` trap 清理避免并发 `/tmp` 串包(F9)。
+- **F11(P2,前后端双端实质契约对账守卫)**:`frontend/test/mcpTools.test.mjs` 新增对 `_READONLY_ANNOTATIONS` 四项布尔真值、每工具唯一鉴权解析器、`ok=False`/`True` 双路径计量、`token_usage.channel_group` 的 `GROUP_MCP("mcp")` 返回分支、`@router.get("/api/public/skill/daily-brief")` HTTP 方法及 JSX 全文禁词的解析与反向突变自检;同时在 `tests/test_mcp.py` 新增 `test_frontend_mcp_tools_manifest_matches_live_fastmcp_and_metering` 对照真实运行的 `FastMCP.list_tools()` / `list_prompts()` schema 与匿名 HTTP `GET`(及 `POST -> 405`)核验。
+- **F13 + F14 + F15(P3,工具说明精确化、无障碍 `aria-pressed` 与手册截图同步)**:`get_article` 写明「可交付正文(受限论文返回摘要)」,`today_brief` 区分今日早报与历史定界日报(F13);移除 `SkillSection` 目录行重复的客户端胶囊并为两处 `.mini-seg-btn` 补齐 `aria-pressed`(F14);在隔离沙箱实测后同步更新 `docs-site/features/images/set-skill.png` 截图与归档记录(F15)。

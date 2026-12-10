@@ -1,14 +1,16 @@
 // 设置 → MCP 接入 / Agent 技能包的单一事实来源（issue #362 Wave 3，与 src/mcp_server.py 对账）。
-// 纯函数、零 React 依赖，由 frontend/test/mcpTools.test.mjs 直接对照后端 Python 源码逐项核验：
+// 纯函数、零 React 依赖，由 frontend/test/mcpTools.test.mjs 与 tests/test_mcp.py 双端核验：
 //   · 13 个 MCP 工具与 4 个 MCP Prompt 一条不多一条不少；
 //   · 每个工具与 Prompt 的必填/可选参数及顺序与 @mcp.tool / @mcp.prompt 函数签名严格一致；
 //   · 工具分组与后端鉴权作用域（_resolve_feed_identity / _resolve_subscription_scope / _resolve_actual_subscriptions）
 //     及交付计量通道（mcp:<tool_name> → GROUP_MCP）严格对账；
-//   · 桌面/编码 Agent（Claude Code CLI / Claude Desktop & Cursor JSON / Codex TOML / OpenCode / URL）配置生成与
-//     公开技能包下载/终端一键解压命令统一在此生成，支持同次设置会话内自动带入刚签发的明文 dfeed_ 令牌。
+//   · 设置弹窗内明文令牌会话状态机、桌面/编码 Agent 配置生成（入库安全的 .mcp.json 环境变量模板、
+//     无磁盘明文残留的 Codex TOML + 独立环境变量命令、本机用户级 Claude CLI / Cursor / OpenCode / URL）
+//     与基于 API_BASE_URL + mktemp 的技能安装命令统一在此维护。
 
 export const MCP_TOKEN_PLACEHOLDER = 'dfeed_你的令牌';
-export const PUBLIC_SKILL_PATH = '/api/public/skill/daily-brief';
+export const PUBLIC_SKILL_SUBPATH = '/public/skill/daily-brief';
+export const PUBLIC_SKILL_PATH = `/api${PUBLIC_SKILL_SUBPATH}`;
 
 // 按取数范围分三组，组头挂范围签（与「聚合接口」FeedTokenSection 的 .ep-group 同一语法）。
 export const MCP_TOOL_GROUPS = [
@@ -129,7 +131,7 @@ export const MCP_TOOL_GROUPS = [
       },
       {
         name: 'get_article',
-        desc: '按 ID 获取单篇完整正文、双评分、AI 摘要、标签与扩展元数据。',
+        desc: '按 ID 获取单篇可交付正文（受限论文返回摘要）、双评分、AI 摘要、标签与扩展元数据。',
         requiredParams: ['article_id'],
         optionalParams: ['subscription_token'],
         auth: 'subscription_token',
@@ -191,7 +193,7 @@ export const MCP_PROMPTS = [
   },
   {
     name: 'today_brief',
-    desc: '获取今日（或指定历史日期）的个人定制早报、公共日报与重大事件结构化简报。',
+    desc: '生成今日早报（个人早报 + 公共日报 + 重大事件）或指定历史日期的定界日报简报。',
     requiredParams: [],
     optionalParams: ['report_date'],
   },
@@ -209,29 +211,38 @@ export const MCP_PROMPTS = [
   },
 ];
 
-// 桌面与编码 Agent 优先接入格式：
-// - cli: Claude Code 一行命令直装（claude mcp add --transport http）；
-// - claude: mcpServers 标准 JSON（Claude Desktop / Cursor / Claude Code .mcp.json / Windsurf / Cline）；
-// - codex: Codex CLI & Desktop TOML（~/.codex/config.toml + 环境变量）；
-// - opencode: OpenCode JSON（opencode.json mcp 键）；
-// - url: 原始 Streamable HTTP 地址。
+// 桌面与编码 Agent 接入格式（严格按各客户端真实协议与凭据安全边界划分）：
+// - cli: Claude Code 本机用户级（--scope user 写入 ~/.claude.json，不进项目仓库）；
+// - claude_project: Claude Code 项目共享 .mcp.json（固定使用 ${DORAMI_TOKEN} 环境变量引用，绝不把个人真令牌写进可提交文件）；
+// - cursor: Cursor 本机配置（~/.cursor/mcp.json）；
+// - codex: Codex CLI / Desktop（纯 TOML 配置写入 ~/.codex/config.toml 不留明文注释，环境变量命令单独复制执行）；
+// - opencode: OpenCode（opencode.json mcp remote 结构）；
+// - url: 原始 Streamable HTTP 端点 + Bearer 凭据头（Claude Desktop 自定义连接器 / Claude.ai / 通用客户端）。
 export const MCP_CLIENT_FORMATS = [
   {
     key: 'cli',
     label: 'Claude CLI',
     copyLabel: 'Claude CLI 命令',
-    targets: ['Claude Code'],
+    targets: ['Claude Code (本机用户级)'],
   },
   {
-    key: 'claude',
-    label: 'Claude / Cursor',
-    copyLabel: '客户端配置',
-    targets: ['Claude Desktop', 'Cursor', 'Claude Code (.mcp.json)', 'Windsurf', 'Cline'],
+    key: 'claude_project',
+    label: '.mcp.json',
+    copyLabel: '.mcp.json 配置',
+    secondaryCopyLabel: '环境变量命令',
+    targets: ['Claude Code (项目 .mcp.json)'],
+  },
+  {
+    key: 'cursor',
+    label: 'Cursor',
+    copyLabel: 'Cursor 配置',
+    targets: ['Cursor (~/.cursor/mcp.json)'],
   },
   {
     key: 'codex',
     label: 'Codex',
-    copyLabel: 'Codex 配置',
+    copyLabel: 'Codex TOML 配置',
+    secondaryCopyLabel: '环境变量命令',
     targets: ['Codex CLI', 'Codex Desktop'],
   },
   {
@@ -244,7 +255,8 @@ export const MCP_CLIENT_FORMATS = [
     key: 'url',
     label: 'URL',
     copyLabel: 'MCP 端点',
-    targets: ['Claude.ai Projects', 'streamable-HTTP 客户端'],
+    secondaryCopyLabel: 'Authorization 请求头',
+    targets: ['Claude Desktop 自定义连接器', 'Claude.ai', 'Streamable HTTP 客户端'],
   },
 ];
 
@@ -273,8 +285,18 @@ export function shellSingleQuote(value) {
   return `'${String(value ?? '').replaceAll("'", "'\\''")}'`;
 }
 
+export function sanitizeMcpUrl(rawUrl) {
+  const val = String(rawUrl ?? '').trim();
+  // eslint-disable-next-line no-control-regex
+  if (!val || /[\u0000-\u001f\u007f]/.test(val)) {
+    throw new Error('MCP 端点 URL 非法（不得为空或包含换行与控制字符）');
+  }
+  return val;
+}
+
 function tomlDoubleQuote(value) {
-  return `"${String(value ?? '').replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
+  const clean = sanitizeMcpUrl(value);
+  return `"${clean.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
 }
 
 export function effectiveMcpToken(plainToken = '') {
@@ -282,67 +304,203 @@ export function effectiveMcpToken(plainToken = '') {
   return trimmed || MCP_TOKEN_PLACEHOLDER;
 }
 
-export function buildMcpClientConfig(kind, mcpUrl, plainToken = '') {
-  const url = String(mcpUrl ?? '').trim();
+/**
+ * 解析 API 根地址（兼容同源相对路径 `/api` 与跨源绝对地址 `https://api.example/api`）。
+ */
+export function resolveApiRoot(apiBaseUrl = '/api', locationOrigin = '') {
+  const raw = String(apiBaseUrl || '/api').trim();
+  if (/^https?:\/\//i.test(raw)) {
+    return raw.replace(/\/+$/, '');
+  }
+  const orig = String(locationOrigin ?? '').trim().replace(/\/+$/, '');
+  const pathPart = raw.startsWith('/') ? raw : `/${raw}`;
+  return `${orig}${pathPart}`.replace(/\/+$/, '');
+}
+
+/**
+ * 解析可靠 MCP 端点：优先采用后端 `/api/mcp/status` 返回的 `statusUrl`，
+ * 状态读取失败或为空时从 `API_BASE_URL` + 当前站点 origin 推导（绝不盲退到 127.0.0.1:8088）。
+ */
+export function resolveMcpEndpointUrl(statusUrl, apiBaseUrl = '/api', locationOrigin = '') {
+  const candidate = String(statusUrl ?? '').trim();
+  // eslint-disable-next-line no-control-regex
+  if (candidate && !/[\u0000-\u001f\u007f]/.test(candidate)) {
+    return candidate;
+  }
+  const apiRoot = resolveApiRoot(apiBaseUrl, locationOrigin);
+  const serviceRoot = apiRoot.replace(/\/api$/i, '');
+  return `${serviceRoot}/mcp`;
+}
+
+export function buildExportTokenCommand(plainToken = '') {
   const token = effectiveMcpToken(plainToken);
+  return `export DORAMI_TOKEN=${shellSingleQuote(token)}`;
+}
+
+/**
+ * 生成指定客户端的主配置文本（主框）与可选辅助凭据文本（次框，如环境变量命令或请求头）。
+ * - `claude_project` 始终在 `.mcp.json` 中写 `Bearer ${DORAMI_TOKEN}`，杜绝个人令牌随仓库提交泄露；
+ * - `codex` 的主框仅输出不含令牌的纯 TOML，环境变量导出命令单独放在 `secondaryText`。
+ */
+export function buildMcpClientBundle(kind, mcpUrl, plainToken = '') {
+  const url = sanitizeMcpUrl(mcpUrl);
+  const token = effectiveMcpToken(plainToken);
+
   if (kind === 'url') {
-    return url;
+    return {
+      primaryText: url,
+      secondaryText: `Authorization: Bearer ${token}`,
+    };
   }
   if (kind === 'cli') {
-    return `claude mcp add --transport http dorami-archive ${shellSingleQuote(url)} --header ${shellSingleQuote(`Authorization: Bearer ${token}`)}`;
+    return {
+      primaryText: [
+        'claude mcp add --scope user --transport http',
+        `dorami-archive ${shellSingleQuote(url)}`,
+        `--header ${shellSingleQuote(`Authorization: Bearer ${token}`)}`,
+      ].join(' \\\n  '),
+      secondaryText: '',
+    };
+  }
+  if (kind === 'claude_project') {
+    return {
+      primaryText: JSON.stringify(
+        {
+          mcpServers: {
+            'dorami-archive': {
+              type: 'http',
+              url,
+              headers: { Authorization: 'Bearer ${DORAMI_TOKEN}' },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      secondaryText: buildExportTokenCommand(token),
+    };
+  }
+  if (kind === 'codex') {
+    return {
+      primaryText: [
+        '# ~/.codex/config.toml',
+        '[mcp_servers.dorami-archive]',
+        `url = ${tomlDoubleQuote(url)}`,
+        'bearer_token_env_var = "DORAMI_TOKEN"',
+      ].join('\n'),
+      secondaryText: buildExportTokenCommand(token),
+    };
   }
   if (kind === 'opencode') {
-    return JSON.stringify(
+    return {
+      primaryText: JSON.stringify(
+        {
+          mcp: {
+            'dorami-archive': {
+              type: 'remote',
+              url,
+              enabled: true,
+              headers: { Authorization: `Bearer ${token}` },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      secondaryText: '',
+    };
+  }
+  // 默认: cursor (~/.cursor/mcp.json)
+  return {
+    primaryText: JSON.stringify(
       {
-        mcp: {
+        mcpServers: {
           'dorami-archive': {
-            type: 'remote',
             url,
-            enabled: true,
             headers: { Authorization: `Bearer ${token}` },
           },
         },
       },
       null,
       2,
-    );
-  }
-  if (kind === 'codex') {
-    const safeEnvVal = /^[A-Za-z0-9_\-\u4e00-\u9fff]+$/.test(token) ? token : shellSingleQuote(token);
-    return [
-      '# ~/.codex/config.toml',
-      '[mcp_servers.dorami-archive]',
-      `url = ${tomlDoubleQuote(url)}`,
-      'bearer_token_env_var = "DORAMI_TOKEN"',
-      `# 令牌放环境变量: export DORAMI_TOKEN=${safeEnvVal}`,
-    ].join('\n');
-  }
-  return JSON.stringify(
-    {
-      mcpServers: {
-        'dorami-archive': {
-          type: 'http',
-          url,
-          headers: { Authorization: `Bearer ${token}` },
-        },
-      },
-    },
-    null,
-    2,
-  );
+    ),
+    secondaryText: '',
+  };
 }
 
-export function buildSkillDownloadUrl(origin = '') {
-  const cleanOrigin = String(origin ?? '').trim().replace(/\/+$/, '');
-  return cleanOrigin ? `${cleanOrigin}${PUBLIC_SKILL_PATH}` : PUBLIC_SKILL_PATH;
+export function buildMcpClientConfig(kind, mcpUrl, plainToken = '') {
+  return buildMcpClientBundle(kind, mcpUrl, plainToken).primaryText;
 }
 
-export function buildSkillInstallCommand(origin = '', targetKey = 'claude') {
+export function buildSkillDownloadUrl(apiBaseUrl = '/api', locationOrigin = '') {
+  const apiRoot = resolveApiRoot(apiBaseUrl, locationOrigin);
+  if (/\/api$/i.test(apiRoot)) {
+    return `${apiRoot}${PUBLIC_SKILL_SUBPATH}`;
+  }
+  return `${apiRoot}${PUBLIC_SKILL_PATH}`;
+}
+
+export function buildSkillInstallCommand(apiBaseUrl = '/api', locationOrigin = '', targetKey = 'claude') {
   const target = SKILL_TARGETS.find((item) => item.key === targetKey) || SKILL_TARGETS[0];
-  const downloadUrl = buildSkillDownloadUrl(origin);
-  // target.dir 以 ~/ 开头，保留在引号外供 bash/zsh 展开用户主目录；URL 用单引号包裹避免特殊字符干扰。
+  const downloadUrl = buildSkillDownloadUrl(apiBaseUrl, locationOrigin);
+  // 子 Shell + mktemp + EXIT trap：并发安装互不串包，失败或退出自动清理临时文件；target.dir 保持引号外供 bash/zsh 展开 ~。
   return [
-    `curl -fsSL ${shellSingleQuote(downloadUrl)} -o /tmp/dorami-daily-brief.zip`,
-    `mkdir -p ${target.dir} && unzip -oq /tmp/dorami-daily-brief.zip -d ${target.dir}`,
+    `(tmp="$(mktemp -t dorami-skill.XXXXXX)"`,
+    `trap 'rm -f "$tmp"' EXIT`,
+    `curl -fsSL ${shellSingleQuote(downloadUrl)} -o "$tmp"`,
+    `mkdir -p ${target.dir} && unzip -oq "$tmp" -d ${target.dir})`,
   ].join(' && \\\n  ');
+}
+
+// ── 设置柜会话内明文令牌状态机（由 SettingsModal 单点持有，严防跨会话/跨账号迟到响应回写） ──
+
+export function createEmptySessionTokenState(epoch = 0, username = '') {
+  return {
+    epoch,
+    username: String(username || ''),
+    token: '',
+    tokenPreview: '',
+    revealed: false,
+  };
+}
+
+export function resetSessionTokenState(prev, username = '') {
+  const nextEpoch = (prev?.epoch || 0) + 1;
+  return createEmptySessionTokenState(nextEpoch, username);
+}
+
+export function applyIssuedSessionToken(prev, payload, { isOpen, currentUsername }) {
+  if (!isOpen || !prev) return prev;
+  if (!payload?.token) return prev;
+  if (payload.epoch !== prev.epoch) return prev;
+  const activeUser = String(currentUsername || '');
+  if (!activeUser || String(payload.username || '') !== activeUser || prev.username !== activeUser) {
+    return prev;
+  }
+  return {
+    ...prev,
+    token: String(payload.token),
+    tokenPreview: String(payload.tokenPreview || ''),
+    revealed: true,
+  };
+}
+
+export function setSessionTokenRevealed(prev, revealed) {
+  if (!prev?.token) return prev;
+  return { ...prev, revealed: Boolean(revealed) };
+}
+
+export function reconcileSessionTokenWithServer(prev, serverStatus) {
+  if (!prev?.token) return prev;
+  if (!serverStatus || serverStatus.exists === false) {
+    return { ...prev, token: '', tokenPreview: '', revealed: false };
+  }
+  if (
+    prev.tokenPreview &&
+    serverStatus.token_preview &&
+    serverStatus.token_preview !== prev.tokenPreview
+  ) {
+    return { ...prev, token: '', tokenPreview: '', revealed: false };
+  }
+  return prev;
 }
