@@ -5,6 +5,7 @@ import { markFeedbackSeen } from '../api';
 import {
   applyIssuedSessionToken,
   createEmptySessionTokenState,
+  projectVisibleSessionToken,
   reconcileSessionTokenWithServer,
   resetSessionTokenState,
   setSessionTokenRevealed,
@@ -117,9 +118,20 @@ export default function SettingsModal({ open, initialSection, onClose, theme, on
     setSessionToken((prev) => setSessionTokenRevealed(prev, !prev.revealed));
   }, []);
 
-  const handleServerTokenStatus = useCallback((serverStatus) => {
-    setSessionToken((prev) => reconcileSessionTokenWithServer(prev, serverStatus));
+  const handleServerTokenStatus = useCallback((serverStatus, reqMeta) => {
+    setSessionToken((prev) =>
+      reconcileSessionTokenWithServer(prev, serverStatus, {
+        ...(reqMeta || {}),
+        currentUsername: usernameRef.current,
+      }),
+    );
   }, []);
+
+  // 渲染期按当前 open 与 username 同步屏蔽上一会话/上一账号的缓存明文，消除 useEffect 执行前的单次提交串号窗口。
+  const visibleSessionToken = useMemo(
+    () => projectVisibleSessionToken(sessionToken, { isOpen: Boolean(open), currentUsername: username }),
+    [sessionToken, open, username],
+  );
 
   // 打开反馈分区即视为已读:上报 mark-seen(fire-and-forget)+ 通知 App 清角标。
   useEffect(() => {
@@ -197,7 +209,7 @@ export default function SettingsModal({ open, initialSection, onClose, theme, on
                 showToast={showToast}
                 adminScope={isAdmin}
                 username={username}
-                sessionToken={sessionToken}
+                sessionToken={visibleSessionToken}
                 onTokenIssued={handleTokenIssued}
                 onToggleReveal={handleToggleTokenReveal}
                 onServerTokenStatus={handleServerTokenStatus}
@@ -209,7 +221,7 @@ export default function SettingsModal({ open, initialSection, onClose, theme, on
                 showToast={showToast}
                 canManage={adminConsole && collectorEnabled}
                 adminScope={isAdmin}
-                sessionToken={sessionToken}
+                sessionToken={visibleSessionToken}
                 onOpenFeed={() => setActive('feed')}
               />
             )}

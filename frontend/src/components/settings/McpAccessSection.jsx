@@ -12,6 +12,7 @@ import {
   MCP_TOOL_GROUPS,
   buildMcpClientBundle,
   formatMcpParams,
+  isConfirmedMcpEndpoint,
   mcpToolScopeLabel,
   resolveMcpEndpointUrl,
 } from '../../utils/mcpTools';
@@ -60,6 +61,8 @@ export default function McpAccessSection({
   onOpenFeed,
 }) {
   const [status, setStatus] = useState(null);
+  const [statusLoadFailed, setStatusLoadFailed] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
   const [codeKind, setCodeKind] = useState('cli');
   const [stoppedConfigOpen, setStoppedConfigOpen] = useState(false);
   const [copiedKey, setCopiedKey] = useState('');
@@ -69,14 +72,33 @@ export default function McpAccessSection({
   useEffect(() => { showToastRef.current = showToast; }, [showToast]);
 
   useEffect(() => {
+    let mounted = true;
+    setStatusLoadFailed(false);
     fetchMcpStatus()
-      .then(setStatus)
-      .catch(() => setStatus({ enabled: false, url: null }));
-  }, []);
+      .then((data) => {
+        if (mounted) {
+          setStatus(data);
+          setStatusLoadFailed(false);
+        }
+      })
+      .catch(() => {
+        if (mounted) {
+          setStatus(null);
+          setStatusLoadFailed(true);
+        }
+      });
+    return () => { mounted = false; };
+  }, [reloadKey]);
+
+  const retryStatusLoad = () => {
+    setStatus(null);
+    setStatusLoadFailed(false);
+    setReloadKey((k) => k + 1);
+  };
 
   useEffect(() => {
     const handleMcpChanged = (event) => {
-      setStatus((prev) => ({ ...(prev || {}), enabled: event.detail?.enabled ?? false }));
+      setStatus((prev) => (prev ? { ...prev, enabled: event.detail?.enabled ?? false } : prev));
     };
     window.addEventListener('dorami-mcp-changed', handleMcpChanged);
     return () => window.removeEventListener('dorami-mcp-changed', handleMcpChanged);
@@ -104,7 +126,7 @@ export default function McpAccessSection({
   });
 
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
-  const endpointConfirmed = status !== null;
+  const endpointConfirmed = isConfirmedMcpEndpoint(status?.url);
   const mcpUrl = resolveMcpEndpointUrl(status?.url, API_BASE_URL, origin);
   const activeFormat = MCP_CLIENT_FORMATS.find((item) => item.key === codeKind) || MCP_CLIENT_FORMATS[0];
 
@@ -116,11 +138,13 @@ export default function McpAccessSection({
   const copyBundle = buildMcpClientBundle(activeFormat.key, mcpUrl, livePlainToken);
 
   const enabled = status?.enabled ?? false;
-  const mcpStamp = status === null
-    ? { cls: 'stamp-idle', label: '检测中' }
-    : enabled
-      ? { cls: 'stamp-ok', label: '运行中' }
-      : { cls: 'stamp-bad', label: '已停止' };
+  const mcpStamp = statusLoadFailed
+    ? { cls: 'stamp-bad', label: '读取失败' }
+    : status === null
+      ? { cls: 'stamp-idle', label: '检测中' }
+      : enabled
+        ? { cls: 'stamp-ok', label: '运行中' }
+        : { cls: 'stamp-bad', label: '已停止' };
   const showConfig = enabled || stoppedConfigOpen;
   const copyProps = { copiedKey, onCopy: handleCopy, disabled: !endpointConfirmed };
 
@@ -158,7 +182,12 @@ export default function McpAccessSection({
     <div>
       <div className="card-head">
         <span className="sett-lbl">MCP 服务</span>
-        {canManage ? (
+        {statusLoadFailed ? (
+          <>
+            <span className={`stamp ${mcpStamp.cls}`}>{mcpStamp.label}</span>
+            <button type="button" className="action-button action-button-secondary min-h-[32px] px-3 text-xs" onClick={retryStatusLoad}>重试</button>
+          </>
+        ) : canManage ? (
           <button
             type="button"
             role="switch"
@@ -202,7 +231,11 @@ export default function McpAccessSection({
             <ChevronRight
               style={{ transform: stoppedConfigOpen ? 'rotate(90deg)' : 'none', transition: 'transform var(--motion-fast) var(--motion-ease)' }}
             />
-            {status === null ? '正在检测服务状态…' : 'MCP 已停止，查看接入配置（地址与示例）'}
+            {statusLoadFailed
+              ? '状态读取失败，查看配置模板（确认端点后可复制）'
+              : status === null
+                ? '正在检测服务状态…'
+                : 'MCP 已停止，查看接入配置（地址与示例）'}
           </button>
           {stoppedConfigOpen && configBlock}
         </>
@@ -249,7 +282,7 @@ export default function McpAccessSection({
         <summary>启停与取数范围</summary>
         {adminScope ? (
           <p>
-            MCP 服务随后端进程启停（全部工具均为纯只读，已声明 <code className="font-mono">readOnlyHint</code>）。「个人偏好与早报」「全站热点与精选」要求 <code className="font-mono">dfeed_</code> 个人聚合令牌（<code className="font-mono">list_sources</code> 可直接列公开来源目录），并自动剔除隐藏来源与带私有凭据的来源；「订阅检索与播客」同时支持 <code className="font-mono">dfeed_</code> 与 <code className="font-mono">dsub_</code>，管理员的 <code className="font-mono">dfeed_</code> 令牌检索全站公开内容（播客原稿同样排除带私有凭据的来源）。
+            MCP 服务随后端进程启停（全部工具均为纯只读，已声明 <code className="font-mono">readOnlyHint</code>）。「个人偏好与早报」「全站热点与精选」要求 <code className="font-mono">dfeed_</code> 个人聚合令牌（<code className="font-mono">list_sources</code> 可直接列公开来源目录），并自动剔除隐藏来源与带私有凭据的来源；「订阅检索与播客」同时支持 <code className="font-mono">dfeed_</code> 与 <code className="font-mono">dsub_</code>，其中管理员的 <code className="font-mono">dfeed_</code> 令牌在文章浏览、搜索、单篇与上下文工具中覆盖全站未隐藏的平台来源（排除读者自定来源，不按凭据属性过滤，交出令牌前请留意），而播客原稿检索仍会排除带私有凭据的来源。
           </p>
         ) : (
           <p>

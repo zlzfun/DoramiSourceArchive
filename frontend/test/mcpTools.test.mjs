@@ -11,6 +11,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { transformWithOxc } from 'vite';
 
 import {
   MCP_CLIENT_FORMATS,
@@ -28,7 +31,9 @@ import {
   buildSkillInstallCommand,
   createEmptySessionTokenState,
   formatMcpParams,
+  isConfirmedMcpEndpoint,
   mcpToolScopeLabel,
+  projectVisibleSessionToken,
   reconcileSessionTokenWithServer,
   resetSessionTokenState,
   resolveApiRoot,
@@ -388,15 +393,162 @@ test('设置柜明文令牌会话状态机：迟到响应拦截、换号隔离�
   st = setSessionTokenRevealed(st, false);
   assert.equal(st.revealed, false);
   // 同预览对账保持不变且保持隐藏态
-  st = reconcileSessionTokenWithServer(st, { exists: true, token_preview: 'dfeed_...bob1' });
+  const bobIssueSeq1 = st.issueSeq;
+  st = reconcileSessionTokenWithServer(
+    st,
+    { exists: true, token_preview: 'dfeed_...bob1' },
+    { reqEpoch: bobEpoch, reqIssueSeq: bobIssueSeq1, currentUsername: 'bob' },
+  );
   assert.equal(st.token, 'dfeed_bob_live_1');
   assert.equal(st.revealed, false);
 
-  // 另一标签页轮换导致服务端返回新 token_preview -> 自动清除缓存旧明文
-  st = reconcileSessionTokenWithServer(st, { exists: true, token_preview: 'dfeed_...bob2' });
+  // 4) 连续两次轮换（F5）：第一次轮换的状态 GET 迟于第二次轮换返回时，旧 issueSeq 的预览不得清掉第二次刚签发的有效明文
+  st = applyIssuedSessionToken(
+    st,
+    { token: 'dfeed_bob_live_2', tokenPreview: 'dfeed_...bob2', epoch: bobEpoch, username: 'bob' },
+    { isOpen: true, currentUsername: 'bob' },
+  );
+  assert.equal(st.token, 'dfeed_bob_live_2');
+  assert.notEqual(st.issueSeq, bobIssueSeq1);
+  // 第一次轮换的状态 GET 迟到（带旧 reqIssueSeq = bobIssueSeq1 与旧预览 dfeed_...bob1）-> 必须忽略！
+  st = reconcileSessionTokenWithServer(
+    st,
+    { exists: true, token_preview: 'dfeed_...bob1' },
+    { reqEpoch: bobEpoch, reqIssueSeq: bobIssueSeq1, currentUsername: 'bob' },
+  );
+  assert.equal(st.token, 'dfeed_bob_live_2');
+  assert.equal(st.tokenPreview, 'dfeed_...bob2');
+
+  // 5) 另一标签页轮换导致当期状态 GET（匹配当前 epoch + issueSeq）返回新 token_preview -> 自动清除缓存旧明文
+  st = reconcileSessionTokenWithServer(
+    st,
+    { exists: true, token_preview: 'dfeed_...bob3' },
+    { reqEpoch: bobEpoch, reqIssueSeq: st.issueSeq, currentUsername: 'bob' },
+  );
   assert.equal(st.token, '');
   assert.equal(st.tokenPreview, '');
   assert.equal(st.revealed, false);
+});
+
+test('SettingsModal 组件级提交序列（F1）：同一打开弹窗从 Alice 切换到 Bob 或关闭时，首帧 React 提交即零明文串号', async () => {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  const restoreGlobal = (key, val) => {
+    if (val === undefined) delete globalThis[key];
+    else globalThis[key] = val;
+  };
+
+  try {
+    const docStub = { nodeType: 9, addEventListener() {}, removeEventListener() {}, activeElement: null };
+    const container = {
+      nodeType: 1,
+      nodeName: 'DIV',
+      tagName: 'DIV',
+      namespaceURI: 'http://www.w3.org/1999/xhtml',
+      ownerDocument: docStub,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    docStub.documentElement = container;
+    globalThis.window = { document: docStub, HTMLIFrameElement: class {} };
+    docStub.defaultView = globalThis.window;
+    globalThis.document = docStub;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+    const modalSrc = read('frontend/src/components/SettingsModal.jsx');
+    const { code } = await transformWithOxc(
+      modalSrc.replace(/^import[\s\S]*?;\n/gm, '').replace('export default function SettingsModal', 'function SettingsModal'),
+      'SettingsModal.jsx',
+      { jsx: { runtime: 'classic' } },
+    );
+
+    let latestProps = null;
+    const commits = [];
+    function FeedTokenSection(props) {
+      React.useLayoutEffect(() => {
+        latestProps = props;
+        commits.push({
+          user: props.username,
+          stateOwner: props.sessionToken.username,
+          hasToken: Boolean(props.sessionToken.token),
+          token: props.sessionToken.token,
+          epoch: props.sessionToken.epoch,
+        });
+      });
+      return null;
+    }
+    function findChild(node, targetType) {
+      if (Array.isArray(node)) return node.map((c) => findChild(c, targetType)).find(Boolean) ?? null;
+      if (!React.isValidElement(node)) return null;
+      return node.type === targetType ? node : findChild(node.props?.children, targetType);
+    }
+    const Empty = () => null;
+    const deps = {
+      React,
+      useCallback: React.useCallback,
+      useEffect: React.useEffect,
+      useMemo: React.useMemo,
+      useRef: React.useRef,
+      useState: React.useState,
+      Modal: ({ open, children }) => (open ? (findChild(children, FeedTokenSection) ?? null) : null),
+      markFeedbackSeen: () => {},
+      applyIssuedSessionToken,
+      createEmptySessionTokenState,
+      projectVisibleSessionToken,
+      reconcileSessionTokenWithServer,
+      resetSessionTokenState,
+      setSessionTokenRevealed,
+      FeedTokenSection,
+      GUEST_LOCKED_SECTIONS: {},
+    };
+    for (const name of 'ArrowDownUp BookOpenText Info KeyRound Lock MessageSquare Package Palette Plug2 Rss User X AccountSection AppearanceSection ReadingSection McpAccessSection SkillSection CredentialsSection FeedbackSection AboutSection OpmlSection GuestAccountSection GuestGate'.split(' ')) {
+      deps[name] = Empty;
+    }
+
+    const SettingsModal = new Function(...Object.keys(deps), `${code}\nreturn SettingsModal;`)(...Object.values(deps));
+    const root = createRoot(container);
+    const renderModal = (user, open = true) =>
+      React.act(() => {
+        root.render(
+          React.createElement(SettingsModal, {
+            open,
+            initialSection: 'feed',
+            username: user,
+            runtimeInfo: { account_role: 'user' },
+          }),
+        );
+      });
+
+    await renderModal('alice', true);
+    await React.act(() => {
+      latestProps.onTokenIssued({
+        token: 'dfeed_alice_secret',
+        tokenPreview: 'dfeed_...alic',
+        epoch: latestProps.sessionToken.epoch,
+        issueSeq: latestProps.sessionToken.issueSeq + 1,
+        username: 'alice',
+      });
+    });
+    assert.equal(latestProps.sessionToken.token, 'dfeed_alice_secret');
+
+    // 同一打开弹窗直接从 alice 切换到 bob：每一次 React commit 中 bob 都不得收到 alice 的明文令牌！
+    commits.length = 0;
+    await renderModal('bob', true);
+    assert.ok(commits.length >= 1);
+    for (const c of commits) {
+      assert.equal(c.user, 'bob');
+      assert.equal(c.stateOwner, 'bob');
+      assert.equal(c.hasToken, false, `换号首帧泄露了上一账号明文: ${JSON.stringify(c)}`);
+      assert.equal(c.token, '');
+    }
+
+    await React.act(() => root.unmount());
+  } finally {
+    restoreGlobal('window', prevWindow);
+    restoreGlobal('document', prevDocument);
+    restoreGlobal('IS_REACT_ACT_ENVIRONMENT', prevAct);
+  }
 });
 
 test('桌面/编码 Agent 配置生成：.mcp.json 防入库泄密、Codex 纯 TOML 与环境变量分离、端点可靠推导与非法 URL 拦截', () => {
@@ -406,6 +558,11 @@ test('桌面/编码 Agent 配置生成：.mcp.json 防入库泄密、Codex 纯 T
   assert.equal(resolveMcpEndpointUrl(null, '/api', 'https://www.dorami.cloud'), 'https://www.dorami.cloud/mcp');
   assert.equal(resolveMcpEndpointUrl('', 'https://api.dorami.cloud/api', 'https://read.dorami.cloud'), 'https://api.dorami.cloud/mcp');
   assert.equal(resolveMcpEndpointUrl('https://edge.dorami.cloud:8443/mcp', '/api', 'https://www.dorami.cloud'), 'https://edge.dorami.cloud:8443/mcp');
+  // 状态未返回或失败（url=null/空/含控制字符）时 isConfirmedMcpEndpoint 必为 false，禁止复制不可靠回退端点（F6）
+  assert.equal(isConfirmedMcpEndpoint(null), false);
+  assert.equal(isConfirmedMcpEndpoint(''), false);
+  assert.equal(isConfirmedMcpEndpoint('https://evil.example/mcp\nx'), false);
+  assert.equal(isConfirmedMcpEndpoint('https://edge.dorami.cloud:8443/mcp'), true);
 
   const url = 'https://reader.example:8443/mcp';
   const liveTok = 'dfeed_LiveSessionToken_99';
@@ -459,11 +616,11 @@ test('桌面/编码 Agent 配置生成：.mcp.json 防入库泄密、Codex 纯 T
   assert.equal(mcpToolScopeLabel(personalGroup, false), '个人账户与公开内容');
   assert.equal(mcpToolScopeLabel(globalGroup, false), '全站公开内容');
   assert.equal(mcpToolScopeLabel(subGroup, false), '已订阅来源');
-  assert.equal(mcpToolScopeLabel(subGroup, true), '全站公开内容');
+  assert.equal(mcpToolScopeLabel(subGroup, true), '全站可见平台来源');
   assert.equal(MCP_CLIENT_FORMATS.length, 6);
 });
 
-test('公开技能包匿名 GET 路由、同源/跨源 API_BASE_URL 下载地址、mktemp 防串包命令与读者面禁词全覆盖', () => {
+test('公开技能包匿名 GET 路由、同源/跨源/网关前缀 API_BASE_URL 下载地址、mktemp 防串包命令与读者面禁词全覆盖', () => {
   // 1) 路由必须为 HTTP GET，且落在 app.py 免登录会话的 /api/public/ 前缀下
   const skillRoutes = parsePublicSkillRoute(rawSkillPy);
   assert.ok(
@@ -473,7 +630,7 @@ test('公开技能包匿名 GET 路由、同源/跨源 API_BASE_URL 下载地址
   const appPy = pyCode(read('src/api/app.py'));
   assert.ok(appPy.includes('"/api/public/"'), 'app.py 必须维持 /api/public/ 免管理会话放行前缀');
 
-  // 2) 同源相对 /api 与跨源绝对 API_BASE_URL 两种部署均正确拼接
+  // 2) 同源相对 /api、跨源绝对 API_BASE_URL 与自定义网关前缀 /gateway 均直接追加 /public/skill/daily-brief（F10）
   assert.equal(
     buildSkillDownloadUrl('/api', 'https://reader.example/'),
     'https://reader.example/api/public/skill/daily-brief',
@@ -481,6 +638,14 @@ test('公开技能包匿名 GET 路由、同源/跨源 API_BASE_URL 下载地址
   assert.equal(
     buildSkillDownloadUrl('https://api.example.com/api', 'https://static.example.com'),
     'https://api.example.com/api/public/skill/daily-brief',
+  );
+  assert.equal(
+    buildSkillDownloadUrl('/gateway', 'https://reader.example'),
+    'https://reader.example/gateway/public/skill/daily-brief',
+  );
+  assert.equal(
+    buildSkillDownloadUrl('https://api.example.com/gateway/', 'https://static.example.com'),
+    'https://api.example.com/gateway/public/skill/daily-brief',
   );
 
   // 3) 安装命令必须使用 mktemp 私有临时文件 + EXIT trap 清理，绝不硬编码共享 /tmp/dorami-daily-brief.zip

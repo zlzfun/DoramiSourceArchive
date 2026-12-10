@@ -69,10 +69,10 @@
 
 ### Wave 3:「设置 → 接入集成」桌面/编码 Agent 零摩擦接入与对账守卫(第三批,本批完成)
 
-- 新增前端单一事实来源 `frontend/src/utils/mcpTools.js` + 源码对账测试 `frontend/test/mcpTools.test.mjs`(直接解析 `src/mcp_server.py`、`src/services/token_usage.py` 与 `src/api/skill_router.py`,逐项核验 13 个工具、4 个 Prompt、必填/可选参数顺序、只读注解、鉴权作用域、交付计量通道与读者面禁用架构词守卫);
-- `SettingsModal.jsx` 维护单次弹窗会话内的刚签发明文 `dfeed_` 令牌态(关闭设置或切换账户立即清空),使在「聚合接口」签发/重置令牌后紧接着切换到「MCP 接入」即可一键复制已预填真实令牌的配置;
-- `McpAccessSection.jsx` 新增 `Claude CLI`(`claude mcp add --transport http`,Shell 单引号字面量防展开)与 `Claude / Cursor`、`Codex`、`OpenCode`、`URL` 五档切换,按取数范围分组渲染全部 13 个工具与 4 个快捷提示词,并将 `.tool-row` 首列放宽至 `196px` 避免长工具名断词;
-- `SkillSection.jsx` 切换至免 Cookie 公开下载端点 `/api/public/skill/daily-brief`,支持 `Claude Code`(`~/.claude/skills/`)、`Codex`(`~/.codex/skills/`)、`Cursor`(`~/.cursor/skills/`)三档目录切换与终端一行 `curl + unzip` 安装命令复制;同步更新 `docs-site/features/integrations.md` 用户手册。
+- 新增前端单一事实来源 `frontend/src/utils/mcpTools.js` + 源码对账测试 `frontend/test/mcpTools.test.mjs`(配 4 项反向突变自检)与 `LIGHT_TESTS` 运行时对账测试 `tests/test_docs_index.py`(对照真实 `FastMCP` / `TestClient` 核验 13 个工具、4 个 Prompt、必填/可选参数顺序、只读注解、单一鉴权解析器、双路径计量、`GROUP_MCP` 归组、匿名 GET 公开技能包路由与读者面禁用架构词守卫);
+- `SettingsModal.jsx` 单点维护带会话代次(`epoch`)、签发版本(`issueSeq`)与账号归属的 `sessionToken` 状态机,并通过 `projectVisibleSessionToken` 在渲染期同步按当前 `open` 与 `username` 屏蔽旧明文(消除 `useEffect` 执行前的单帧串号窗口);
+- `McpAccessSection.jsx` 提供 `Claude CLI`(`claude mcp add --scope user`)、`.mcp.json`(主框恒写 `Bearer ${DORAMI_TOKEN}` 防入库泄密 + 次框 `export`)、`Cursor`、`Codex`(纯无令牌 TOML 主框 + `export` 次框)、`OpenCode`、`URL`(Claude Desktop 自定义连接器 + 请求头)六档切换,区分状态读取失败与服务已停止且仅在确认有效端点后开放复制,按取数范围分组渲染全部 13 个工具与 4 个快捷提示词(首列 `196px` 防长名断词,精确说明管理员 `dfeed_` 文章直取与凭据过滤工具的边界);
+- `SkillSection.jsx` 按钮与子 Shell `mktemp + EXIT trap` 安装命令统一按 `API_BASE_URL` 构造公开端点 `${apiRoot}/public/skill/daily-brief`(兼容同源 `/api`、跨源 API 与自定义网关前缀 `/gateway`),支持 `Claude Code`(`~/.claude/skills/`)、`Codex`(`~/.codex/skills/`)、`Cursor`(`~/.cursor/skills/`)三档切换;同步更新 `docs-site/features/integrations.md` 与 `set-skill.png` 截图。
 
 ## 5. 检视记录
 
@@ -149,5 +149,14 @@
 - **F2 + F12(P1/P3,带凭据自定源交付边界与管理员范围文案统一)**:`McpAccessSection` 折叠说明改按真实账号角色 `adminScope` 分支(管理员切阅读器界面时与范围签一致),并连同 `docs-site/features/integrations.md` 如实区分「本人订阅文章接口返回本人已订阅的全部可见源(含本人订阅的自定源)」与「个人偏好/早报/兴趣/收藏、播客原稿及全站热点/精选自动剔除隐藏源与带私有凭据源」;`reader-distribution.md` 明确拆列 1 个可选令牌目录工具、5 个订阅域工具与 7 个 `dfeed_` 专属工具。
 - **F3 + F7 + F8(P1/P2,客户端配置规范与入库泄密防护)**:`MCP_CLIENT_FORMATS` 拆分为 6 档精确格式——`Claude CLI` 显式加 `--scope user` 写入本机用户级配置;`项目 .mcp.json`(`claude_project`)主框恒定输出 `Bearer ${DORAMI_TOKEN}` 绝不写入个人真令牌(防入库提交泄密,环境变量命令由次框独立复制,F3);`Cursor` 单独成档(移除不兼容该 JSON 的 `Cline` / `Windsurf` / `Claude Desktop` 标签,`Claude Desktop` 自定义连接器归入带 Bearer 凭据次框的 `URL` 档,F7);`Codex` 主框仅输出不含明文注释的纯 TOML(并校验 URL 不含换行或控制字符),`export DORAMI_TOKEN=...` 拆至独立可复制次框(F8)。
 - **F6 + F9 + F10(P2,可靠端点推导、`API_BASE_URL` 跨源技能下载与 `mktemp` 防串包)**:新增 `resolveApiRoot` 与 `resolveMcpEndpointUrl`,在 `/api/mcp/status` 尚未返回前禁用配置复制且回退地址由 `API_BASE_URL` + 当前站点 origin 推导(不再盲退到 `127.0.0.1:8088`,F6);`SkillSection` 按钮下载与终端命令统一走 `buildSkillDownloadUrl(API_BASE_URL, origin)` 兼容同源代理与跨源 API 部署(F10),终端安装命令改用子 Shell `mktemp -t dorami-skill.XXXXXX` + `EXIT` trap 清理避免并发 `/tmp` 串包(F9)。
-- **F11(P2,前后端双端实质契约对账守卫)**:`frontend/test/mcpTools.test.mjs` 新增对 `_READONLY_ANNOTATIONS` 四项布尔真值、每工具唯一鉴权解析器、`ok=False`/`True` 双路径计量、`token_usage.channel_group` 的 `GROUP_MCP("mcp")` 返回分支、`@router.get("/api/public/skill/daily-brief")` HTTP 方法及 JSX 全文禁词的解析与反向突变自检;同时在 `tests/test_mcp.py` 新增 `test_frontend_mcp_tools_manifest_matches_live_fastmcp_and_metering` 对照真实运行的 `FastMCP.list_tools()` / `list_prompts()` schema 与匿名 HTTP `GET`(及 `POST -> 405`)核验。
+- **F11(P2,前后端双端实质契约对账守卫)**:`frontend/test/mcpTools.test.mjs` 新增对 `_READONLY_ANNOTATIONS` 四项布尔真值、每工具唯一鉴权解析器、`ok=False`/`True` 双路径计量、`token_usage.channel_group` 的 `GROUP_MCP("mcp")` 返回分支、`@router.get("/api/public/skill/daily-brief")` HTTP 方法及 JSX 全文禁词的解析与反向突变自检;同时在 `LIGHT_TESTS` 包含的 `tests/test_docs_index.py` 新增 `test_frontend_mcp_tools_manifest_matches_live_fastmcp_and_metering` 对照真实运行的 `FastMCP.list_tools()` / `list_prompts()` schema 与匿名 HTTP `GET`(及 `POST -> 405`)核验。
 - **F13 + F14 + F15(P3,工具说明精确化、无障碍 `aria-pressed` 与手册截图同步)**:`get_article` 写明「可交付正文(受限论文返回摘要)」,`today_brief` 区分今日早报与历史定界日报(F13);移除 `SkillSection` 目录行重复的客户端胶囊并为两处 `.mini-seg-btn` 补齐 `aria-pressed`(F14);在隔离沙箱实测后同步更新 `docs-site/features/images/set-skill.png` 截图与归档记录(F15)。
+
+### Wave 3 · R2(`codex exec` `gpt-6.2-astra` `xhigh`,复检 `dfb5819a..1d320260`,8/15 关闭、收口余下 7 项边界与文档对齐)
+
+- **F1(P1,渲染期同步账号/开关屏蔽消除单帧串号窗口)**:新增 `projectVisibleSessionToken(sessionToken, { isOpen, currentUsername })`,在 `SettingsModal` 渲染期同步校验 `open` 与 `username` 归属——同一打开弹窗从 Alice 切到 Bob 或关闭弹窗的第一帧 React 提交即对子组件返回空令牌态,不再等待被动 `useEffect` 下一轮提交才擦除,并在 `mcpTools.test.mjs` 补齐真实 `SettingsModal` React 提交序列测试。
+- **F2(P1,管理员 `dfeed_` 文章直取与凭据过滤工具的范围区分)**:将管理员「订阅检索与播客」范围签改为「全站可见平台来源」,并在 `McpAccessSection.jsx` 折叠说明、`docs-site/features/integrations.md` 及 `docs/architecture/reader-distribution.md` 中如实说明:管理员 `dfeed_` 在文章浏览/搜索/单篇/上下文接口对应 `resolve_all_visible_source_ids`(全站未隐藏平台来源、排除 `user_rss_*`,不按凭据属性二次过滤),而 `search_podcast_transcripts` 与跨源智能/精编/热点/收藏夹工具则额外剔除带私有凭据的来源。
+- **F5(P2,连续轮换时旧状态 GET 迟到防护)**:`sessionToken` 增加单调递增的 `issueSeq`,并在 `FeedTokenSection` 为状态查询维护 `statusReqSeqRef` 请求序号——轮换发起与成功时立即作废早先在途的 `fetchFeedToken()`,且 `reconcileSessionTokenWithServer` 严格核对 `{ reqEpoch, reqIssueSeq, currentUsername }`,杜绝第一次轮换的迟到状态响应清掉第二次轮换刚签发的有效明文。
+- **F6(P2,区分 MCP 状态读取失败与服务已停止)**:`McpAccessSection` 独立维护 `statusLoadFailed`(配「读取失败 + 重试」),请求失败不再伪装成 `{ enabled: false, url: null }` 的「已停止」态;新增 `isConfirmedMcpEndpoint(status?.url)`,仅在后端返回有效端点后才启用配置与端点复制按钮。
+- **F10(P2,自定义非 `/api` 结尾网关前缀下载路径对齐)**:`buildSkillDownloadUrl` 对齐 `api.js` 与 `feedEndpoints.js` 约定,直接在 `resolveApiRoot` 后拼接 `/public/skill/daily-brief`,消除 `API_BASE_URL=/gateway` 时多拼一层 `/api` 的问题。
+- **F12 + F15(P3,手册单订阅 `dsub_` 适用工具说明与归档记录校准)**:`docs-site/features/integrations.md` 补齐 7 个 `dfeed_` 专属工具、1 个可选令牌目录工具与 5 个兼容 `dsub_` 的「订阅检索与播客」工具分类说明(F12);修正本文 §4 六档客户端配置与 §5 `tests/test_docs_index.py` 测试落点描述(F15)。

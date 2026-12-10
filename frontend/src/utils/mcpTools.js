@@ -268,7 +268,7 @@ export const SKILL_TARGETS = [
 
 export function mcpToolScopeLabel(group, adminScope = false) {
   if (group.scope === 'personal') return '个人账户与公开内容';
-  if (group.scope === 'subscribed') return adminScope ? '全站公开内容' : '已订阅来源';
+  if (group.scope === 'subscribed') return adminScope ? '全站可见平台来源' : '已订阅来源';
   return '全站公开内容';
 }
 
@@ -318,14 +318,21 @@ export function resolveApiRoot(apiBaseUrl = '/api', locationOrigin = '') {
 }
 
 /**
- * 解析可靠 MCP 端点：优先采用后端 `/api/mcp/status` 返回的 `statusUrl`，
- * 状态读取失败或为空时从 `API_BASE_URL` + 当前站点 origin 推导（绝不盲退到 127.0.0.1:8088）。
+ * 判定后端 `/api/mcp/status` 是否已返回经过确认的有效 MCP 端点地址（未返回或读取失败时禁止复制配置）。
  */
-export function resolveMcpEndpointUrl(statusUrl, apiBaseUrl = '/api', locationOrigin = '') {
+export function isConfirmedMcpEndpoint(statusUrl) {
   const candidate = String(statusUrl ?? '').trim();
   // eslint-disable-next-line no-control-regex
-  if (candidate && !/[\u0000-\u001f\u007f]/.test(candidate)) {
-    return candidate;
+  return Boolean(candidate && !/[\u0000-\u001f\u007f]/.test(candidate));
+}
+
+/**
+ * 解析可靠 MCP 端点：优先采用后端 `/api/mcp/status` 返回的 `statusUrl`，
+ * 状态尚未返回时仅作展示占位推导（绝不盲退到 127.0.0.1:8088，且确认前禁用复制）。
+ */
+export function resolveMcpEndpointUrl(statusUrl, apiBaseUrl = '/api', locationOrigin = '') {
+  if (isConfirmedMcpEndpoint(statusUrl)) {
+    return String(statusUrl).trim();
   }
   const apiRoot = resolveApiRoot(apiBaseUrl, locationOrigin);
   const serviceRoot = apiRoot.replace(/\/api$/i, '');
@@ -434,10 +441,7 @@ export function buildMcpClientConfig(kind, mcpUrl, plainToken = '') {
 
 export function buildSkillDownloadUrl(apiBaseUrl = '/api', locationOrigin = '') {
   const apiRoot = resolveApiRoot(apiBaseUrl, locationOrigin);
-  if (/\/api$/i.test(apiRoot)) {
-    return `${apiRoot}${PUBLIC_SKILL_SUBPATH}`;
-  }
-  return `${apiRoot}${PUBLIC_SKILL_PATH}`;
+  return `${apiRoot}${PUBLIC_SKILL_SUBPATH}`;
 }
 
 export function buildSkillInstallCommand(apiBaseUrl = '/api', locationOrigin = '', targetKey = 'claude') {
@@ -452,11 +456,12 @@ export function buildSkillInstallCommand(apiBaseUrl = '/api', locationOrigin = '
   ].join(' && \\\n  ');
 }
 
-// ── 设置柜会话内明文令牌状态机（由 SettingsModal 单点持有，严防跨会话/跨账号迟到响应回写） ──
+// ── 设置柜会话内明文令牌状态机（由 SettingsModal 单点持有，严防跨会话/跨账号迟到响应回写与首帧串号） ──
 
-export function createEmptySessionTokenState(epoch = 0, username = '') {
+export function createEmptySessionTokenState(epoch = 0, username = '', issueSeq = 0) {
   return {
     epoch,
+    issueSeq,
     username: String(username || ''),
     token: '',
     tokenPreview: '',
@@ -466,7 +471,24 @@ export function createEmptySessionTokenState(epoch = 0, username = '') {
 
 export function resetSessionTokenState(prev, username = '') {
   const nextEpoch = (prev?.epoch || 0) + 1;
-  return createEmptySessionTokenState(nextEpoch, username);
+  const nextIssueSeq = (prev?.issueSeq || 0) + 1;
+  return createEmptySessionTokenState(nextEpoch, username, nextIssueSeq);
+}
+
+/**
+ * 渲染期同步投影：当弹窗已关闭或传入的当前账号与状态归属账号不一致时（例如换号后的第一次 React 渲染提交、
+ * useEffect 尚未运行前），立即对子组件屏蔽上一账号/上一会话的明文令牌。
+ */
+export function projectVisibleSessionToken(state, { isOpen, currentUsername }) {
+  const activeUser = String(currentUsername || '');
+  if (!isOpen || !state || !activeUser || state.username !== activeUser) {
+    return createEmptySessionTokenState(
+      (state?.epoch || 0) + 1,
+      activeUser,
+      (state?.issueSeq || 0) + 1,
+    );
+  }
+  return state;
 }
 
 export function applyIssuedSessionToken(prev, payload, { isOpen, currentUsername }) {
@@ -477,8 +499,12 @@ export function applyIssuedSessionToken(prev, payload, { isOpen, currentUsername
   if (!activeUser || String(payload.username || '') !== activeUser || prev.username !== activeUser) {
     return prev;
   }
+  const nextIssueSeq = Number.isInteger(payload.issueSeq)
+    ? payload.issueSeq
+    : (prev.issueSeq || 0) + 1;
   return {
     ...prev,
+    issueSeq: nextIssueSeq,
     token: String(payload.token),
     tokenPreview: String(payload.tokenPreview || ''),
     revealed: true,
@@ -490,8 +516,14 @@ export function setSessionTokenRevealed(prev, revealed) {
   return { ...prev, revealed: Boolean(revealed) };
 }
 
-export function reconcileSessionTokenWithServer(prev, serverStatus) {
+export function reconcileSessionTokenWithServer(prev, serverStatus, reqMeta = {}) {
   if (!prev?.token) return prev;
+  const { reqEpoch, reqIssueSeq, currentUsername } = reqMeta || {};
+  if (reqEpoch !== undefined && reqEpoch !== prev.epoch) return prev;
+  if (reqIssueSeq !== undefined && reqIssueSeq !== prev.issueSeq) return prev;
+  if (currentUsername !== undefined && String(currentUsername || '') !== prev.username) {
+    return prev;
+  }
   if (!serverStatus || serverStatus.exists === false) {
     return { ...prev, token: '', tokenPreview: '', revealed: false };
   }

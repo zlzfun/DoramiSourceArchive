@@ -49,27 +49,47 @@ export default function FeedTokenSection({
   const plainToken = sessionToken?.token || '';
   const revealed = Boolean(sessionToken?.revealed);
   const currentEpoch = sessionToken?.epoch ?? 0;
+  const currentIssueSeq = sessionToken?.issueSeq ?? 0;
+
+  const mountedRef = useRef(true);
+  const statusReqSeqRef = useRef(0);
+  const sessionMetaRef = useRef({ epoch: currentEpoch, issueSeq: currentIssueSeq });
+  useEffect(() => {
+    sessionMetaRef.current = { epoch: currentEpoch, issueSeq: currentIssueSeq };
+  }, [currentEpoch, currentIssueSeq]);
 
   const onServerStatusRef = useRef(onServerTokenStatus);
   useEffect(() => { onServerStatusRef.current = onServerTokenStatus; }, [onServerTokenStatus]);
 
   useEffect(() => {
-    let mounted = true;
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  useEffect(() => {
+    const reqSeq = ++statusReqSeqRef.current;
+    const { epoch: reqEpoch, issueSeq: reqIssueSeq } = sessionMetaRef.current;
+    setLoading(true);
     fetchFeedToken()
       .then((data) => {
-        if (mounted) {
+        if (mountedRef.current && reqSeq === statusReqSeqRef.current) {
           setFeedToken(data);
           setLoadFailed(false);
-          onServerStatusRef.current?.(data);
+          onServerStatusRef.current?.(data, { reqEpoch, reqIssueSeq });
         }
       })
       .catch((error) => {
-        if (mounted) setLoadFailed(true);
-        showToast?.(error.message || '获取聚合接口令牌失败', 'error');
+        if (mountedRef.current && reqSeq === statusReqSeqRef.current) {
+          setLoadFailed(true);
+          showToast?.(error.message || '获取聚合接口令牌失败', 'error');
+        }
       })
-      .finally(() => { if (mounted) setLoading(false); });
-    return () => { mounted = false; };
-  }, [showToast, reloadKey]);
+      .finally(() => {
+        if (mountedRef.current && reqSeq === statusReqSeqRef.current) {
+          setLoading(false);
+        }
+      });
+  }, [showToast, reloadKey, username]);
   const retryLoad = () => { setLoading(true); setReloadKey((key) => key + 1); };
 
   const copy = (text, key, label) => runAction(() => copyText(text), {
@@ -80,17 +100,22 @@ export default function FeedTokenSection({
   });
 
   const handleRotate = () => {
+    // 作废此前在途的状态读取请求，防止旧预览迟到覆盖刚签发的明文
+    statusReqSeqRef.current += 1;
     const reqEpoch = currentEpoch;
+    const nextIssueSeq = currentIssueSeq + 1;
     const reqUsername = username;
     return runAction(() => rotateFeedToken(), {
       showToast,
       setLoading: setRotating,
       success: '已生成 个人聚合令牌',
       onSuccess: (result) => {
+        if (!mountedRef.current) return;
         onTokenIssued?.({
           token: result.token,
           tokenPreview: result.token_preview,
           epoch: reqEpoch,
+          issueSeq: nextIssueSeq,
           username: reqUsername,
         });
         setFeedToken((prev) => ({
@@ -101,10 +126,13 @@ export default function FeedTokenSection({
           usage_calls: 0,
         }));
         setLoadFailed(false);
+        const refreshSeq = ++statusReqSeqRef.current;
         fetchFeedToken()
           .then((data) => {
-            setFeedToken(data);
-            onServerStatusRef.current?.(data);
+            if (mountedRef.current && refreshSeq === statusReqSeqRef.current) {
+              setFeedToken(data);
+              onServerStatusRef.current?.(data, { reqEpoch, reqIssueSeq: nextIssueSeq });
+            }
           })
           .catch(() => {});
       },
