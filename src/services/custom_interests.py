@@ -18,7 +18,7 @@ import uuid
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import func, or_, update
+from sqlalchemy import bindparam, func, literal_column, or_, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlmodel import Session, select
 
@@ -29,7 +29,7 @@ from models.custom_interests import (
 )
 from models.db import (
     AppSettingRecord, ArticleRecord, ArticleAnalysisRecord, ArticleTagAssignmentRecord,
-    PodcastTextArtifactRecord, PodcastTextPublicationRecord, UserRecord,
+    PodcastTextArtifactRecord, PodcastTextPublicationRecord, SourceConfigRecord, UserRecord,
 )
 from services import source_catalog, source_visibility, user_sources
 from services.article_time import in_time_window
@@ -397,16 +397,29 @@ def evaluate(condition: ConditionAST, title: str, body: str, *, usable=True):
     return outcome, {'reason': reason, 'groups': hits, 'title_groups': title_hits, 'excluded': excluded}
 
 
+def _sqlite_json_in(session: Session, col, values: list, param_name: str):
+    """在 SQLite 上用单参数 ``json_each`` 替代大 ``IN (...)``，避免超过连接绑定变量上限。"""
+    if session.connection().dialect.name == 'sqlite':
+        param = bindparam(param_name, json.dumps(values, ensure_ascii=False))
+        subq = select(literal_column('value')).select_from(func.json_each(param))
+        return col.in_(subq)
+    return col.in_(values)
+
+
 def evidence_assets(session: Session, articles):
     """Batch the existing fingerprint inputs without changing their serialization."""
+    from services.interest_governance_llm import trusted_source_metadata
+    from services.source_naming import friendly_source_names
+
     assets = {'analyses': {}, 'assignments': {}, 'publications': {}, 'sources': {}}
-    ids = list(dict.fromkeys(a.id for a in articles))
-    for offset in range(0, len(ids), 400):
-        chunk = ids[offset:offset + 400]
-        for row in session.exec(select(ArticleAnalysisRecord).where(ArticleAnalysisRecord.article_id.in_(chunk))).all():
+    ids = list(dict.fromkeys(a.id for a in articles if a.id))
+    if ids:
+        for row in session.exec(select(ArticleAnalysisRecord).where(
+                _sqlite_json_in(session, ArticleAnalysisRecord.article_id, ids, 'ci_asset_analyses_json'))).all():
             assets['analyses'][row.article_id] = row
         for row in session.exec(select(ArticleTagAssignmentRecord).where(
-                ArticleTagAssignmentRecord.article_id.in_(chunk)).order_by(ArticleTagAssignmentRecord.id)).all():
+                _sqlite_json_in(session, ArticleTagAssignmentRecord.article_id, ids, 'ci_asset_tags_json')).order_by(
+                ArticleTagAssignmentRecord.id)).all():
             assets['assignments'].setdefault(row.article_id, []).append(row)
         rows = session.exec(select(PodcastTextPublicationRecord, PodcastTextArtifactRecord).join(
             PodcastTextArtifactRecord,
@@ -414,39 +427,90 @@ def evidence_assets(session: Session, articles):
             & (PodcastTextArtifactRecord.episode_id == PodcastTextPublicationRecord.episode_id)
             & (PodcastTextArtifactRecord.kind == PodcastTextPublicationRecord.kind)
             & (PodcastTextArtifactRecord.authority_id == PodcastTextPublicationRecord.authority_id),
-        ).where(PodcastTextPublicationRecord.episode_id.in_(chunk),
+        ).where(_sqlite_json_in(session, PodcastTextPublicationRecord.episode_id, ids, 'ci_asset_pubs_json'),
                 PodcastTextPublicationRecord.status == 'published',
                 PodcastTextPublicationRecord.published_at.is_not(None),
                 PodcastTextPublicationRecord.kind.in_(['publisher_transcript', 'normalized_transcript']))).all()
         for pub, artifact in rows:
             assets['publications'].setdefault(pub.episode_id, []).append((pub, artifact))
+
+    unique_sids = list(dict.fromkeys(a.source_id for a in articles if a.source_id))
+    source_cfgs = {}
+    if unique_sids:
+        for cfg in session.exec(select(SourceConfigRecord).where(
+                _sqlite_json_in(session, SourceConfigRecord.source_id, unique_sids, 'ci_asset_sources_json'))).all():
+            source_cfgs[cfg.source_id] = cfg
+    f_names = friendly_source_names(unique_sids, session=session) if unique_sids else {}
     for article in articles:
         if article.source_id not in assets['sources']:
-            assets['sources'][article.source_id] = _source_metadata(session, article)
+            assets['sources'][article.source_id] = trusted_source_metadata(
+                session, article, source_configs=source_cfgs, friendly_names=f_names,
+            )
     return assets
 
 
 def current_matches(session: Session, username: str, *, condition_ids=None, article_ids=None, limit=2000, snapshot_cache=None, order_by_id=False):
+    from services import accounts
     from services.interest_governance_llm import current_verifier_policy, valid_verifier_policy
+
+    readable_all = sorted(all_readable_source_ids(session, username))
+    if not readable_all:
+        return []
+    if condition_ids is not None:
+        cond_list = [int(x) for x in condition_ids]
+        if not cond_list:
+            return []
+    else:
+        cond_list = None
+    if article_ids is not None:
+        art_list = [str(x) for x in article_ids if x]
+        if not art_list:
+            return []
+    else:
+        art_list = None
+
     policy = current_verifier_policy(session)
     query = select(Match, Condition, ArticleRecord).join(Condition, Condition.id == Match.condition_id).join(
         ArticleRecord, ArticleRecord.id == Match.article_id).where(
             Match.owner_username == username, Condition.owner_username == username,
             Condition.status == 'active', Match.condition_revision == Condition.revision,
             Match.matcher_version == MATCHER_VERSION, Match.outcome == 'core',
-            ArticleRecord.source_id.in_(all_readable_source_ids(session, username)))
-    if condition_ids is not None:
-        query = query.where(Condition.id.in_(list(condition_ids)))
-    if article_ids is not None:
-        query = query.where(ArticleRecord.id.in_(list(article_ids)))
+            _sqlite_json_in(session, ArticleRecord.source_id, readable_all, 'ci_readable_sources_json'))
+    if cond_list is not None:
+        query = query.where(_sqlite_json_in(session, Condition.id, cond_list, 'ci_cond_ids_json'))
+    if art_list is not None:
+        query = query.where(_sqlite_json_in(session, ArticleRecord.id, art_list, 'ci_article_ids_json'))
     ordering = (Match.id,) if order_by_id else (Match.updated_at.desc(), Match.id)
     rows = session.exec(query.order_by(*ordering)).all()
+    if not rows:
+        return []
     cache = snapshot_cache if snapshot_cache is not None else {}
     articles = {article.id: article for match, _, article in rows
                 if (article.id, evidence_binding_version(_decode(match.evidence_json))) not in cache}
     assets = evidence_assets(session, list(articles.values())) if articles else None
-    semantic_sources = {}
-    allowed = readable_source_ids(session, username, [article.source_id for _,_,article in rows])
+    row_sids = list(dict.fromkeys(article.source_id for _, _, article in rows if article.source_id))
+    allowed = readable_source_ids(session, username, row_sids)
+    user_rec = session.get(UserRecord, username)
+    user_semantic_ok = bool(
+        user_rec and user_rec.is_active and user_rec.ai_beta_enabled
+        and accounts.ai_beta_global_enabled(session)
+    )
+    ext_ai_allowed = set()
+    if user_semantic_ok and row_sids:
+        cfgs = {
+            c.source_id: c
+            for c in session.exec(select(SourceConfigRecord).where(
+                _sqlite_json_in(session, SourceConfigRecord.source_id, row_sids, 'ci_ext_ai_sources_json')
+            )).all()
+        }
+        for sid in row_sids:
+            cfg = cfgs.get(sid)
+            if cfg is None:
+                if not user_sources.is_user_source(sid):
+                    ext_ai_allowed.add(sid)
+            elif not user_sources.source_is_credentialed(cfg):
+                ext_ai_allowed.add(sid)
+    semantic_sources = {sid: (user_semantic_ok and sid in allowed and sid in ext_ai_allowed) for sid in row_sids}
     result = []
     for match, condition, article in rows:
         if article.source_id not in allowed:
@@ -475,9 +539,7 @@ def current_matches(session: Session, username: str, *, condition_ids=None, arti
                     or assessment.get('negative_example_indexes') != []):
                 continue
         if evidence.get('method') == 'semantic':
-            if article.source_id not in semantic_sources:
-                semantic_sources[article.source_id] = _semantic_allowed(session, username, article.source_id)
-            if not semantic_sources[article.source_id]:
+            if not semantic_sources.get(article.source_id, False):
                 continue
         fingerprint, _, _ = bound_evidence_snapshot(session, article, evidence, cache=cache, assets=assets)
         if fingerprint and match.fingerprint == fingerprint:

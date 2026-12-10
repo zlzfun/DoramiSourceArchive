@@ -459,6 +459,7 @@ READER_API_PREFIXES = (
     "/api/podcasts",
     "/api/reader",
     "/api/public/feed",
+    "/api/public/skill",
     "/api/public/subscriptions",
     "/api/skill",
     "/api/subscriptions",

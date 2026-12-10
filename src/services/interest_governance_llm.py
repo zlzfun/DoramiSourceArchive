@@ -187,7 +187,7 @@ def _interest_config(engine):
     return config if config.configured else None
 
 
-def trusted_source_metadata(session, article):
+def trusted_source_metadata(session, article, *, source_configs=None, friendly_names=None):
     """Project source-directory provenance, never the article's self-description.
 
     A configured label is evidence of configured publisher identity, not proof
@@ -197,8 +197,17 @@ def trusted_source_metadata(session, article):
     from models.db import SourceConfigRecord
     from services.source_naming import friendly_source_names
 
-    source = session.get(SourceConfigRecord, article.source_id)
-    name = (source.name if source else '') or friendly_source_names([article.source_id], session=session).get(article.source_id, '')
+    source = (
+        source_configs.get(article.source_id)
+        if source_configs is not None
+        else session.get(SourceConfigRecord, article.source_id)
+    )
+    fallback_name = (
+        friendly_names.get(article.source_id, '')
+        if friendly_names is not None
+        else friendly_source_names([article.source_id], session=session).get(article.source_id, '')
+    )
+    name = (source.name if source else '') or fallback_name
     host = ''
     if source:
         for url in (source.url, source.homepage_url, source.base_url):

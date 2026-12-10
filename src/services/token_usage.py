@@ -26,7 +26,7 @@ import datetime
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import text
+from sqlalchemy import and_, or_, text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlmodel import Session, func, select
 
@@ -252,9 +252,20 @@ def token_is_live(session: Session, token_hash: str) -> bool:
     ).first() is not None:
         return True
     return session.exec(
-        select(ReaderSubscriptionRecord.id).where(
+        select(ReaderSubscriptionRecord.id)
+        .outerjoin(UserRecord, UserRecord.username == ReaderSubscriptionRecord.owner_username)
+        .where(
             ReaderSubscriptionRecord.token_hash == token_hash,
             ReaderSubscriptionRecord.is_active == True,  # noqa: E712
+            or_(
+                ReaderSubscriptionRecord.owner_username.is_(None),
+                func.trim(ReaderSubscriptionRecord.owner_username) == "",
+                and_(
+                    UserRecord.username.is_not(None),
+                    UserRecord.is_active == True,  # noqa: E712
+                    UserRecord.role != "guest",
+                ),
+            ),
         )
     ).first() is not None
 

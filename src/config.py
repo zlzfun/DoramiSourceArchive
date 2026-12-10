@@ -107,6 +107,9 @@ class ServerConfig:
     # 安全默认：reload 默认关闭，开发环境由 config/backend.ini 显式 `reload = true` 开启；
     # 生产再由 main.py 的 NODE_ENV 守卫兜底强制关闭。避免漏配时误开 reload。
     reload: bool = False
+    # 可选的权威对外基址与允许的 Host 白名单（公开技能包等携带令牌的外发链接优先取此配置，防 Host 注入）
+    public_base_url: str = ""
+    allowed_hosts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1137,6 +1140,16 @@ def load_config() -> AppConfig:
             host=parser.get("server", "host", fallback="127.0.0.1"),
             port=parser.getint("server", "port", fallback=8088),
             reload=parser.getboolean("server", "reload", fallback=True),
+            public_base_url=(
+                os.getenv("DORAMI_PUBLIC_BASE_URL")
+                or parser.get("server", "public_base_url", fallback="")
+            ).strip(),
+            allowed_hosts=tuple(
+                _csv(
+                    os.getenv("DORAMI_ALLOWED_HOSTS")
+                    or parser.get("server", "allowed_hosts", fallback="")
+                )
+            ),
         ),
         runtime=RuntimeConfig(
             role=_runtime_role(runtime_role),

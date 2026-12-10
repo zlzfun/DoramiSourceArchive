@@ -20,7 +20,7 @@
 
 ## 2. 拍板决策与红线
 
-1. **零向量、服务端零额外 LLM / 付费调用**:全部工具仅做 SQLite / FTS5 读取投影(个人早报首版 ensure 为纯确定性选篇,标题本地化仅走已有缓存或既有受控逻辑;播客工具绝不触发音频下载、ASR 或 TTS),检索规划与总结由客户端 Agent 自身承担。
+1. **零向量、服务端零额外 LLM / 付费调用**:全部工具仅做 SQLite / FTS5 读取投影(`get_personal_brief` 100% 纯只读、绝不调用 `_ensure` 或触发标题本地化模型翻译;播客工具绝不触发音频下载、ASR 或 TTS),检索规划与总结由客户端 Agent 自身承担。
 2. **作用域与安全单一咽喉**:
    - `browse_articles` / `search_articles` / `get_article` / `get_rag_context` 及 `/api/public/feed/articles` 保持严格订阅域契约不变(admin 令牌为全站公开可见源);
    - 新增的 `get_personal_brief` 与 `query_interest_matches` 对齐站内早报/兴趣透镜口径(允许覆盖全站公开可见源中的兴趣命中);
@@ -41,7 +41,7 @@
 
 ## 4. 分波实施范围
 
-### Wave 1:MCP 基础修缮、检索引擎提质、只读注解与热点事件工具(第一批)
+### Wave 1:MCP 基础修缮、检索引擎提质、只读注解与热点事件工具(第一批,PR #363 已合入 `main` `2feaeeee`)
 
 - 版本切开发版 `3.72.0-alpha`(`src/version.py` / `pyproject.toml` / `uv.lock`);
 - **修复 `browse_articles` 的 `source_id` 失效缺陷**:将 `_browse_articles_impl` 的 `elif source_id:` 修正为并列过滤;当 MCP 调用指定了合法公开可见来源但不在当前令牌订阅集内时,返回结构化 `source_not_subscribed` 提示(不泄露隐藏源与他人私有 `user_rss_*`);
@@ -54,11 +54,18 @@
 - **全面声明 `ToolAnnotations(readOnlyHint=True, ...)`** 并将 `MCP_TOOLS_MANIFEST` 收敛至 `src/mcp_server.py` 单点导出,补齐与 `FastMCP.list_tools()` 的对账单测;
 - **热点事件上云(推进 #223)**:新增 `get_hot_events` 与 `get_event_detail`(仅认 `dfeed_` 个人聚合令牌,复用 `services/event_board.read_board` / `read_event` 并接入 `token_delivery_usage` 计量)。
 
-### Wave 2:「我关心的内容」智能层工具、播客原稿片段检索、MCP Prompts 与技能包 v2(第二批,待开工)
+### Wave 2:「我关心的内容」智能层工具、播客原稿片段检索、MCP Prompts 与技能包 v2(第二批,实现完成待检视)
 
-- 新增 `get_my_preferences`、`get_personal_brief`、`query_interest_matches`、`get_curated_digest`、`search_podcast_transcripts`、`list_favorites`;
-- 注册 `@mcp.prompt()` 快捷交互提示词(`what_i_care_about`、`today_brief`、`hot_events`、`topic_deep_dive`);
-- 重构技能包为渐进式取数幕僚技能,修复 Header 鉴权误索令牌问题,并提供免 Cookie 公开下载端点 `/api/public/skill/daily-brief` 以支持终端一行安装。
+- 修复 `services/article_time.py` 小写 `'z'` RFC 3339 时间戳归一化(Wave 1 R4 观察项收口);
+- 新增 6 个纯只读智能工具(MCP 工具总数扩至 13 个,全部 `async` + `run_in_threadpool` + `_READONLY_ANNOTATIONS` + 前置参数/NUL 校验 + 含凭证私有源 `external_ai_allowed_source_ids` 统一剥离 + `token_delivery_usage` 计量):
+  - `get_my_preferences`(`dfeed_`):真实订阅清单(不含隐藏源、退役源与含凭证私有源,不透出 feed URL)、规范兴趣标签、自定义语义兴趣及今日个人早报就绪状态;
+  - `get_personal_brief`(`dfeed_`):100% 纯只读读取指定日期已落库的个人早报(不触发 `_ensure` 与标题翻译;未生成时返回 `not_started` + `latest_available_date` + `fallback_hint`),支持按中文板块名或 `SelectionLane` 通道名过滤,并彻底剥离含凭证私有源条目/关联来源/待就绪来源与自定义兴趣回执计数;
+  - `query_interest_matches`(`dfeed_`):跨全站公开可见源 + 本人非凭证自定源联合召回规范兴趣标签(`public_interest_predicate`,相关度 ≥ 0.8;支持显式传 `tag_codes` 代码/名称/别名)与当前有效自定义语义兴趣命中(`custom_interests.current_matches` + `safe_evidence`);
+  - `get_curated_digest`(`dfeed_`):免单独订阅直取 `daily_brief`(公共日报)或 `trending_picks`(GitHub 本周精选)最新期或指定 `YYYY-MM-DD` / `YYYY-Www` / 文章 ID 期次;
+  - `search_podcast_transcripts`(`dfeed_` / `dsub_`):仅检索订阅域内已发布的 `publisher_transcript` / `normalized_transcript` 分块(最多 16 词组轮询合并,未建索引前纯只读免写锁),单集最多返回 3 段 ≤ 800 字精确片段窗口 + AI 速读,零音频下载与零付费 ASR/TTS;
+  - `list_favorites`(`dfeed_`):按收藏时间倒序浏览/检索个人收藏夹(对管理员与普通用户一律无条件排除隐藏源、未授权 `user_rss_*` 与含凭证私有源),支持 `shape`、`source_id`、短词增强 `search` 与分页;
+- 注册 4 个 `@mcp.prompt()` 快捷交互提示词(`what_i_care_about`、`today_brief`、`hot_events`、`topic_deep_dive`)并导出 `MCP_PROMPTS_MANIFEST`;
+- 重构技能包 `src/skill_templates/dorami-daily-brief/SKILL.md` 为涵盖 13 个 MCP 2.0 工具的渐进式取数情报技能(明确禁止在 MCP 已由 Header 鉴权时盲目向用户索要明文令牌),并新增免 Cookie 公开下载端点 `GET /api/public/skill/daily-brief`(纳入 `READER_API_PREFIXES`,在 `role=collector` 下返回 403)。
 
 ### Wave 3:「设置 → 接入集成」桌面/编码 Agent 零摩擦接入与对账守卫(第三批,待开工)
 
@@ -94,3 +101,41 @@
 ### Wave 1 · R3 / R4(`codex exec` `gpt-6.2-astra` `xhigh`,终审结论:**同意合入**)
 
 - R3 确认 `F6`(16 词组 × 2,500 来源仅 336 个绑定参数)、`F13`、`F14`、`F16` 全部关闭,指出 `F15` 毫秒截断在微秒级边界存在 400μs 误差;提交 `15c82fd5` 升级为 6 位微秒 `dorami_utc_iso` 后 R4 复检通过、同意合入(非阻塞观察项:`services/article_time.py` 仅转换大写 `Z` 未处理小写 `z`,记观察期)。
+
+### Wave 2 · R1(`codex exec` `gpt-6.2-astra` `xhigh`,基线 `2feaeeee` → `fc73a628`,0 P0 / 5 P1 / 10 P2 / 2 P3)
+
+17 条意见逐条核实后全部接受并批量修复:
+
+- **F1(P1,个人早报冻结版实时三重权限过滤)**:`_get_personal_brief_impl` 在过滤含凭证源(`_external_ai_allowed_sources_batch`)之外,同步施加 `reader_unavailable_source_ids`(出刊后被隐藏的源)与 `unauthorized_user_source_ids`(读者已退订/停用的 `user_rss_*`),全量裁剪 `expected_source_ids`、`due_source_ids`、重算后的 `readiness.sources` / `readiness.analysis`、正文 `items` 及 `related_sources`;剥离发生时连续重排 `position`(`0..N-1`)、移除 `breaking.source_count` 并置 `selection_stats = None`,避免出刊后隐藏或退订的来源在早报出口残留。
+- **F2(P1,#41 受限交付论文自定义兴趣引文隔离)**:新增 `_sanitize_mcp_interest_evidence`,在 `query_interest_matches` 与 `get_personal_brief`(`interest_matches` + `interest_evidence`)双出口将 `safe_evidence` 引文按 `delivery_body(article)` + 标题二次校验;落在读者面全文 HTML 提取区但不在允许外发摘要内的句子一律剔除,全空时回退 `redaction="evidence_unavailable"`。
+- **F3(P1,停用/删号账户的单订阅 `dsub_` 拦截)**:`token_usage.token_is_live`、`resolve_subscription_by_token`、`resolve_token_identity`、`resolve_explicit_subscribed_sources_by_token`、`resolve_subscription_sources_by_token` 及内置 `_default_*` 兜底统一对 `ReaderSubscriptionRecord.owner_username` 外连接校验 `UserRecord`(`owner_username == ""` 历史无归属令牌放行公开源;有归属令牌要求账户存在、`is_active == True` 且 `role != "guest"`),并在 `source_not_subscribed` 提示分支前优先拦截停用令牌记入 `rejected`。
+- **F4(P1,公共日报成员来源实时可见性重投影)**:新增 `_project_mcp_daily_brief`,按当前 `reader_unavailable_source_ids` 核验 `daily_brief` 扩展元数据中的 `items`、`merged_ids`/`extra_sources`、附录 `included_article_ids` 与 `content_recommendations`;当任一收录来源出刊后被隐藏时,过滤不可见条目并用 `daily_brief._render_brief_markdown` 确定性重渲染 Markdown 正文与收录/分类计数(`edition`、`summary`、`recent_editions` 同步更新);缺少结构化归属的旧版日报在存在隐藏非系统源时安全省略 `content`(`omitted_unattributed_legacy=True`)。
+- **F5 + F9 + F12 + F15(P1/P2/P3,播客原稿检索 100% 纯只读与召回/窗口加固)**:从 `src/mcp_server.py` 彻底移除 `podcast_qa._ensure_indexes`,消除冷启动/过期索引下 `BEGIN IMMEDIATE` 写锁与写表副作用(`PRAGMA query_only=ON` 与外部持写锁场景全程零阻塞返回):已就绪分块经 `json_each` 关联 `ArticleRecord` 并将日期上下界下推至 `LIMIT` 之前(消除 `>500` 集窗口漏召回,F9);未建索引或分块过期的已发布原稿走有界内存只读扫描 `_mcp_search_cold_podcast_publications_readonly`(F5);补齐严格日期格式/上下界顺序校验与小写 `t`/`z` 归一化(F12);`_extract_podcast_snippets` 改为在等长 `normalize_for_search(chunk_text)` 上定位命中词并向后裁剪左边界,保证排版连字符(`U+2011` 等)不漏片段且多片段严格 0 字符重叠(F15)。
+- **F6(P2,公开技能包下载 `Host` 白名单与可信反代基址)**:`ServerConfig` 新增 `public_base_url` / `allowed_hosts`(`DORAMI_PUBLIC_BASE_URL` / `DORAMI_ALLOWED_HOSTS`),`proxy_headers.derive_public_base_url` 优先取权威配置基址,其次仅在可信反代对端采信 `X-Forwarded-Host` / `X-Forwarded-Port` / `X-Forwarded-Proto`(保留非默认端口),严格校验 RFC 3986 `host[:port]` 语法与 `allowed_hosts`(畸形或不在白名单直接 `HTTP 400`),并在 `SKILL.md` 命令模板中支持 `${DORAMI_BASE_URL:-{BASE_URL}}` 覆盖。
+- **F7 + F8(P2,URL 自定源名称脱敏与平台凭证源存在性隔离)**:`_safe_mcp_source_name` / `_safe_mcp_source_names`(非静态源单次查 `source_configs`)将未填自定名称(`cfg.name == cfg.url`)的自定源统一脱敏为纯主机名(同步替换早报 `selection_reason` 中的原始 URL,F7);`_list_sources_impl` 过滤 `source_is_credentialed` 配置源,防止未订阅提示分支泄露无 `user_rss_` 前缀的平台凭证源存在性(F8)。
+- **F10 + F14(P2,低绑定变量上限兼容与兴趣近期排序)**:`custom_interests.{evidence_assets,current_matches}`、`source_naming._config_source_names`、`_mcp_content_shape_condition` 与批量源元数据预取统一改走单参数 `json_each`(SQLite 变量上限设为 32 时百源查询照常通过),且 `query_interest_matches` 先在 SQL 按日期/来源/评分预筛候选文章 ID(F10);`recent` 排序与 `score` 并列决胜统一改用 `func.dorami_utc_iso(publish_date).desc()` 并追加 `now + 5min` 上界拦截未来异常日期霸榜(F14)。
+- **F11(P2,布尔冒充数值拦截与超大 `skip` 防溢出)**:全部 `@mcp.tool` 数值/布尔入参切换为严格类型(`StrictInt` / `StrictBool` / `_McpFloat`),拒绝 `True`/`False` 冒充整数或浮点数(零成功调用入账);`skip` 增加 SQLite 有符号 64 位上界校验防止 `OverflowError`。
+- **F13(P2,`trending_picks` 历史按日 ID 兼容与 `9999-12-31` 防溢出)**:`_safe_trending_week_bounds` 捕获极值日期溢出,并在按 `YYYY-Www` 未命中周刊 ID 时回退匹配该 ISO 周区间内的旧版按日 `trending_picks_YYYY-MM-DD` 记录。
+- **F16 + F17(P3,跨连续空版定位可读早报与历史日期 Prompt 定界)**:`_latest_ready_brief_date` 在 SQL 层排除空偏好版面并循环翻页,跨任意数量连续空版仍能定位最近可读日期(F16);`today_brief` 在传入历史日期时改为调用定界到该日的 `browse_articles` 与 `get_curated_digest`,不再混入滚动 `query_interest_matches` 或今日 24h `get_hot_events`(F17)。
+
+### Wave 2 · R2(`codex exec` `gpt-6.2-astra` `xhigh`,复检 `fc73a628..f3bf3db8`,8/17 关闭、补齐余下 9 项边界)
+
+- **F3(P1,历史无归属 `dsub_` 全入口收窄公开源)**:新增 `feed_service.effective_dsub_source_ids` 与 `_narrow_ownerless_dsub_scope`,将 `owner_username == ""` 的历史单订阅令牌在共享范围解析层及 HTTP 单订阅交付/检索层统一收窄为允许外发的公开非凭证源(剥离全部 `user_rss_*` 与含凭证源),消除 `browse_articles` / `get_article` / `search_articles` / `list_sources` 的无归属令牌私有源访问口。
+- **F4(P1,公共日报扩展白名单、空 `items=[]` 历史版保护与往期 `article_id`/`meta` 对齐)**:`_build_public_daily_brief_extensions` 仅按公开白名单字段构造 `extensions`(彻底杜绝 `translation_zh` / `summary_zh` 等缓存带出已隐藏成员译文);`items=[]` 且无可核对成员 ID 但携带非空正文的历史版统一归入 `omitted_unattributed_legacy=True` 省略正文;`recent_editions` 按 `list_periods` 真实键名(`article_id` / `meta`)复用同一次投影更新计数。
+- **F6(P1,IPv6 zone ID 拦截、Shell 单引号字面量与 Uvicorn `ProxyHeadersMiddleware` 端口保留)**:`parse_strict_authority` 显式拒绝 `%`(含 IPv6 zone ID `scope_id`)与一切 Shell 元字符并校验 `_SAFE_ORIGIN_RE`,`SKILL.md` 改为单引号字面量 `DEFAULT_DORAMI_BASE='{BASE_URL}'`;`derive_public_base_url` 兼容 `ProxyHeadersMiddleware` 采信 `X-Forwarded-For` 改写 `scope["client"] = (ip, 0)` 后的可信反代判定,完整保留 `X-Forwarded-Port: 8443`。
+- **F1 + F7(P2,重大事件 `selection_reason` 来源数与 `snapshot.selection_reason` 内嵌 URL 清洗、分区过滤后 `position` 重排)**:同时清洗顶层与 `snapshot.selection_reason` 中的内嵌 feed URL 并在来源裁切后移除冻结的「N 家来源同时报道，」计数子句;`position` 连续重排(`0..N-1`)移至 `section` 过滤之后。
+- **F9(P2,冷/过期播客原稿分批只读扫描)**:`_mcp_search_cold_podcast_publications_readonly` 改为以 64 篇为批次循环扫描并释放非命中文本对象,峰值内存有界且超过 64 篇同日冷原稿不漏召回。
+- **F10(P2,主分与内容类型表达式单参数化)**:在 SQLite 连接上注册确定性函数 `dorami_item_kind` 与 `dorami_primary_score`(共享单 JSON 绑定参数 `mcp_source_kinds_json`),消除 `kind_expr` 数百个 `IN` 绑定变量重复展开,`SQLITE_LIMIT_VARIABLE_NUMBER=32` 下 `min_score` + `sort_by="score"` + `kind` 全链路通过。
+- **F12(P2,极值日期上下界防溢出)**:`article_time.parse_article_time` 与 `_parse_strict_date_bound` 捕获时区换算 `OverflowError`(`0001-01-01` 下界安全夹紧,`9999-12-31T23:59:59-05:00` 超界偏移返回参数校验错误且零成功入账)。
+- **F13(P2,`trending_picks` 周刊精确匹配优先于同周旧按日回退)**:期次查询按「精确 ID → 精确日期 → 规范周 ID → 周区间回退」四级优先级排序,同周并存时 `YYYY-Www` 稳定命中周刊记录。
+
+### Wave 2 · R3(`codex exec` `gpt-6.2-astra` `xhigh`,复检 `f3bf3db8..a616d44f`,5/9 关闭、收口余下 4 项边界)
+
+- **F6(P1,Uvicorn 原生 HTTPS 直连对端信任判定)**:移除 `skill_router.derive_public_base_url` 中按 `scheme == "https"` 推断反代受信的分支(Uvicorn 原生 TLS 直连同样产生 `scheme="https"` 且无 `tls` 扩展),仅认原始直连对端白名单或 `ProxyHeadersMiddleware` 验证可信对端后改写的 `(xff_ip, 0)` 端口标志,并在 `main.py` 同步接入 `forwarded_allow_ips()`。
+- **F7(P2,含右括号路径的 feed URL 完整脱敏)**:`_EMBEDDED_URL_RE` 不再将 `)` 视为硬截断符,由 `_sanitize_embedded_urls_in_label` 按前置未闭合 `(` 数剥离外层包裹括号,确保 `feeds(v2)/...` 及路径内含 `)` 的自定源 URL 不残留路径或查询参数。
+- **F9(P2,多词组播客冷热原稿池按下标严格对齐)**:`_mcp_search_cold_podcast_publications_readonly` 固定返回与 `terms` 等长的一一对应列表(保留空词组占位 `[]`),消除多词组冷热轮询合并时的下标错位。
+- **F10(P2,短词检索与标签过滤单 JSON 参数化)**:将短词匹配、`tier` 分级及 `_tag_filter_condition` 全部收敛为 `json_each` 单 JSON 数组绑定参数 + 原生 `LIKE sw.value ESCAPE '\'`,兼具零逐行 UDF 开销与常数级绑定变量数,`SQLITE_LIMIT_VARIABLE_NUMBER=32` + 122 订阅源下带 `query="AI"` + `kind` + `tag_code` + `min_score` + `sort_by="score"` 全链路通过。
+
+### Wave 2 · R4 / R5(`codex exec` `gpt-6.2-astra` `xhigh`,终审结论:**同意合入**)
+
+- **F7(P2,路径内嵌中文括号/引号的 feed URL 平衡定界扫描)**:R4 确认 `F6`、`F9`、`F10`(单条 SQL 绑定参数峰值降至 14)全部关闭,并将 `_sanitize_embedded_urls_in_label` 升级为配对定界平衡扫描器(跟踪 `「」`/`『』`/`（）`/`【】`/`《》`/`〈〉` 嵌套深度与外层 `()` 未闭合层数),同时在 `_get_personal_brief_impl` 先按快照原始 URL 源名做精确替换;提交 `f70f2750` 后 R5 实测确认两层 `selection_reason` 逐字收敛为 `来自订阅源「feed.example」的更新`,同意合入。

@@ -20,13 +20,14 @@ def parse_article_time(value: str | None) -> dt.datetime | None:
     raw = (value or "").strip()
     if not raw:
         return None
+    normalized = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
     try:
-        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
+        parsed = dt.datetime.fromisoformat(normalized)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=SHANGHAI)
+        return parsed.astimezone(dt.timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=SHANGHAI)
-    return parsed.astimezone(dt.timezone.utc)
 
 
 def in_time_window(

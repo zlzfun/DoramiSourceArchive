@@ -1,117 +1,138 @@
 ---
 name: dorami-daily-brief
-description: Generate an AI news daily briefing (AI资讯日报) from the Dorami Archive platform. Use this skill whenever the user asks to generate a daily brief, news summary, or 日报; wants to know what AI/tech articles were published today or recently; says things like 生成今天的日报, 最近的AI资讯, 给我看看今天有什么新内容, or asks for a roundup of recent content from the archive. Trigger even if the user doesn't say "daily brief" explicitly — any request to summarize, browse, or surface recent content from the Dorami platform should use this skill.
+description: Interact with the Dorami Archive (哆啦美) AI & tech intelligence hub to answer what the user cares about (有哪些我关心的AI内容 / 我的兴趣有什么更新), fetch or generate daily briefings (生成今天的日报 / 今日早报 / 本周GitHub精选), track major corroborated AI events (这两天AI圈有什么大事 / 热点事件), conduct cited topic deep-dives across papers, tutorials, and podcast transcripts (调研具身智能/RL最新进展 / 播客里怎么看这个话题), or search bookmarked articles (我收藏过的文章). Trigger whenever the user asks about AI/tech news, briefings, personal interests, hot events, podcasts, or content from Dorami.
 ---
 
-# 哆啦美·AI资讯日报 (Dorami AI Daily Brief)
+# 哆啦美 · AI 资讯阅读与情报技能 (Dorami Intelligence & Daily Brief v2)
 
-Generate a structured Markdown daily briefing from articles in the Dorami Archive platform. The result should match the built-in Dorami daily brief style.
+Connect to the user's Dorami Archive (`{BASE_URL}`) to retrieve curated AI/tech intelligence, personalized briefings, corroborated hot events, high-value papers/tutorials, and verified podcast transcript snippets — or synthesize a structured Markdown daily briefing matching Dorami's editorial style.
 
-## Platform access
+## 1. Platform Access & Authentication Discipline
 
 **Base URL**: `{BASE_URL}`
 
-Use whichever access method is available, in order of preference.
+### Preferred: `dorami-archive` MCP Server (13 Read-Only Tools)
 
-Access scope is the user's subscriptions when a `dfeed_` personal feed token or `dsub_` subscription token is provided. If a token is not available, ask the user for their Dorami access token instead of silently using unscoped data.
+When `dorami-archive` MCP tools are available in your environment:
 
-**1. MCP tools** (if `dorami-archive` MCP Server is connected):
+- **NEVER ask the user for a plaintext token upfront, and DO NOT pass `subscription_token` when calling MCP tools.** Desktop and coding agents (`Claude Code`, `Claude Desktop`, `Cursor`, `Codex`) authenticate automatically via the MCP transport's `Authorization: Bearer dfeed_...` header.
+- Only ask the user to configure or provide a `dfeed_` personal feed token (from Dorami **设置 → 接入集成 → 聚合接口**) if a tool call explicitly returns an authentication error.
+- Use **progressive disclosure**: list/search tools already return `title_zh`, `ai_summary`, dual scores (`news_value`, `content_value`, `primary_score`), `kind`, `event_type`, and canonical `tags`. Read those lightweight projections first; call `get_article(article_id)` or `search_podcast_transcripts(...)` only for the top 2–5 items that warrant full-text inspection. Never dump hundreds of full articles into context at once.
 
-| Tool | Purpose |
-|---|---|
-| `list_sources()` | List all source IDs — call this first if you need to know what's available |
-| `browse_articles(publish_date_start, publish_date_end, limit=100, subscription_token=token)` | Fetch articles by date range within the user's subscription scope |
-| `get_article(article_id, subscription_token=token)` | Get full body text for a specific article after subscription-scope validation |
-| `search_articles(query, subscription_token=token)` | Keyword full-text search (title + body, Chinese & English) within the user's subscription scope |
-| `get_rag_context(query, subscription_token=token)` | Keyword-search the scoped archive and build a ready-to-inject context string |
+| Category | Tool | Scope & Purpose |
+|---|---|---|
+| **Personal Radar** (`dfeed_`) | `get_my_preferences()` | Inspect the user's subscribed sources, followed Taxonomy interest tags, custom semantic interests, and today's personal brief readiness |
+| **Personal Radar** (`dfeed_`) | `get_personal_brief(report_date, section)` | Fetch the user's pre-curated personal morning brief (`重大事件` / news sections / `深度阅读` / `播客精选`, read-only) |
+| **Personal Radar** (`dfeed_`) | `query_interest_matches(tag_codes, include_custom, days, min_score, sort_by, limit)` | Find recent high-relevance matches for the user's interests across **all public visible sources** (not limited to subscriptions) |
+| **Personal Radar** (`dfeed_`) | `list_favorites(shape, source_id, search, limit, skip)` | Browse or search the user's bookmarked articles, social posts, and podcast episodes |
+| **Global Radar** (`dfeed_`) | `get_hot_events(window_hours, limit, include_members)` | Fetch the platform-wide multi-source corroborated Hot Events board (e.g. `window_hours=48` for the last 2 days) |
+| **Global Radar** (`dfeed_`) | `get_event_detail(event_id, window_hours)` | Inspect all visible coverage, prior story arc, and follow-ups for one hot event |
+| **Global Radar** (`dfeed_`) | `get_curated_digest(flow, edition_key)` | Read platform-curated editions: `flow="daily_brief"` (公共日报) or `flow="trending_picks"` (GitHub 本周精选) |
+| **Archive & RAG** (`dfeed_`/`dsub_`) | `list_sources()` | List visible sources with `shape`, `default_kind`, `article_count`, and `subscribed` status |
+| **Archive & RAG** (`dfeed_`/`dsub_`) | `browse_articles(source_id, kind, tag_code, min_score, sort_by, publish_date_start, publish_date_end, limit)` | Filter subscribed-scope items (admin `dfeed_` covers full public archive) with scores & AI summaries |
+| **Archive & RAG** (`dfeed_`/`dsub_`) | `search_articles(query, queries, kind, tag_code, min_score, sort_by, publish_date_gte, publish_date_lte, top_k)` | Bilingual FTS5 search (`bm25` ranking + `<3`-char short terms like `AI`/`RL`/`豆包` + union `queries=[...]`) |
+| **Archive & RAG** (`dfeed_`/`dsub_`) | `search_podcast_transcripts(query, queries, source_id, publish_date_gte, publish_date_lte, top_k)` | Search published podcast transcripts (`publisher_transcript` / `normalized_transcript`) and return bounded verbatim snippets + AI summary |
+| **Archive & RAG** (`dfeed_`/`dsub_`) | `get_article(article_id)` | Read full body text (`delivery_body`) and metadata of a specific item within subscription scope |
+| **Archive & RAG** (`dfeed_`/`dsub_`) | `get_rag_context(query, queries, kind, min_score, max_chars, top_k)` | Assemble a budget-bounded citation context block with AI summaries and keyword-centered excerpts |
 
-**2. REST API** (if MCP is not connected, or to supplement). Prefer this endpoint for daily brief generation because it is token-authenticated and scoped to the user's active subscriptions:
+### Fallback: Scoped REST API (only when MCP is NOT connected)
 
+If `dorami-archive` MCP is not connected, check `$DORAMI_TOKEN` (a `dfeed_` token) and optional `$DORAMI_BASE_URL` in the environment (confirming the target origin matches the user's Dorami instance before sending `$DORAMI_TOKEN`); if `$DORAMI_TOKEN` is unset, ask the user for their `dfeed_` token or suggest connecting `{BASE_URL}/mcp`.
+
+```bash
+DEFAULT_DORAMI_BASE='{BASE_URL}'
+DORAMI_BASE="${DORAMI_BASE_URL:-$DEFAULT_DORAMI_BASE}"
+
+# 1) Platform-wide Hot Events board (dfeed_ required)
+curl -sS -H "Authorization: Bearer $DORAMI_TOKEN" \
+  "${DORAMI_BASE}/api/public/feed/events?window_hours=48&limit=10&include_members=true"
+
+# 2) Subscribed-scope articles (fetch metadata first with include_content=false; pull content selectively)
+curl -sS -H "Authorization: Bearer $DORAMI_TOKEN" \
+  "${DORAMI_BASE}/api/public/feed/articles?publish_date_start=YYYY-MM-DD&publish_date_end=YYYY-MM-DD&include_content=false&limit=100"
 ```
-GET {BASE_URL}/api/public/feed/articles
-Authorization: Bearer <dfeed_token>
 
-  ?publish_date_start=YYYY-MM-DD
-  &publish_date_end=YYYY-MM-DD
-  &include_content=true
-  &limit=200
-  &content_types=arxiv,wechat_article   # optional, comma-separated
-  &source_ids=wechat_jiqizhixin         # optional, comma-separated
-```
+---
 
-## Steps
+## 2. Intent Routing Playbooks
 
-1. **Clarify the date range.** Default to today. Recognize natural expressions like 昨天, 最近3天, last week, 2025-01-15.
-2. **Fetch articles.** Use `browse_articles` with `subscription_token` or the scoped REST endpoint above. For large date ranges, paginate with `skip`.
-3. **Deduplicate.** Drop any repeated article IDs. Keep articles with `has_content=false` — list their title and link, but skip the summary.
-4. **Categorize.** Group articles by `content_type` (see table below).
-5. **Summarize and comment.** For articles with body text, produce concise factual summary bullets and a short professional comment following the shared backend style below.
-6. **Output.** Produce the report in the format below.
+Choose the lightest workflow matching what the user asked:
 
-## Categories
+### Playbook A — "What do I care about?" (`有哪些我关心的 AI 内容` / `我的关注最近有什么新动态`)
+1. Call `get_my_preferences()` to see the user's followed Taxonomy tags, custom interests, and `personal_brief.today_status`.
+2. If `today_status` is `ready` or `degraded`, call `get_personal_brief()` for today's curated edition; for multi-day or real-time updates (or when `today_status` is `not_started` / `disabled`), call `query_interest_matches(days=7, sort_by="score", limit=20)` + `get_hot_events(window_hours=48, limit=5)`.
+3. If the user hasn't configured interests yet (`status="empty_interests"`), fall back to `get_hot_events(window_hours=48)` + `browse_articles(min_score=7.0, sort_by="score", limit=15)` and mention they can add interest tags in Dorami.
+4. Present findings grouped by the user's interest themes, citing source names, dates, scores, and links.
 
-| content_type | Section label |
+### Playbook B — Daily Briefing / Curated Roundup (`今天有什么新内容` / `生成今天的日报` / `本周 GitHub 精选`)
+1. **Quick curated read**: If the user wants today's ready-made briefing or weekly GitHub picks, call `get_personal_brief(report_date=...)` and/or `get_curated_digest(flow="daily_brief" | "trending_picks", edition_key=...)`.
+2. **Custom date/source daily brief synthesis**:
+   - Clarify the date range (default: today; recognize `昨天`, `最近3天`, `2026-12-10`, etc.).
+   - Fetch high-signal items first via `browse_articles(publish_date_start=..., publish_date_end=..., sort_by="score", limit=60)` (or `/api/public/feed/articles`) plus `get_hot_events(window_hours=48, limit=5)`.
+   - Call `get_article(article_id)` only on top items whose `ai_summary` is missing or needs deeper factual verification.
+   - Deduplicate same-event coverage, categorize, and format using **Section 3** below.
+
+### Playbook C — Topic Deep Dive & Podcast / Bookmark Lookup (`调研具身智能` / `播客里怎么评价 RL` / `我收藏的 Agent 文章`)
+1. Expand the topic into bilingual synonyms `queries=["具身智能", "embodied AI", "VLA", "robotics"]` so Chinese and English sources recall together.
+2. Run `search_articles(queries=..., sort_by="score", top_k=15)` and `search_podcast_transcripts(queries=..., top_k=5)` (or `list_favorites(search=...)` when the user asks about saved items).
+3. Inspect key primary papers/blogs with `get_article(article_id)` and synthesize a grounded, source-linked analysis distinguishing article facts from spoken podcast viewpoints.
+
+---
+
+## 3. Daily Brief Categories & Output Format
+
+When generating a structured Daily Brief report, map items by `kind` / `content_type`:
+
+| Condition (`kind` / `content_type`) | Section label |
 |---|---|
-| `arxiv` | 📄 学术论文 |
+| Hot Events / `release` (`primary_score >= 8.5`) | 🔥 重大事件与发布 |
+| `paper` / `arxiv` | 📄 学术论文 |
+| `project` / `github_release` / `github_repository` / `hf_model` | 🔧 开源动态 |
+| `tutorial` / `opinion` | 💡 深度阅读与观点 |
+| `podcast_episode` | 🎙️ 播客精选 |
 | `tech_conference` | 🎤 技术大会 |
-| `github_release` | 🔧 开源动态 |
-| `github_repository` | 🔧 开源动态 |
-| `wechat_article` | 📱 行业资讯 |
-| `ai_company_blog` | 📱 行业资讯 |
-| `web_article` | 🌐 资讯聚合 |
-| `rss_article` | 🌐 资讯聚合 |
-| `social_post` | 💬 社交动态 |
-| `ai_community` | 💬 社交动态 |
-| `hf_model` | 🔧 开源动态 |
-| anything else | 📌 其他资讯 |
+| `wechat_article` / `ai_company_blog` | 📱 行业资讯 |
+| `social_post` / `ai_community` | 💬 社交动态 |
+| `web_article` / `rss_article` / `digest` / other | 🌐 资讯聚合 |
 
-Within each section, sort by `publish_date` descending (newest first). Omit sections that have no articles for the requested period.
+Within each non-empty section, sort by `primary_score` descending (then `publish_date` descending). Omit empty sections.
 
-## Output format
-
-```
+```markdown
 # 🤖 哆啦美 AI 资讯日报 · YYYY-MM-DD
 
-> 共收录 N 条资讯，涵盖 M 个分类
+> 共精选 N 条高价值资讯，涵盖 M 个板块
 
 ---
 
 ## 📄 学术论文（N 篇）
 
-### [Article title](source_url)
+### [文章标题（可附中文译题）](source_url)
 **来源**: source_name · YYYY-MM-DD
-One or two sentence summary.
-> 💡 点评：One or two sentence professional comment.
+One or two concise factual summary sentences.
+> 💡 点评：One or two sentences of sharp professional commentary.
 
 ---
 
-## 🔧 开源动态（N 条）
-
-...
-
----
-
-*由哆啦美·归档中枢生成*
+*由哆啦美·归档中枢提供数据支持*
 ```
 
-## Options
-
-Recognize these in the user's message and adjust accordingly:
+### Options
 
 | What the user says | What to do |
 |---|---|
-| 昨天 / 最近3天 / 2025-01-15 | Use that date range |
-| 只要论文 / only arxiv / `--content-types arxiv` | Filter to those content types |
+| 昨天 / 最近3天 / YYYY-MM-DD | Use that date range |
+| 只要论文 / only papers / `--kind paper` | Filter with `kind="paper"` (or `content_type="arxiv"`) |
+| 高分精选 / `--min-score 7.5` | Filter with `min_score=7.5` |
 | 不要点评 / no commentary / `--no-commentary` | Omit the `> 💡 点评：` line |
 | 用英文 / in English / `--lang en` | Output the report in English |
-| 简报版 / brief mode | List title + link only, no summaries |
+| 简报版 / brief mode | List title + source + link only, no summaries |
 
-Commentary is on by default to match Dorami's built-in daily brief. Omit it only when the user explicitly asks.
+Commentary is on by default when generating a daily brief. Omit it only when the user explicitly asks.
 
 {DAILY_BRIEF_STYLE_GUIDE}
 
-## Edge cases
+## Edge Cases
 
-- If no articles are found for the requested period, say so clearly. Don't generate an empty report.
-- If a multi-day range is requested, merge into one report. Include the publish date on each article so the reader can tell when things appeared.
-- When article count is high, prioritize quality summaries over total coverage. It's better to summarize 20 articles well than to list 60 titles with thin descriptions.
+- If no items match the requested window or filter, state that clearly rather than fabricating an empty report.
+- When `browse_articles` / `search_articles` returns `error_code: "source_not_subscribed"`, tell the user that the source exists in Dorami's public catalog and can be subscribed to in Dorami, or use `query_interest_matches` / `get_hot_events` if appropriate.
+- When volume is high, prioritize top-scored items (`primary_score >= 6.5`, ~15–25 well-summarized items) over listing 60+ thin titles.
