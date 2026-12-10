@@ -68,4 +68,17 @@
 
 ## 5. 检视记录
 
-*(待 Wave 1 实现完成后由 Codex 交叉检视并回填)*
+### Wave 1 · R1(`codex exec` `gpt-6.2-astra` `xhigh`,基线 `09d282f0` → `601fca97`,0 P0 / 3 P1 / 9 P2 / 4 P3)
+
+16 条意见逐条核实后全部接受并批量修复:
+
+- **F1(P1,论文全文速读私有缓存隔离)**:`_extract_ai_summary` 在缺少 `ArticleAnalysisRecord.summary` 回退 `extensions.summary_zh` 时统一经 `delivery_metadata(record)` 清洗,防止 `fulltext` / `partial` 论文的读者全文速读私有缓存外流(#41);覆盖浏览、搜索、详情、RAG 与 HTTP `vector/search` 五个入口回归。
+- **F2 + F7(P1/P2,HTTP 单订阅 `vector/search` 隐藏源与既有契约兼容)**:`api/routers/subscriptions.py` 在显式订阅集合上减去 `reader_unavailable_source_ids`(全被隐藏时保持 `[]` 返回零条而不放大为公共全库),并显式指定 `sort_by="recent"`、`cap_top_k=False` 及 `top_k <= 0 -> []`,100% 保持既有对外 HTTP 排序与条数契约。
+- **F3(P1,停用账户与孤儿令牌拦截)**:`resolve_feed_token_identity` 与 `token_usage.token_is_live` 统一内连接 `UserRecord` 并校验 `UserRecord.is_active == True`,停用账户与孤儿令牌均拒绝放行(此前已留账的停用/删号令牌记入 `rejected`)。
+- **F4 + F5 + F6 + F10 + F12(P2,检索作用域下推、SQL 排序截断、短词分级与事件循环卸载)**:`_fts_hit_records` 将订阅域/日期/类型/标签/评分谓词、排序与 `LIMIT` 完整下推到 SQL(单词组单条语句直出 Top-K `id`;多词组与作用域内 `AND`→`OR` 子词回退走 `UNION ALL` + `GROUP BY rid` SQL 聚合排序后 `LIMIT`),彻底消除 5,000 全局预截断漏召回、大 `IN (...)` 绑定变量风险与事件循环 Python 全量排序;`hit_counts` 仅对完整满足组内长短词的文章累计,纯短词按 `标题(1) > 规范标签/别名(2) > 正文(3)` 分级;`_batch_load_intelligence` 改调 `friendly_source_names(..., session=session)` 单次批量取名,全部 7 个注册工具统一改为 `async` + `run_in_threadpool` 执行。
+- **F8(P2,`list_sources` 真实订阅关系与退役源剔除)**:新增 `resolve_explicit_subscribed_sources_by_token`,目录层只读真实订阅集合(管理员零订阅时全部 `subscribed=False`,不拿全库检索权限冒充已订阅,也不回流未订阅临时源),并按 MCP 无退订界面的约定无条件剔除 `retired_at` / `tombstone_ids`。
+- **F9 + F16(P2/P3,前置参数/NUL 校验与不计成功调用)**:在来源提示与交付计量前统一拦截 NUL 空字符、非法 `kind`/`sort_by` 及超限词组/分词/标签数,参数错误直接返回且不落成功调用账。
+- **F11(P2,空订阅域零哨兵)**:空订阅域 `source_ids=[]` 直接短路返回 `[]`,移除 `__none__` 字符串哨兵碰撞可能。
+- **F13(P3,评分与类型 SQL 空白修剪)**:`content_classification.kind_expr` 对 `content_kind`/`content_genre`、`mcp_server._primary_score_expr` 对 `content_type` 在与 Python 相同的判定点执行 `func.trim`,消除存量带空白文本的 SQL/Python 主分偏差。
+- **F14(P3,`get_rag_context` 严格字符预算)**:首块、AI 摘要与块间 `context_separator` 统一纳入 `max_chars` 剩余预算裁剪,并按实际写入块数计量。
+- **F15(P3,纯日期上界末秒精度)**:`YYYY-MM-DD` 纯日期上界统一改为严格小于次日零点(`< next_day`),兼容带毫秒或时区后缀的当日末秒时间戳。

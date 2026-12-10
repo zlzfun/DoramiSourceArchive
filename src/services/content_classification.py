@@ -402,16 +402,19 @@ def kind_expr(source_kinds: Optional[Mapping[str, str]] = None):
         ),
         "paper",
     ))
-    llm_kind = (
+    ws_chars = " \t\n\r\x0b\x0c"
+    llm_kind = func.trim(
         select(ArticleAnalysisRecord.content_kind)
         .where(ArticleAnalysisRecord.article_id == ArticleRecord.id)
-        .scalar_subquery()
+        .scalar_subquery(),
+        ws_chars,
     )
     whens.append((llm_kind.in_(list(ITEM_KINDS)), llm_kind))
-    genre = (
+    genre = func.trim(
         select(ArticleAnalysisRecord.content_genre)
         .where(ArticleAnalysisRecord.article_id == ArticleRecord.id)
-        .scalar_subquery()
+        .scalar_subquery(),
+        ws_chars,
     )
     for kind in ITEM_KINDS:
         genres = sorted(g for g, (value, _event) in GENRE_KIND_EVENT.items() if value == kind)

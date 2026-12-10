@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime as dt
 import json
 import logging
 from typing import Any, Optional
@@ -9,9 +10,23 @@ from mcp.server.fastmcp import FastMCP
 # pyproject 的 mcp<2 上限是这行成立的前提,2.x 会移动该模块。
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
-from sqlalchemy import and_, case, exists, func, literal_column, or_, text
+from sqlalchemy import (
+    and_,
+    bindparam,
+    case,
+    column,
+    exists,
+    func,
+    literal,
+    literal_column,
+    or_,
+    table,
+    text,
+    union_all,
+)
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, select
+from starlette.concurrency import run_in_threadpool
 
 from llm.article_analysis_prompt import CONTENT_VALUE_SCORING_VERSION
 from models.db import (
@@ -32,7 +47,7 @@ from services import (
 )
 from services.daily_brief import DAILY_BRIEF_SOURCE_ID
 from services.paper_content import delivery_body, delivery_metadata
-from services.source_naming import friendly_source_name
+from services.source_naming import friendly_source_name, friendly_source_names
 from services.title_cache import cached_title
 from storage.fts import (
     FTS_TABLE,
@@ -96,7 +111,11 @@ MCP_TOOLS_MANIFEST: list[dict[str, str]] = [
     },
 ]
 
-_SEARCH_MAX_ROWIDS = 5000  # rowid IN (...) 防御性上限（按 bm25 排序后再截断）
+_SQL_IN_CHUNK = 500
+_MAX_QUERY_GROUPS = 16
+_MAX_WORDS_PER_QUERY = 16
+_MAX_TAG_FILTERS = 20
+_SQL_WS_CHARS = " \t\n\r\x0b\x0c"
 _VALID_BROWSE_SORTS = frozenset({"recent", "score"})
 _VALID_SEARCH_SORTS = frozenset({"relevance", "recent", "score"})
 
@@ -116,13 +135,7 @@ def _count_items(rows: list) -> int:
 
 
 def _resolve_scope(resolver, token: Optional[str], *, require_token: bool = True):
-    """把访问令牌折算成检索作用域，返回 (ok, source_ids)。
-
-    内容类工具（search/browse/get_article/get_rag_context）必须携带令牌：``/mcp``
-    传输层没有登录会话，令牌是唯一的鉴权手段，因此无令牌一律拒绝（ok=False），
-    避免任何人连上端口即可读取全库。``list_sources`` 只返回来源目录，可
-    ``require_token=False`` 放行。
-    """
+    """把访问令牌折算成检索作用域，返回 (ok, source_ids)。"""
     if not token:
         return (False, None) if require_token else (True, None)
     if resolver is None:
@@ -140,17 +153,63 @@ def _default_feed_identity(db_sink: DatabaseStorage, token: str):
         return resolve_feed_token_identity(session, token)
 
 
+def _default_explicit_subscribed(db_sink: DatabaseStorage, token: str) -> Optional[list[str]]:
+    """在当前 ``db_sink`` 上把令牌折算成真实订阅来源集（管理员零订阅即为 ``[]``，不放大到全库）。"""
+    from api.feed_service import (
+        resolve_feed_token_owner,
+        resolve_subscribed_source_ids,
+    )
+    from api.sources import subscription_source_ids
+    from api.tokens import hash_subscription_token
+    from models.db import ReaderSubscriptionRecord
+
+    if not token:
+        return None
+    token_hash = hash_subscription_token(token)
+    with Session(db_sink.engine) as session:
+        record = session.exec(
+            select(ReaderSubscriptionRecord).where(
+                ReaderSubscriptionRecord.token_hash == token_hash,
+                ReaderSubscriptionRecord.is_active == True,  # noqa: E712
+            )
+        ).first()
+        if record is not None:
+            unavailable = source_visibility.reader_unavailable_source_ids(session)
+            return [sid for sid in subscription_source_ids(record) if sid not in unavailable]
+        owner = resolve_feed_token_owner(session, token)
+        if owner is not None:
+            return resolve_subscribed_source_ids(session, owner)
+    return None
+
+
 def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def _primary_score_expr(analysis_entity, source_kinds: Optional[dict[str, str]] = None):
-    """与 ``content_classification.score_projection`` 1:1 对齐的主分 SQL 表达式。
+def _has_nul(*values: Any) -> bool:
+    for val in values:
+        if isinstance(val, str) and "\x00" in val:
+            return True
+        if isinstance(val, (list, tuple)) and any(isinstance(x, str) and "\x00" in x for x in val):
+            return True
+    return False
 
-    ``analysis_entity`` 须使用 ``aliased(ArticleAnalysisRecord)`` 与外层 ``ArticleRecord`` 做
-    ``outerjoin``，避免与 ``content_classification.kind_expr`` 内部的 ``ArticleAnalysisRecord``
-    标量子查询发生 SQLAlchemy 自动关联冲突。
-    """
+
+def _date_upper_condition(col, raw_end: str):
+    """日期上界过滤：纯日期 ``YYYY-MM-DD`` 采用严格小于次日零点（兼容末秒小数/时区后缀），完整时间戳保持 ``<=``。"""
+    val = str(raw_end).strip()
+    if len(val) == 10 and "T" not in val:
+        try:
+            next_day = (dt.date.fromisoformat(val) + dt.timedelta(days=1)).isoformat()
+            return col < next_day
+        except ValueError:
+            pass
+    end = val if "T" in val else f"{val}T23:59:59"
+    return col <= end
+
+
+def _primary_score_expr(analysis_entity, source_kinds: Optional[dict[str, str]] = None):
+    """与 ``content_classification.score_projection`` 1:1 对齐的主分 SQL 表达式（含空白修剪）。"""
     news_col = analysis_entity.quality_score
     cv_col = case(
         (
@@ -160,8 +219,9 @@ def _primary_score_expr(analysis_entity, source_kinds: Optional[dict[str, str]] 
         else_=None,
     )
     k_expr = content_classification.kind_expr(source_kinds)
+    trimmed_ctype = func.trim(func.coalesce(ArticleRecord.content_type, ""), _SQL_WS_CHARS)
     return case(
-        (ArticleRecord.content_type == "podcast_episode", news_col),
+        (trimmed_ctype == "podcast_episode", news_col),
         (and_(news_col.is_(None), cv_col.is_(None)), None),
         (news_col.is_(None), cv_col),
         (cv_col.is_(None), news_col),
@@ -171,9 +231,17 @@ def _primary_score_expr(analysis_entity, source_kinds: Optional[dict[str, str]] 
     )
 
 
-def _tag_filter_condition(tag_filter: str):
-    """按逗号分隔的规范标签 code / 中英文名 / 别名筛选文章。"""
-    tokens = [t.strip().casefold() for t in str(tag_filter or "").split(",") if t.strip()]
+def _parse_tag_tokens_or_error(tag_code: Optional[str]) -> tuple[Optional[list[str]], Optional[str]]:
+    if not tag_code or not str(tag_code).strip():
+        return None, None
+    tokens = list(dict.fromkeys(t.strip().casefold() for t in str(tag_code).split(",") if t.strip()))
+    if len(tokens) > _MAX_TAG_FILTERS:
+        return None, f"tag_code 最多支持 {_MAX_TAG_FILTERS} 个标签条件"
+    return tokens or None, None
+
+
+def _tag_filter_condition(tokens: Optional[list[str]]):
+    """按规范标签 code / 中英文名 / 别名筛选文章。"""
     if not tokens:
         return None
     alias_hit = exists(
@@ -209,6 +277,66 @@ def _parse_kinds_or_error(kind: Optional[str]) -> tuple[Optional[list[str]], Opt
     return parsed, None
 
 
+def _validate_browse_params(
+    *,
+    source_id: Optional[str],
+    content_type: Optional[str],
+    kind: Optional[str],
+    tag_code: Optional[str],
+    sort_by: str,
+    publish_date_start: Optional[str],
+    publish_date_end: Optional[str],
+) -> Optional[str]:
+    if _has_nul(source_id, content_type, kind, tag_code, sort_by, publish_date_start, publish_date_end):
+        return "参数中不得包含空字符 (NUL)"
+    _, kind_err = _parse_kinds_or_error(kind)
+    if kind_err:
+        return kind_err
+    _, tag_err = _parse_tag_tokens_or_error(tag_code)
+    if tag_err:
+        return tag_err
+    sort_mode = (sort_by or "recent").strip().lower()
+    if sort_mode not in _VALID_BROWSE_SORTS:
+        return f"sort_by 取值无效: {sort_by}（可选值: recent, score）"
+    return None
+
+
+def _validate_search_params(
+    *,
+    query: Optional[str],
+    queries: Optional[list[str]],
+    source_id: Optional[str],
+    content_type: Optional[str],
+    kind: Optional[str],
+    tag_code: Optional[str],
+    sort_by: str = "relevance",
+    publish_date_gte: Optional[str] = None,
+    publish_date_lte: Optional[str] = None,
+    context_separator: str = "",
+) -> Optional[str]:
+    if _has_nul(
+        query, queries, source_id, content_type, kind, tag_code,
+        sort_by, publish_date_gte, publish_date_lte, context_separator,
+    ):
+        return "参数中不得包含空字符 (NUL)"
+    _, kind_err = _parse_kinds_or_error(kind)
+    if kind_err:
+        return kind_err
+    _, tag_err = _parse_tag_tokens_or_error(tag_code)
+    if tag_err:
+        return tag_err
+    sort_mode = (sort_by or "relevance").strip().lower()
+    if sort_mode not in _VALID_SEARCH_SORTS:
+        return f"sort_by 取值无效: {sort_by}（可选值: relevance, recent, score）"
+    terms = _collect_search_terms(query, queries)
+    if len(terms) > _MAX_QUERY_GROUPS:
+        return f"查询词组数量不能超过 {_MAX_QUERY_GROUPS} 个"
+    for term in terms:
+        if len(term.split()) > _MAX_WORDS_PER_QUERY:
+            return f"单个查询词组内的分词数不能超过 {_MAX_WORDS_PER_QUERY} 个"
+    return None
+
+
 def _source_shape_for(source_id: str, content_type: str, preset_by_id: dict[str, dict], cfg: Optional[SourceConfigRecord]) -> str:
     if cfg is not None:
         return source_catalog.row_shape(cfg)
@@ -226,14 +354,11 @@ def _list_sources_impl(
     db_sink: DatabaseStorage,
     subscribed_source_ids: Optional[list[str]] = None,
 ) -> list[dict]:
-    """列出对读者可见的数据来源目录（对齐阅读器发现目录可见性口径）。
+    """列出对读者可见的数据来源目录。
 
-    - 排除 ``is_template`` 抓取模板、管理面隐藏源、退役源墓碑；
-    - 排除临时收录源（``provisional``）与用户私有自定源（``user_rss_*``），除非在当前
-      有效令牌的已订阅集合 ``subscribed_source_ids`` 内；
-    - 纳入预设源、SourceConfig 配置源（播客/X/RSS/Web）、系统生成源（公共日报预列，
-      GitHub 本周精选等有产出后列出）及已有归档的公开源；
-    - ``SourceStateRecord`` 按主键 ``source_id`` 关联（修复旧版按 ``fetcher_id`` 串源的问题）。
+    - 无条件排除 ``is_template`` 抓取模板、管理面隐藏源、退役源与墓碑（MCP 无退订界面，不回流退役源）；
+    - 排除临时收录源（``provisional``）与用户私有自定源（``user_rss_*``），除非在当前令牌的真实已订阅集合内；
+    - ``subscribed_source_ids`` 为真实订阅集合（管理员未订阅时为 ``[]``，不拿全库检索权限冒充已订阅）。
     """
     preset_list = source_catalog.preset_metadata()
     preset_by_id = {f["id"]: f for f in preset_list if not f.get("is_template")}
@@ -274,11 +399,9 @@ def _list_sources_impl(
     seen: set[str] = set()
 
     def _add(sid: str) -> None:
-        if not sid or sid in seen or sid in template_set or sid in unavailable:
+        if not sid or sid in seen or sid in template_set or sid in unavailable or sid in retired_ids:
             return
         is_sub = subscribed_set is not None and sid in subscribed_set
-        if sid in retired_ids and not is_sub:
-            return
         is_private = sid in private_user_ids or sid.startswith(user_sources.USER_SOURCE_PREFIX)
         if is_private and not is_sub:
             return
@@ -353,53 +476,68 @@ def _list_sources_impl(
 def _is_public_visible_source(db_sink: DatabaseStorage, source_id: str) -> bool:
     """判断 ``source_id`` 是否属于公开可见目录源（严格排除隐藏源与任何 ``user_rss_*`` 私有源）。"""
     sid = (source_id or "").strip()
-    if not sid or sid.startswith(user_sources.USER_SOURCE_PREFIX):
+    if not sid or "\x00" in sid or sid.startswith(user_sources.USER_SOURCE_PREFIX):
         return False
     visible = {item["source_id"] for item in _list_sources_impl(db_sink, subscribed_source_ids=None)}
     return sid in visible
 
 
+def _load_records_by_ids(session: Session, ordered_ids: list[str]) -> list[ArticleRecord]:
+    if not ordered_ids:
+        return []
+    by_id: dict[str, ArticleRecord] = {}
+    for start in range(0, len(ordered_ids), _SQL_IN_CHUNK):
+        chunk = ordered_ids[start:start + _SQL_IN_CHUNK]
+        for rec in session.exec(select(ArticleRecord).where(ArticleRecord.id.in_(chunk))).all():
+            by_id[rec.id] = rec
+    return [by_id[aid] for aid in ordered_ids if aid in by_id]
+
+
 def _batch_load_intelligence(
     session: Session,
     records: list[ArticleRecord],
-) -> tuple[dict[str, ArticleAnalysisRecord], dict[str, list[dict]], dict[str, str]]:
+) -> tuple[dict[str, ArticleAnalysisRecord], dict[str, list[dict]], dict[str, str], dict[str, str]]:
+    source_kinds = content_classification.source_default_kinds()
     if not records:
-        return {}, {}, content_classification.source_default_kinds()
+        return {}, {}, source_kinds, {}
     article_ids = [r.id for r in records]
-    analyses = {
-        row.article_id: row
-        for row in session.exec(
-            select(ArticleAnalysisRecord).where(ArticleAnalysisRecord.article_id.in_(article_ids))
-        ).all()
-    }
+    analyses: dict[str, ArticleAnalysisRecord] = {}
     tags_by_article: dict[str, list[dict]] = {aid: [] for aid in article_ids}
-    tag_rows = session.exec(
-        select(ArticleTagAssignmentRecord, CmsTagRecord)
-        .join(CmsTagRecord, CmsTagRecord.id == ArticleTagAssignmentRecord.tag_id)
-        .where(
-            ArticleTagAssignmentRecord.article_id.in_(article_ids),
-            CmsTagRecord.status == "active",
-        )
-        .order_by(
-            ArticleTagAssignmentRecord.article_id,
-            ArticleTagAssignmentRecord.is_primary.desc(),
-            ArticleTagAssignmentRecord.relevance.desc(),
-            CmsTagRecord.code,
-        )
-    ).all()
-    for assignment, tag in tag_rows:
-        tags_by_article.setdefault(assignment.article_id, []).append({
-            "code": tag.code,
-            "name_zh": tag.name_zh,
-            "name_en": tag.name_en,
-            "kind": tag.kind,
-            "is_primary": bool(assignment.is_primary),
-            "relevance": float(assignment.relevance) if assignment.relevance is not None else None,
-        })
-    return analyses, tags_by_article, content_classification.source_default_kinds()
+    for start in range(0, len(article_ids), _SQL_IN_CHUNK):
+        chunk = article_ids[start:start + _SQL_IN_CHUNK]
+        for row in session.exec(
+            select(ArticleAnalysisRecord).where(ArticleAnalysisRecord.article_id.in_(chunk))
+        ).all():
+            analyses[row.article_id] = row
+        tag_rows = session.exec(
+            select(ArticleTagAssignmentRecord, CmsTagRecord)
+            .join(CmsTagRecord, CmsTagRecord.id == ArticleTagAssignmentRecord.tag_id)
+            .where(
+                ArticleTagAssignmentRecord.article_id.in_(chunk),
+                CmsTagRecord.status == "active",
+            )
+            .order_by(
+                ArticleTagAssignmentRecord.article_id,
+                ArticleTagAssignmentRecord.is_primary.desc(),
+                ArticleTagAssignmentRecord.relevance.desc(),
+                CmsTagRecord.code,
+            )
+        ).all()
+        for assignment, tag in tag_rows:
+            tags_by_article.setdefault(assignment.article_id, []).append({
+                "code": tag.code,
+                "name_zh": tag.name_zh,
+                "name_en": tag.name_en,
+                "kind": tag.kind,
+                "is_primary": bool(assignment.is_primary),
+                "relevance": float(assignment.relevance) if assignment.relevance is not None else None,
+            })
+    source_names = friendly_source_names([r.source_id or "" for r in records], session=session)
+    return analyses, tags_by_article, source_kinds, source_names
 
 
 def _extract_ai_summary(record: ArticleRecord, analysis: Optional[ArticleAnalysisRecord]) -> Optional[str]:
+    """提取对外可交付的 AI 摘要：回退必须经 ``delivery_metadata`` 清洗，避免泄露 #41 论文全文速读私有缓存。"""
     if analysis is not None and (
         getattr(analysis, "status", None) == "succeeded"
         or getattr(analysis, "analyzed_at", None) is not None
@@ -407,24 +545,18 @@ def _extract_ai_summary(record: ArticleRecord, analysis: Optional[ArticleAnalysi
         text_val = str(getattr(analysis, "summary", "") or "").strip()
         if text_val:
             return text_val
-    try:
-        ext = json.loads(record.extensions_json or "{}")
-        if isinstance(ext, dict):
-            val = ext.get("summary_zh")
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-    except (TypeError, ValueError):
-        pass
+    ext = delivery_metadata(record)
+    if isinstance(ext, dict):
+        val = ext.get("summary_zh")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
     return None
 
 
 def _extract_social_zh(record: ArticleRecord) -> Optional[dict]:
     if record.content_type != "social_post":
         return None
-    try:
-        ext = json.loads(record.extensions_json or "{}")
-    except (TypeError, ValueError):
-        return None
+    ext = delivery_metadata(record)
     if not isinstance(ext, dict):
         return None
     from services.reader_ai import cached_social_translation
@@ -434,9 +566,13 @@ def _extract_social_zh(record: ArticleRecord) -> Optional[dict]:
 
 def _extract_relevant_excerpt(body: str, terms: list[str], max_chars: int) -> str:
     """在正文中定位首个命中词所在的上下文窗口；首段即命中或无词命中时返回开头片段。"""
+    if max_chars <= 0:
+        return ""
     cleaned = " ".join((body or "").split()) if max_chars <= 300 else (body or "").strip()
     if not cleaned or len(cleaned) <= max_chars:
         return cleaned
+    if max_chars <= 2:
+        return cleaned[:max_chars]
     lowered = (normalize_for_search(cleaned) or cleaned).casefold()
     best_pos: Optional[int] = None
     for raw_term in terms:
@@ -449,14 +585,16 @@ def _extract_relevant_excerpt(body: str, terms: list[str], max_chars: int) -> st
                 best_pos = pos
     if best_pos is None or best_pos < max_chars * 2 // 3:
         return cleaned[:max_chars]
-    lead = max(40, max_chars // 4)
+    inner_budget = max(1, max_chars - 2)
+    lead = max(20, inner_budget // 4)
     start = max(0, best_pos - lead)
-    end = min(len(cleaned), start + max_chars)
-    if end - start < max_chars:
-        start = max(0, end - max_chars)
+    end = min(len(cleaned), start + inner_budget)
+    if end - start < inner_budget:
+        start = max(0, end - inner_budget)
     prefix = "…" if start > 0 else ""
     suffix = "…" if end < len(cleaned) else ""
-    return f"{prefix}{cleaned[start:end].strip()}{suffix}"
+    out = f"{prefix}{cleaned[start:end].strip()}{suffix}"
+    return out[:max_chars]
 
 
 def _serialize_mcp_article_summary(
@@ -465,6 +603,7 @@ def _serialize_mcp_article_summary(
     analysis: Optional[ArticleAnalysisRecord],
     tags: list[dict],
     source_kinds: dict[str, str],
+    source_names: Optional[dict[str, str]] = None,
     include_snippet: bool = False,
     search_terms: Optional[list[str]] = None,
 ) -> dict[str, Any]:
@@ -481,13 +620,17 @@ def _serialize_mcp_article_summary(
         kind=classification.kind,
         analysis=analysis,
     )
+    sid = record.source_id or ""
+    resolved_source_name = (
+        source_names.get(sid) if source_names and sid in source_names else friendly_source_name(sid)
+    )
     ai_summary = _extract_ai_summary(record, analysis)
     item: dict[str, Any] = {
         "id": record.id,
         "title": record.title,
         "title_zh": cached_title(record),
         "source_id": record.source_id,
-        "source_name": friendly_source_name(record.source_id or ""),
+        "source_name": resolved_source_name,
         "content_type": record.content_type,
         "kind": classification.kind,
         "event_type": classification.event_type,
@@ -526,13 +669,27 @@ def _browse_articles_impl(
     limit: int = 20,
     skip: int = 0,
 ) -> list[dict]:
-    parsed_kinds, kind_err = _parse_kinds_or_error(kind)
-    if kind_err:
-        return [{"error": kind_err}]
-    sort_mode = (sort_by or "recent").strip().lower()
-    if sort_mode not in _VALID_BROWSE_SORTS:
-        return [{"error": f"sort_by 取值无效: {sort_by}（可选值: recent, score）"}]
+    err = _validate_browse_params(
+        source_id=source_id,
+        content_type=content_type,
+        kind=kind,
+        tag_code=tag_code,
+        sort_by=sort_by,
+        publish_date_start=publish_date_start,
+        publish_date_end=publish_date_end,
+    )
+    if err:
+        return [{"error": err}]
+    if source_ids is not None:
+        clean_scope = [sid for sid in dict.fromkeys(source_ids) if sid]
+        if not clean_scope:
+            return []
+    else:
+        clean_scope = None
 
+    parsed_kinds, _ = _parse_kinds_or_error(kind)
+    tag_tokens, _ = _parse_tag_tokens_or_error(tag_code)
+    sort_mode = (sort_by or "recent").strip().lower()
     effective_limit = min(max(int(limit), 1), 100)
     safe_skip = max(int(skip), 0)
     source_kinds = content_classification.source_default_kinds()
@@ -545,27 +702,22 @@ def _browse_articles_impl(
         if needs_analysis_join:
             q = q.outerjoin(analysis_alias, analysis_alias.article_id == ArticleRecord.id)
 
-        if source_ids is not None:
-            # 订阅范围白名单：空列表显式匹配不到任何记录。
-            q = q.where(ArticleRecord.source_id.in_(source_ids or ["__none__"]))
+        if clean_scope is not None:
+            q = q.where(ArticleRecord.source_id.in_(clean_scope))
         if source_id:
-            # 修复旧版 elif 死分支：携带令牌时必须同时按 source_id 收窄到目标来源。
             q = q.where(ArticleRecord.source_id == source_id.strip())
         if content_type:
             q = q.where(ArticleRecord.content_type == content_type)
         if parsed_kinds:
             q = q.where(content_classification.kind_condition(parsed_kinds, source_kinds))
-        if tag_code:
-            tag_cond = _tag_filter_condition(tag_code)
-            if tag_cond is not None:
-                q = q.where(tag_cond)
+        if tag_tokens:
+            q = q.where(_tag_filter_condition(tag_tokens))
         if min_score is not None and p_score is not None:
             q = q.where(p_score.is_not(None), p_score >= float(min_score))
         if publish_date_start:
             q = q.where(ArticleRecord.publish_date >= publish_date_start)
         if publish_date_end:
-            end = publish_date_end if "T" in publish_date_end else f"{publish_date_end}T23:59:59"
-            q = q.where(ArticleRecord.publish_date <= end)
+            q = q.where(_date_upper_condition(ArticleRecord.publish_date, publish_date_end))
         if has_content is True:
             q = q.where(ArticleRecord.has_content == True)  # noqa: E712
         elif has_content is False:
@@ -581,7 +733,7 @@ def _browse_articles_impl(
             q = q.order_by(ArticleRecord.publish_date.desc())
 
         records = list(session.exec(q.offset(safe_skip).limit(effective_limit)).all())
-        analyses, tags_by_id, _ = _batch_load_intelligence(session, records)
+        analyses, tags_by_id, _, source_names = _batch_load_intelligence(session, records)
 
     return [
         _serialize_mcp_article_summary(
@@ -589,6 +741,7 @@ def _browse_articles_impl(
             analysis=analyses.get(r.id),
             tags=tags_by_id.get(r.id, []),
             source_kinds=source_kinds,
+            source_names=source_names,
             include_snippet=False,
         )
         for r in records
@@ -600,19 +753,22 @@ def _get_article_impl(
     article_id: str,
     source_ids: Optional[list[str]] = None,
 ) -> dict:
+    if _has_nul(article_id):
+        return {"error": "article_id 参数非法"}
     with Session(db_sink.engine) as session:
         record = session.get(ArticleRecord, article_id)
         if not record:
             return {"error": f"Article '{article_id}' not found."}
         if source_ids is not None and record.source_id not in set(source_ids):
             return {"error": "article is outside the subscription scope"}
-        analyses, tags_by_id, source_kinds = _batch_load_intelligence(session, [record])
+        analyses, tags_by_id, source_kinds, source_names = _batch_load_intelligence(session, [record])
 
     summary_payload = _serialize_mcp_article_summary(
         record,
         analysis=analyses.get(record.id),
         tags=tags_by_id.get(record.id, []),
         source_kinds=source_kinds,
+        source_names=source_names,
         include_snippet=False,
     )
     return {
@@ -632,24 +788,12 @@ def _collect_search_terms(query: Optional[str], queries: Optional[list[str]]) ->
     return list(dict.fromkeys(raw))
 
 
-def _fts_match_ranked(session: Session, fts_match: str) -> Optional[dict[int, float]]:
-    """FTS5 相关性打分：标题列权重 10.0、正文列权重 1.0（返回值越小越相关）。"""
-    try:
-        rows = session.connection().execute(
-            text(f"SELECT rowid, bm25({FTS_TABLE}, 10.0, 1.0) FROM {FTS_TABLE} WHERE {FTS_TABLE} MATCH :q"),
-            {"q": fts_match},
-        ).all()
-        return {int(r[0]): float(r[1]) for r in rows}
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("MCP FTS MATCH 执行失败，回退 LIKE：%s", exc)
-        return None
-
-
-def _short_word_condition(word: str):
-    """短于 3 字符的关键词（如 AI / RL / o3 / 豆包）：匹配标题、正文或规范标签。"""
+def _short_word_parts(word: str):
+    """返回单个短词在标题、规范标签（含别名）、正文三个层级的 SQL 布尔条件。"""
     norm = (normalize_for_search(word) or word).strip()
     escaped_lower = f"%{_escape_like(norm.casefold())}%"
-    tag_hit = exists(
+    title_cond = func.lower(func.coalesce(ArticleRecord.title, "")).like(escaped_lower, escape="\\")
+    tag_cond = exists(
         select(ArticleTagAssignmentRecord.article_id)
         .join(CmsTagRecord, CmsTagRecord.id == ArticleTagAssignmentRecord.tag_id)
         .where(
@@ -668,11 +812,13 @@ def _short_word_condition(word: str):
             ),
         )
     )
-    return or_(
-        func.lower(ArticleRecord.title).like(escaped_lower, escape="\\"),
-        func.lower(func.coalesce(ArticleRecord.content, "")).like(escaped_lower, escape="\\"),
-        tag_hit,
-    )
+    body_cond = func.lower(func.coalesce(ArticleRecord.content, "")).like(escaped_lower, escape="\\")
+    return title_cond, tag_cond, body_cond
+
+
+def _short_word_condition(word: str):
+    t_cond, tag_cond, b_cond = _short_word_parts(word)
+    return or_(t_cond, tag_cond, b_cond)
 
 
 def _fts_hit_records(
@@ -681,6 +827,7 @@ def _fts_hit_records(
     *,
     queries: Optional[list[str]] = None,
     top_k: int = 10,
+    cap_top_k: bool = True,
     content_type: Optional[str] = None,
     kind: Optional[str] = None,
     tag_code: Optional[str] = None,
@@ -691,17 +838,33 @@ def _fts_hit_records(
     publish_date_gte: Optional[str] = None,
     publish_date_lte: Optional[str] = None,
 ) -> list[ArticleRecord]:
-    """FTS5 全文检索（bm25 相关性 + 多词并集 + 短词补召回）+ 元数据与评分过滤。"""
+    """作用域内 FTS5 全文检索（bm25 相关性 + 多词并集 + 短词标题/标签/正文分级补召回）。
+
+    所有候选查询直接在 SQL 内联接 ``base_filters``（含订阅域、日期、类型、标签、评分下限）：
+    1. 域外数据绝不影响域内单串多词 AND→OR 回退判定，也不会通过全局 BM25 预截断挤掉域内命中；
+    2. 不构造数千元素的 ``rowid IN (...)``，彻底规避 SQLite 绑定变量上限；
+    3. ``hit_counts`` 仅对完整满足整个词组（含组内短词）的文章累计；纯短词按 标题(1) > 标签/别名(2) > 正文(3) 分级。
+    """
+    if _validate_search_params(
+        query=query, queries=queries, source_id=source_id, content_type=content_type,
+        kind=kind, tag_code=tag_code, sort_by=sort_by,
+        publish_date_gte=publish_date_gte, publish_date_lte=publish_date_lte,
+    ) is not None:
+        return []
     terms = _collect_search_terms(query, queries)
     if not terms:
         return []
-    parsed_kinds, kind_err = _parse_kinds_or_error(kind)
-    if kind_err:
-        return []
-    effective_top_k = min(max(int(top_k), 1), 100)
+    raw_k = int(top_k)
+    if cap_top_k:
+        effective_top_k = min(max(raw_k, 1), 100)
+    else:
+        if raw_k <= 0:
+            return []
+        effective_top_k = raw_k
+
+    parsed_kinds, _ = _parse_kinds_or_error(kind)
+    tag_tokens, _ = _parse_tag_tokens_or_error(tag_code)
     sort_mode = (sort_by or "relevance").strip().lower()
-    if sort_mode not in _VALID_SEARCH_SORTS:
-        sort_mode = "relevance"
     source_kinds = content_classification.source_default_kinds()
 
     with Session(db_sink.engine) as session:
@@ -717,147 +880,254 @@ def _fts_hit_records(
             base_filters.append(ArticleRecord.content_type == content_type)
         if parsed_kinds:
             base_filters.append(content_classification.kind_condition(parsed_kinds, source_kinds))
-        if tag_code:
-            tag_cond = _tag_filter_condition(tag_code)
-            if tag_cond is not None:
-                base_filters.append(tag_cond)
+        if tag_tokens:
+            base_filters.append(_tag_filter_condition(tag_tokens))
         if publish_date_gte:
             base_filters.append(ArticleRecord.publish_date >= publish_date_gte)
         if publish_date_lte:
-            end = publish_date_lte if "T" in publish_date_lte else f"{publish_date_lte}T23:59:59"
-            base_filters.append(ArticleRecord.publish_date <= end)
+            base_filters.append(_date_upper_condition(ArticleRecord.publish_date, publish_date_lte))
 
         rowid_col = literal_column("articles.rowid")
-        use_fts = fts_available(session)
-
-        ranks: dict[int, float] = {}
-        hit_counts: dict[int, int] = {}
-        unconstrained_rids: set[int] = set()
-        short_term_groups: list[list[str]] = []
-        constrained_groups: list[tuple[set[int], list[str]]] = []
-
-        def _merge_hits(hits: dict[int, float]) -> None:
-            for rid, rnk in hits.items():
-                hit_counts[rid] = hit_counts.get(rid, 0) + 1
-                if rid not in ranks or rnk < ranks[rid]:
-                    ranks[rid] = rnk
-
-        for term in terms:
-            if not use_fts:
-                words = [w for w in term.split() if w]
-                if words:
-                    short_term_groups.append(words)
-                continue
-            fts_match, short_words = build_search_components(term)
-            if fts_match is None:
-                if short_words:
-                    short_term_groups.append(short_words)
-                continue
-            hits = _fts_match_ranked(session, fts_match)
-            if hits is None:
-                words = [w for w in term.split() if w]
-                if words:
-                    short_term_groups.append(words)
-                continue
-            # 单串多词严格 AND 零命中时，自动拆分子词做并集召回并按命中词数加权，避免 Agent 堆砌多词直接空手而归。
-            if not hits and len(terms) == 1 and len(term.split()) > 1:
-                for sub_word in dict.fromkeys(term.split()):
-                    sub_match, sub_short = build_search_components(sub_word)
-                    if sub_match is not None:
-                        sub_hits = _fts_match_ranked(session, sub_match) or {}
-                        unconstrained_rids.update(sub_hits.keys())
-                        _merge_hits(sub_hits)
-                    elif sub_short:
-                        short_term_groups.append(sub_short)
-                continue
-
-            if short_words:
-                if hits:
-                    constrained_groups.append((set(hits.keys()), short_words))
-            else:
-                unconstrained_rids.update(hits.keys())
-            _merge_hits(hits)
-
-        match_clauses = []
-        # 命中任一不带短词约束 FTS 词项的 rowid 直接入选（多 queries 并集时不互相捆绑短词约束）
-        pure_fts_rids = [rid for rid in sorted(ranks, key=ranks.get) if rid in unconstrained_rids][:_SEARCH_MAX_ROWIDS]
-        if pure_fts_rids:
-            match_clauses.append(rowid_col.in_(pure_fts_rids))
-        for group_rids, s_words in constrained_groups:
-            capped = sorted(group_rids - unconstrained_rids, key=lambda r: ranks.get(r, 0.0))[:_SEARCH_MAX_ROWIDS]
-            if capped:
-                match_clauses.append(
-                    and_(rowid_col.in_(capped), *[_short_word_condition(w) for w in s_words])
-                )
-        for s_words in short_term_groups:
-            match_clauses.append(and_(*[_short_word_condition(w) for w in s_words]))
-
-        if not match_clauses:
-            return []
-
         analysis_alias = aliased(ArticleAnalysisRecord)
         p_score = _primary_score_expr(analysis_alias, source_kinds)
-        stmt = (
-            select(
-                ArticleRecord.id,
-                rowid_col.label("rid"),
-                ArticleRecord.publish_date,
-                ArticleRecord.title,
-                p_score.label("pscore"),
-            )
-            .outerjoin(analysis_alias, analysis_alias.article_id == ArticleRecord.id)
-            .where(*base_filters, or_(*match_clauses))
-        )
-        if min_score is not None:
-            stmt = stmt.where(p_score.is_not(None), p_score >= float(min_score))
+        use_fts = fts_available(session)
+        fts_tbl = table(FTS_TABLE, column("rowid"))
+        bm25_col = literal_column(f"bm25({FTS_TABLE}, 10.0, 1.0)")
+        pub_order = func.coalesce(ArticleRecord.publish_date, "")
 
-        rows = list(session.exec(stmt).all())
-        if not rows and constrained_groups:
-            # 「长词 + 短词」严格同篇无命中时，优雅放宽短词硬约束，保住长词 FTS 命中结果。
-            fallback_rids = sorted(ranks, key=ranks.get)[:_SEARCH_MAX_ROWIDS]
-            if fallback_rids:
-                stmt_fb = (
+        def _short_words_tier_and_match(words: list[str]):
+            word_parts = [_short_word_parts(w) for w in words]
+            must_match = [or_(t, tg, b) for t, tg, b in word_parts]
+            all_title = and_(*[t for t, _, _ in word_parts])
+            all_title_or_tag = and_(*[or_(t, tg) for t, tg, _ in word_parts])
+            tier_expr = case((all_title, 1), (all_title_or_tag, 2), else_=3)
+            return tier_expr, must_match
+
+        def _run_single_term_sql(term: str, *, allow_fts: bool) -> list[str]:
+            """单词组快速路径：过滤、排序与 LIMIT 直接下推到同一条 SQL 语句，零中间 rowid 物化。"""
+            words = [w for w in term.split() if w]
+            if not words:
+                return []
+            fts_match, short_words = build_search_components(term) if allow_fts else (None, words)
+            needs_analysis = min_score is not None or sort_mode == "score"
+
+            if fts_match is not None:
+                q = (
+                    select(ArticleRecord.id)
+                    .select_from(ArticleRecord)
+                    .join(fts_tbl, literal_column(f"{FTS_TABLE}.rowid") == rowid_col)
+                )
+                if needs_analysis:
+                    q = q.outerjoin(analysis_alias, analysis_alias.article_id == ArticleRecord.id)
+                q = q.where(
+                    *base_filters,
+                    text(f"{FTS_TABLE} MATCH :fts_q_single").bindparams(
+                        bindparam("fts_q_single", fts_match)
+                    ),
+                    *[_short_word_condition(w) for w in short_words],
+                )
+                rel_cols = (bm25_col.asc(), pub_order.desc())
+            else:
+                target_words = short_words or words
+                tier_expr, must_match = _short_words_tier_and_match(target_words)
+                q = select(ArticleRecord.id).select_from(ArticleRecord)
+                if needs_analysis:
+                    q = q.outerjoin(analysis_alias, analysis_alias.article_id == ArticleRecord.id)
+                q = q.where(*base_filters, *must_match)
+                rel_cols = (tier_expr.asc(), pub_order.desc())
+
+            if min_score is not None:
+                q = q.where(p_score.is_not(None), p_score >= float(min_score))
+
+            if sort_mode == "recent":
+                q = q.order_by(pub_order.desc(), *rel_cols)
+            elif sort_mode == "score":
+                q = q.order_by(
+                    case((p_score.is_(None), 1), else_=0).asc(),
+                    p_score.desc(),
+                    *rel_cols,
+                )
+            else:
+                q = q.order_by(*rel_cols)
+
+            return list(session.exec(q.limit(effective_top_k)).all())
+
+        def _build_branch(term: str, idx: int, *, allow_fts: bool):
+            """为多词组 UNION ALL 构建单个候选子查询分支，输出 (rid, tier, bscore)。"""
+            words = [w for w in term.split() if w]
+            if not words:
+                return None
+            fts_match, short_words = build_search_components(term) if allow_fts else (None, words)
+            if fts_match is not None:
+                pname = f"fts_q_{idx}"
+                q = (
                     select(
-                        ArticleRecord.id,
                         rowid_col.label("rid"),
-                        ArticleRecord.publish_date,
-                        ArticleRecord.title,
-                        p_score.label("pscore"),
+                        literal(0).label("tier"),
+                        bm25_col.label("bscore"),
                     )
-                    .outerjoin(analysis_alias, analysis_alias.article_id == ArticleRecord.id)
-                    .where(*base_filters, rowid_col.in_(fallback_rids))
+                    .select_from(ArticleRecord)
+                    .join(fts_tbl, literal_column(f"{FTS_TABLE}.rowid") == rowid_col)
                 )
                 if min_score is not None:
-                    stmt_fb = stmt_fb.where(p_score.is_not(None), p_score >= float(min_score))
-                rows = list(session.exec(stmt_fb).all())
+                    q = q.outerjoin(analysis_alias, analysis_alias.article_id == ArticleRecord.id)
+                q = q.where(
+                    *base_filters,
+                    text(f"{FTS_TABLE} MATCH :{pname}").bindparams(bindparam(pname, fts_match)),
+                    *[_short_word_condition(w) for w in short_words],
+                )
+            else:
+                target_words = short_words or words
+                tier_expr, must_match = _short_words_tier_and_match(target_words)
+                q = select(
+                    rowid_col.label("rid"),
+                    tier_expr.label("tier"),
+                    literal(0.0).label("bscore"),
+                ).select_from(ArticleRecord)
+                if min_score is not None:
+                    q = q.outerjoin(analysis_alias, analysis_alias.article_id == ArticleRecord.id)
+                q = q.where(*base_filters, *must_match)
 
-        if not rows:
+            if min_score is not None:
+                q = q.where(p_score.is_not(None), p_score >= float(min_score))
+            return q
+
+        def _run_multi_terms_sql(active_terms: list[str], *, allow_fts: bool) -> list[str]:
+            """多词组并集 SQL 下推：UNION ALL → GROUP BY rid 聚合命中组数与最佳等级 → ORDER BY → LIMIT。"""
+            if len(active_terms) == 1:
+                return _run_single_term_sql(active_terms[0], allow_fts=allow_fts)
+            branches = []
+            for idx, term in enumerate(active_terms):
+                br = _build_branch(term, idx, allow_fts=allow_fts)
+                if br is not None:
+                    branches.append(br)
+            if not branches:
+                return []
+            if len(branches) == 1:
+                return _run_single_term_sql(active_terms[0], allow_fts=allow_fts)
+
+            unioned = union_all(*branches).subquery("cand")
+            agg = (
+                select(
+                    unioned.c.rid.label("rid"),
+                    func.count().label("hits"),
+                    func.min(unioned.c.tier).label("best_tier"),
+                    func.coalesce(
+                        func.min(case((unioned.c.tier == 0, unioned.c.bscore))),
+                        0.0,
+                    ).label("best_bscore"),
+                )
+                .group_by(unioned.c.rid)
+                .subquery("agg")
+            )
+            outer = (
+                select(ArticleRecord.id)
+                .select_from(agg)
+                .join(ArticleRecord, rowid_col == agg.c.rid)
+            )
+            if sort_mode == "score":
+                outer = outer.outerjoin(analysis_alias, analysis_alias.article_id == ArticleRecord.id)
+
+            rel_order = (
+                agg.c.hits.desc(),
+                agg.c.best_tier.asc(),
+                agg.c.best_bscore.asc(),
+                pub_order.desc(),
+            )
+            if sort_mode == "recent":
+                outer = outer.order_by(pub_order.desc(), *rel_order)
+            elif sort_mode == "score":
+                outer = outer.order_by(
+                    case((p_score.is_(None), 1), else_=0).asc(),
+                    p_score.desc(),
+                    *rel_order,
+                )
+            else:
+                outer = outer.order_by(*rel_order)
+
+            return list(session.exec(outer.limit(effective_top_k)).all())
+
+        def _execute_plan(*, allow_fts: bool) -> list[str]:
+            if len(terms) == 1 and len(terms[0].split()) > 1:
+                strict_ids = _run_single_term_sql(terms[0], allow_fts=allow_fts)
+                if strict_ids:
+                    return strict_ids
+                # 作用域内完整 AND 零命中时：长词与短词统一进入子词并集 SQL 下推查询。
+                sub_words = [w for w in dict.fromkeys(terms[0].split()) if w]
+                return _run_multi_terms_sql(sub_words, allow_fts=allow_fts)
+            return _run_multi_terms_sql(terms, allow_fts=allow_fts)
+
+        try:
+            ordered_ids = _execute_plan(allow_fts=use_fts)
+        except Exception as exc:  # noqa: BLE001
+            if not use_fts:
+                raise
+            logger.warning("MCP FTS SQL 下推查询失败，降级 LIKE：%s", exc)
+            ordered_ids = _execute_plan(allow_fts=False)
+
+        if not ordered_ids:
             return []
+        return _load_records_by_ids(session, ordered_ids)
 
-        short_flat = [w.casefold() for grp in short_term_groups for w in grp]
 
-        def _effective_rank(row) -> tuple[int, float]:
-            rid = int(row[1])
-            title_lower = (normalize_for_search(row[3] or "") or "").casefold()
-            if rid in ranks:
-                return (-hit_counts.get(rid, 1), ranks[rid])
-            # 纯短词命中：标题直接包含短词的排在仅正文提及之前。
-            title_matched = any(w in title_lower for w in short_flat) if short_flat else False
-            return (0 if title_matched else 1, 0.0 if title_matched else 10.0)
+def _search_articles_sync(
+    db_sink: DatabaseStorage,
+    query: str = "",
+    top_k: int = 10,
+    content_type: Optional[str] = None,
+    source_id: Optional[str] = None,
+    source_ids: Optional[list[str]] = None,
+    publish_date_gte: Optional[str] = None,
+    *,
+    queries: Optional[list[str]] = None,
+    kind: Optional[str] = None,
+    tag_code: Optional[str] = None,
+    min_score: Optional[float] = None,
+    sort_by: str = "relevance",
+    publish_date_lte: Optional[str] = None,
+    cap_top_k: bool = True,
+) -> list[dict]:
+    err = _validate_search_params(
+        query=query, queries=queries, source_id=source_id, content_type=content_type,
+        kind=kind, tag_code=tag_code, sort_by=sort_by,
+        publish_date_gte=publish_date_gte, publish_date_lte=publish_date_lte,
+    )
+    if err:
+        return [{"error": err}]
+    terms = _collect_search_terms(query, queries)
+    if not terms:
+        return []
+    records = _fts_hit_records(
+        db_sink,
+        query,
+        queries=queries,
+        top_k=top_k,
+        cap_top_k=cap_top_k,
+        content_type=content_type,
+        kind=kind,
+        tag_code=tag_code,
+        min_score=min_score,
+        sort_by=sort_by,
+        source_id=source_id,
+        source_ids=source_ids,
+        publish_date_gte=publish_date_gte,
+        publish_date_lte=publish_date_lte,
+    )
+    with Session(db_sink.engine) as session:
+        analyses, tags_by_id, source_kinds, source_names = _batch_load_intelligence(session, records)
 
-        # 稳定排序：次序日期倒序，再按指定主序重排。
-        rows.sort(key=lambda r: (r[2] or ""), reverse=True)
-        if sort_mode == "score":
-            rows.sort(key=lambda r: (r[4] is None, -(float(r[4]) if r[4] is not None else -1.0), _effective_rank(r)))
-        elif sort_mode == "relevance":
-            rows.sort(key=_effective_rank)
-
-        ordered_ids = [r[0] for r in rows[:effective_top_k]]
-        by_id = {
-            rec.id: rec
-            for rec in session.exec(select(ArticleRecord).where(ArticleRecord.id.in_(ordered_ids))).all()
-        }
-        return [by_id[aid] for aid in ordered_ids if aid in by_id]
+    return [
+        _serialize_mcp_article_summary(
+            r,
+            analysis=analyses.get(r.id),
+            tags=tags_by_id.get(r.id, []),
+            source_kinds=source_kinds,
+            source_names=source_names,
+            include_snippet=True,
+            search_terms=terms,
+        )
+        for r in records
+    ]
 
 
 async def _search_articles_impl(
@@ -875,45 +1145,25 @@ async def _search_articles_impl(
     min_score: Optional[float] = None,
     sort_by: str = "relevance",
     publish_date_lte: Optional[str] = None,
+    cap_top_k: bool = True,
 ) -> list[dict]:
-    parsed_kinds, kind_err = _parse_kinds_or_error(kind)
-    if kind_err:
-        return [{"error": kind_err}]
-    if (sort_by or "relevance").strip().lower() not in _VALID_SEARCH_SORTS:
-        return [{"error": f"sort_by 取值无效: {sort_by}（可选值: relevance, recent, score）"}]
-
-    terms = _collect_search_terms(query, queries)
-    if not terms:
-        return []
-    records = _fts_hit_records(
+    return await run_in_threadpool(
+        _search_articles_sync,
         db_sink,
         query,
+        top_k,
+        content_type,
+        source_id,
+        source_ids,
+        publish_date_gte,
         queries=queries,
-        top_k=top_k,
-        content_type=content_type,
-        kind=kind if parsed_kinds else None,
+        kind=kind,
         tag_code=tag_code,
         min_score=min_score,
         sort_by=sort_by,
-        source_id=source_id,
-        source_ids=source_ids,
-        publish_date_gte=publish_date_gte,
         publish_date_lte=publish_date_lte,
+        cap_top_k=cap_top_k,
     )
-    with Session(db_sink.engine) as session:
-        analyses, tags_by_id, source_kinds = _batch_load_intelligence(session, records)
-
-    return [
-        _serialize_mcp_article_summary(
-            r,
-            analysis=analyses.get(r.id),
-            tags=tags_by_id.get(r.id, []),
-            source_kinds=source_kinds,
-            include_snippet=True,
-            search_terms=terms,
-        )
-        for r in records
-    ]
 
 
 def _rag_context_parts(
@@ -931,13 +1181,21 @@ def _rag_context_parts(
     tag_code: Optional[str] = None,
     min_score: Optional[float] = None,
     publish_date_lte: Optional[str] = None,
+    context_separator: str = "\n\n---\n\n",
 ) -> list[str]:
-    """检索并组装上下文片段(一篇一段);拼接交给调用方——工具还要按片段数记交付计量。"""
+    """检索并组装严格不超过 ``max_chars``（含首块与分隔符）的上下文片段。"""
+    if _validate_search_params(
+        query=query, queries=queries, source_id=source_id, content_type=content_type,
+        kind=kind, tag_code=tag_code, publish_date_gte=publish_date_gte,
+        publish_date_lte=publish_date_lte, context_separator=context_separator,
+    ) is not None:
+        return []
     terms = _collect_search_terms(query, queries)
     if not terms:
         return []
     effective_top_k = min(max(int(top_k), 1), 50)
     safe_max_chars = min(max(int(max_chars), 200), 32000)
+    sep_len = len(context_separator)
 
     records = _fts_hit_records(
         db_sink,
@@ -956,11 +1214,15 @@ def _rag_context_parts(
     if not records:
         return []
     with Session(db_sink.engine) as session:
-        analyses, tags_by_id, source_kinds = _batch_load_intelligence(session, records)
+        analyses, tags_by_id, source_kinds, source_names = _batch_load_intelligence(session, records)
 
     parts: list[str] = []
     total_chars = 0
     for rank, record in enumerate(records, start=1):
+        budget = safe_max_chars - total_chars - (sep_len if parts else 0)
+        if budget <= 0:
+            break
+
         analysis = analyses.get(record.id)
         tags = tags_by_id.get(record.id, [])
         classification = content_classification.classify_item(
@@ -976,7 +1238,8 @@ def _rag_context_parts(
             kind=classification.kind,
             analysis=analysis,
         )
-        source_name = friendly_source_name(record.source_id or "")
+        sid = record.source_id or ""
+        source_name = source_names.get(sid) or friendly_source_name(sid)
         pub_date = (record.publish_date or "")[:10]
         header_bits = [f"[{rank}] 来源: {source_name}", f"日期: {pub_date}"]
         if classification.kind_label:
@@ -991,14 +1254,26 @@ def _rag_context_parts(
             meta_lines.append(f"标签: {tag_labels}")
         ai_summary = _extract_ai_summary(record, analysis)
         if ai_summary:
-            meta_lines.append(f"AI摘要: {ai_summary}")
+            # 当总预算较小时压缩单条 AI 摘要占比，避免挤占正文摘录或撑破首块。
+            summary_cap = max(60, min(len(ai_summary), budget // 3))
+            clipped_summary = ai_summary[:summary_cap]
+            meta_lines.append(f"AI摘要: {clipped_summary}")
 
-        excerpt = _extract_relevant_excerpt(delivery_body(record).strip(), terms, 1500)
-        block = "\n".join(meta_lines) + f"\n\n{excerpt}"
-        if total_chars + len(block) > safe_max_chars and parts:
+        header_text = "\n".join(meta_lines)
+        if parts and budget < len(header_text) + 40:
             break
+
+        if len(header_text) + 2 >= budget:
+            block = header_text[:budget]
+        else:
+            excerpt_budget = min(1500, budget - len(header_text) - 2)
+            excerpt = _extract_relevant_excerpt(delivery_body(record).strip(), terms, excerpt_budget)
+            block = f"{header_text}\n\n{excerpt}"[:budget]
+
+        if not block:
+            break
+        total_chars += (sep_len if parts else 0) + len(block)
         parts.append(block)
-        total_chars += len(block)
 
     return parts
 
@@ -1020,23 +1295,24 @@ async def _get_rag_context_impl(
     min_score: Optional[float] = None,
     publish_date_lte: Optional[str] = None,
 ) -> str:
-    return context_separator.join(
-        _rag_context_parts(
-            db_sink,
-            query,
-            top_k=top_k,
-            max_chars=max_chars,
-            content_type=content_type,
-            source_id=source_id,
-            source_ids=source_ids,
-            publish_date_gte=publish_date_gte,
-            queries=queries,
-            kind=kind,
-            tag_code=tag_code,
-            min_score=min_score,
-            publish_date_lte=publish_date_lte,
-        )
+    parts = await run_in_threadpool(
+        _rag_context_parts,
+        db_sink,
+        query,
+        top_k,
+        max_chars,
+        content_type,
+        source_id,
+        source_ids,
+        publish_date_gte,
+        queries=queries,
+        kind=kind,
+        tag_code=tag_code,
+        min_score=min_score,
+        publish_date_lte=publish_date_lte,
+        context_separator=context_separator,
     )
+    return context_separator.join(parts)
 
 
 def _get_hot_events_impl(
@@ -1083,6 +1359,7 @@ def build_mcp_app(
     usage_recorder=None,
     usage_identity=None,
     feed_identity_resolver=None,
+    subscribed_resolver=None,
 ) -> FastMCP:
     """构建 FastMCP 实例。"""
     mcp = FastMCP(
@@ -1105,9 +1382,8 @@ def build_mcp_app(
             return None
         return _parse_bearer(auth)
 
-    def _resolve_subscription_scope(subscription_token: Optional[str]):
+    def _resolve_subscription_scope(token: Optional[str]):
         """返回 (ok, source_ids, token, identity)。内容类工具必须携带有效令牌，否则 ok=False。"""
-        token = subscription_token or _token_from_header()
         ok, source_ids = _resolve_scope(subscription_resolver, token, require_token=True)
         identity = None
         if ok and token and usage_identity is not None:
@@ -1117,9 +1393,22 @@ def build_mcp_app(
                 logger.warning("MCP 交付计量解析身份失败(不影响工具)", exc_info=True)
         return ok, source_ids, token, identity
 
-    def _resolve_feed_identity(subscription_token: Optional[str]):
+    def _resolve_actual_subscriptions(token: Optional[str]) -> Optional[list[str]]:
+        if not token:
+            return None
+        if subscribed_resolver is not None:
+            return subscribed_resolver(token)
+        # 若调用方使用的是真实数据库令牌解析器，优先查真实订阅关系（避免管理员全库域被误标为全站已订阅）；
+        # 纯内存单元测试注入自定义 lambda 时回退调用 subscription_resolver。
+        resolved = _default_explicit_subscribed(db_sink, token)
+        if resolved is not None:
+            return resolved
+        if subscription_resolver is not None and getattr(subscription_resolver, "__name__", "") != "resolve_subscription_sources_by_token":
+            return subscription_resolver(token)
+        return None
+
+    def _resolve_feed_identity(token: Optional[str]):
         """仅接受 ``dfeed_`` 个人聚合令牌（热点事件榜等全站/用户级工具专用）。"""
-        token = subscription_token or _token_from_header()
         if not token:
             return False, None, None
         resolver = feed_identity_resolver or (lambda tok: _default_feed_identity(db_sink, tok))
@@ -1153,18 +1442,21 @@ def build_mcp_app(
         return None
 
     @mcp.tool(annotations=_READONLY_ANNOTATIONS)
-    def list_sources(subscription_token: Optional[str] = None) -> list[dict]:
+    async def list_sources(subscription_token: Optional[str] = None) -> list[dict]:
         """列出平台所有可见数据来源（含预设源、精选播客、系统日报/周榜精选）。
         携带访问令牌（请求头 Authorization: Bearer 或入参 subscription_token）时，
         每条来源的 subscribed 字段会标明你当前是否已订阅该来源。
-        List visible data sources (articles, social, podcasts, system digests).
         """
-        token = subscription_token or _token_from_header()
-        scope_ids = subscription_resolver(token) if (token and subscription_resolver) else None
-        return _list_sources_impl(db_sink, subscribed_source_ids=scope_ids)
+        effective_token = subscription_token or _token_from_header()
+
+        def _work() -> list[dict]:
+            actual_subs = _resolve_actual_subscriptions(effective_token)
+            return _list_sources_impl(db_sink, subscribed_source_ids=actual_subs)
+
+        return await run_in_threadpool(_work)
 
     @mcp.tool(annotations=_READONLY_ANNOTATIONS)
-    def browse_articles(
+    async def browse_articles(
         source_id: Optional[str] = None,
         content_type: Optional[str] = None,
         kind: Optional[str] = None,
@@ -1185,42 +1477,61 @@ def build_mcp_app(
         - sort_by: recent（按发布时间倒序，默认）或 score（按主分降序）。
         - publish_date_start/end: YYYY-MM-DD；limit 上限 100。
         """
-        ok, scope_ids, token, identity = _resolve_subscription_scope(subscription_token)
-        if not ok:
-            _record_usage(token, identity, "browse_articles", 0, False)
-            return [{"error": _TOKEN_REQUIRED_MSG}]
-        hint = _unsubscribed_public_source_hint(source_id, scope_ids)
-        if hint is not None:
-            _record_usage(token, identity, "browse_articles", 0, True)
-            return [hint]
-        rows = _browse_articles_impl(
-            db_sink,
-            source_id=source_id,
-            source_ids=scope_ids,
-            content_type=content_type,
-            kind=kind,
-            tag_code=tag_code,
-            min_score=min_score,
-            sort_by=sort_by,
-            publish_date_start=publish_date_start,
-            publish_date_end=publish_date_end,
-            has_content=has_content,
-            limit=limit,
-            skip=skip,
-        )
-        _record_usage(token, identity, "browse_articles", _count_items(rows), True)
-        return rows
+        effective_token = subscription_token or _token_from_header()
+
+        def _work() -> list[dict]:
+            ok, scope_ids, token, identity = _resolve_subscription_scope(effective_token)
+            if not ok:
+                _record_usage(token, identity, "browse_articles", 0, False)
+                return [{"error": _TOKEN_REQUIRED_MSG}]
+            err = _validate_browse_params(
+                source_id=source_id, content_type=content_type, kind=kind,
+                tag_code=tag_code, sort_by=sort_by,
+                publish_date_start=publish_date_start, publish_date_end=publish_date_end,
+            )
+            if err:
+                return [{"error": err}]
+            hint = _unsubscribed_public_source_hint(source_id, scope_ids)
+            if hint is not None:
+                _record_usage(token, identity, "browse_articles", 0, True)
+                return [hint]
+            rows = _browse_articles_impl(
+                db_sink,
+                source_id=source_id,
+                source_ids=scope_ids,
+                content_type=content_type,
+                kind=kind,
+                tag_code=tag_code,
+                min_score=min_score,
+                sort_by=sort_by,
+                publish_date_start=publish_date_start,
+                publish_date_end=publish_date_end,
+                has_content=has_content,
+                limit=limit,
+                skip=skip,
+            )
+            _record_usage(token, identity, "browse_articles", _count_items(rows), True)
+            return rows
+
+        return await run_in_threadpool(_work)
 
     @mcp.tool(annotations=_READONLY_ANNOTATIONS)
-    def get_article(article_id: str, subscription_token: Optional[str] = None) -> dict:
+    async def get_article(article_id: str, subscription_token: Optional[str] = None) -> dict:
         """按 ID 获取订阅范围内单篇文章的完整正文、双评分、AI 摘要、规范标签与 extensions 元数据。"""
-        ok, scope_ids, token, identity = _resolve_subscription_scope(subscription_token)
-        if not ok:
-            _record_usage(token, identity, "get_article", 0, False)
-            return {"error": _TOKEN_REQUIRED_MSG}
-        article = _get_article_impl(db_sink, article_id, source_ids=scope_ids)
-        _record_usage(token, identity, "get_article", 0 if "error" in article else 1, True)
-        return article
+        effective_token = subscription_token or _token_from_header()
+
+        def _work() -> dict:
+            ok, scope_ids, token, identity = _resolve_subscription_scope(effective_token)
+            if not ok:
+                _record_usage(token, identity, "get_article", 0, False)
+                return {"error": _TOKEN_REQUIRED_MSG}
+            if _has_nul(article_id):
+                return {"error": "article_id 参数非法"}
+            article = _get_article_impl(db_sink, article_id, source_ids=scope_ids)
+            _record_usage(token, identity, "get_article", 0 if "error" in article else 1, True)
+            return article
+
+        return await run_in_threadpool(_work)
 
     @mcp.tool(annotations=_READONLY_ANNOTATIONS)
     async def search_articles(
@@ -1243,31 +1554,44 @@ def build_mcp_app(
         - tag_code: 规范标签代码或名称过滤；min_score: 主分下限。
         - sort_by: relevance（相关性优先，默认）、score（高分优先）或 recent（最新优先）。
         """
-        ok, scope_ids, token, identity = _resolve_subscription_scope(subscription_token)
-        if not ok:
-            _record_usage(token, identity, "search_articles", 0, False)
-            return [{"error": _TOKEN_REQUIRED_MSG}]
-        hint = _unsubscribed_public_source_hint(source_id, scope_ids)
-        if hint is not None:
-            _record_usage(token, identity, "search_articles", 0, True)
-            return [hint]
-        hits = await _search_articles_impl(
-            db_sink,
-            query=query,
-            queries=queries,
-            top_k=top_k,
-            content_type=content_type,
-            kind=kind,
-            tag_code=tag_code,
-            min_score=min_score,
-            sort_by=sort_by,
-            source_id=source_id,
-            source_ids=scope_ids,
-            publish_date_gte=publish_date_gte,
-            publish_date_lte=publish_date_lte,
-        )
-        _record_usage(token, identity, "search_articles", _count_items(hits), True)
-        return hits
+        effective_token = subscription_token or _token_from_header()
+
+        def _work() -> list[dict]:
+            ok, scope_ids, token, identity = _resolve_subscription_scope(effective_token)
+            if not ok:
+                _record_usage(token, identity, "search_articles", 0, False)
+                return [{"error": _TOKEN_REQUIRED_MSG}]
+            err = _validate_search_params(
+                query=query, queries=queries, source_id=source_id,
+                content_type=content_type, kind=kind, tag_code=tag_code,
+                sort_by=sort_by, publish_date_gte=publish_date_gte, publish_date_lte=publish_date_lte,
+            )
+            if err:
+                return [{"error": err}]
+            hint = _unsubscribed_public_source_hint(source_id, scope_ids)
+            if hint is not None:
+                _record_usage(token, identity, "search_articles", 0, True)
+                return [hint]
+            hits = _search_articles_sync(
+                db_sink,
+                query=query,
+                top_k=top_k,
+                content_type=content_type,
+                source_id=source_id,
+                source_ids=scope_ids,
+                publish_date_gte=publish_date_gte,
+                queries=queries,
+                kind=kind,
+                tag_code=tag_code,
+                min_score=min_score,
+                sort_by=sort_by,
+                publish_date_lte=publish_date_lte,
+                cap_top_k=True,
+            )
+            _record_usage(token, identity, "search_articles", _count_items(hits), True)
+            return hits
+
+        return await run_in_threadpool(_work)
 
     @mcp.tool(annotations=_READONLY_ANNOTATIONS)
     async def get_rag_context(
@@ -1288,37 +1612,48 @@ def build_mcp_app(
         """全文检索后组装结构化上下文字符串（含来源/日期/类型/评分/标签/AI 摘要 + 命中关键词邻文摘录）。
         支持 queries 中英文同义词列表并集召回与 <3 字短词匹配。无命中时返回空字符串。
         """
-        ok, scope_ids, token, identity = _resolve_subscription_scope(subscription_token)
-        if not ok:
-            _record_usage(token, identity, "get_rag_context", 0, False)
-            return f"ERROR: {_TOKEN_REQUIRED_MSG}"
-        parsed_kinds, kind_err = _parse_kinds_or_error(kind)
-        if kind_err:
-            return f"ERROR: {kind_err}"
-        hint = _unsubscribed_public_source_hint(source_id, scope_ids)
-        if hint is not None:
-            _record_usage(token, identity, "get_rag_context", 0, True)
-            return f"ERROR: {hint['error']}"
-        parts = _rag_context_parts(
-            db_sink,
-            query=query,
-            queries=queries,
-            top_k=top_k,
-            max_chars=max_chars,
-            content_type=content_type,
-            kind=kind if parsed_kinds else None,
-            tag_code=tag_code,
-            min_score=min_score,
-            source_id=source_id,
-            source_ids=scope_ids,
-            publish_date_gte=publish_date_gte,
-            publish_date_lte=publish_date_lte,
-        )
-        _record_usage(token, identity, "get_rag_context", len(parts), True)
-        return context_separator.join(parts)
+        effective_token = subscription_token or _token_from_header()
+
+        def _work() -> str:
+            ok, scope_ids, token, identity = _resolve_subscription_scope(effective_token)
+            if not ok:
+                _record_usage(token, identity, "get_rag_context", 0, False)
+                return f"ERROR: {_TOKEN_REQUIRED_MSG}"
+            err = _validate_search_params(
+                query=query, queries=queries, source_id=source_id,
+                content_type=content_type, kind=kind, tag_code=tag_code,
+                publish_date_gte=publish_date_gte, publish_date_lte=publish_date_lte,
+                context_separator=context_separator,
+            )
+            if err:
+                return f"ERROR: {err}"
+            hint = _unsubscribed_public_source_hint(source_id, scope_ids)
+            if hint is not None:
+                _record_usage(token, identity, "get_rag_context", 0, True)
+                return f"ERROR: {hint['error']}"
+            parts = _rag_context_parts(
+                db_sink,
+                query,
+                top_k,
+                max_chars,
+                content_type,
+                source_id,
+                scope_ids,
+                publish_date_gte,
+                queries=queries,
+                kind=kind,
+                tag_code=tag_code,
+                min_score=min_score,
+                publish_date_lte=publish_date_lte,
+                context_separator=context_separator,
+            )
+            _record_usage(token, identity, "get_rag_context", len(parts), True)
+            return context_separator.join(parts)
+
+        return await run_in_threadpool(_work)
 
     @mcp.tool(annotations=_READONLY_ANNOTATIONS)
-    def get_hot_events(
+    async def get_hot_events(
         window_hours: int = event_board.READER_WINDOW_HOURS,
         limit: int = event_board.BOARD_LIMIT,
         include_members: bool = True,
@@ -1330,22 +1665,27 @@ def build_mcp_app(
         - include_members: 默认 True，一并返回每件事下的全部可见报道与代表稿摘要。
         - 鉴权：需携带 dfeed_ 个人聚合令牌（请求头 Authorization: Bearer 或入参）。
         """
-        ok, token, identity = _resolve_feed_identity(subscription_token)
-        if not ok:
-            _record_usage(token, None, "get_hot_events", 0, False)
-            return {"error": _FEED_TOKEN_REQUIRED_MSG}
-        payload = _get_hot_events_impl(
-            db_sink,
-            window_hours=window_hours,
-            limit=limit,
-            include_members=include_members,
-        )
-        if "error" not in payload:
-            _record_usage(token, identity, "get_hot_events", int(payload.get("count", 0)), True)
-        return payload
+        effective_token = subscription_token or _token_from_header()
+
+        def _work() -> dict:
+            ok, token, identity = _resolve_feed_identity(effective_token)
+            if not ok:
+                _record_usage(token, None, "get_hot_events", 0, False)
+                return {"error": _FEED_TOKEN_REQUIRED_MSG}
+            payload = _get_hot_events_impl(
+                db_sink,
+                window_hours=window_hours,
+                limit=limit,
+                include_members=include_members,
+            )
+            if "error" not in payload:
+                _record_usage(token, identity, "get_hot_events", int(payload.get("count", 0)), True)
+            return payload
+
+        return await run_in_threadpool(_work)
 
     @mcp.tool(annotations=_READONLY_ANNOTATIONS)
-    def get_event_detail(
+    async def get_event_detail(
         event_id: int,
         window_hours: int = event_board.READER_WINDOW_HOURS,
         subscription_token: Optional[str] = None,
@@ -1353,13 +1693,18 @@ def build_mcp_app(
         """按 event_id 获取单个热点事件的完整详情：全部可见成员报道、前序关联事件（story）与后续进展（followups）。
         若旧 event_id 已被合并到新事件，自动返回存活事件并标注 merged_into。需携带 dfeed_ 个人聚合令牌。
         """
-        ok, token, identity = _resolve_feed_identity(subscription_token)
-        if not ok:
-            _record_usage(token, None, "get_event_detail", 0, False)
-            return {"error": _FEED_TOKEN_REQUIRED_MSG}
-        payload = _get_event_detail_impl(db_sink, event_id=event_id, window_hours=window_hours)
-        if "error" not in payload:
-            _record_usage(token, identity, "get_event_detail", 1, True)
-        return payload
+        effective_token = subscription_token or _token_from_header()
+
+        def _work() -> dict:
+            ok, token, identity = _resolve_feed_identity(effective_token)
+            if not ok:
+                _record_usage(token, None, "get_event_detail", 0, False)
+                return {"error": _FEED_TOKEN_REQUIRED_MSG}
+            payload = _get_event_detail_impl(db_sink, event_id=event_id, window_hours=window_hours)
+            if "error" not in payload:
+                _record_usage(token, identity, "get_event_detail", 1, True)
+            return payload
+
+        return await run_in_threadpool(_work)
 
     return mcp

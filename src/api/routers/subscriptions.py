@@ -527,6 +527,7 @@ async def public_subscription_vector_search(
     中英文子串匹配,按发布日期倒序)——与 MCP search_articles 同源实现。
     """
     from mcp_server import _search_articles_impl
+    from services import source_visibility as source_visibility_service
 
     token = read_bearer_or_query_token(request)
     with Session(deps.get_db_sink().engine) as session:
@@ -537,8 +538,12 @@ async def public_subscription_vector_search(
             raise
         identity = subscription_token_identity(session, subscription)
         filters = _json_loads(subscription.filters_json, {})
-        source_ids = subscription_source_ids(subscription)
-        if not source_ids:
+        raw_source_ids = subscription_source_ids(subscription)
+        if raw_source_ids:
+            # 显式指定了来源的订阅：必须减去管理面隐藏源；若全部被隐藏则收敛为空列表（返回零条，不放大）。
+            unavailable = source_visibility_service.reader_unavailable_source_ids(session)
+            source_ids = [sid for sid in raw_source_ids if sid not in unavailable]
+        else:
             # 空 filters 订阅=「全库」语义:与文章交付端点同口径,收敛为公共可见域
             # (减隐藏源与全部用户源;codex 复检二轮:此前空列表被 FTS 解释为零结果,
             # 与文章接口的「公共全库」形成两套契约)。
@@ -547,15 +552,21 @@ async def public_subscription_vector_search(
             source_ids = resolve_all_visible_source_ids(session)
         sub_id, sub_name = subscription.id, subscription.name
 
-    results = await _search_articles_impl(
-        deps.get_db_sink(),
-        query=body.query,
-        top_k=body.top_k,
-        content_type=filters.get("content_type"),
-        # 空范围保持空列表语义(=零订阅返回空,与 MCP 契约一致;检视返修 F1:
-        # 曾 `or None` 把空 filters 订阅放大成全库检索,连私有用户源一起搜)。
-        source_ids=source_ids,
-    )
+    if body.top_k <= 0:
+        results = []
+    else:
+        results = await _search_articles_impl(
+            deps.get_db_sink(),
+            query=body.query,
+            top_k=body.top_k,
+            content_type=filters.get("content_type"),
+            # 空范围保持空列表语义(=零订阅返回空,与 MCP 契约一致;检视返修 F1:
+            # 曾 `or None` 把空 filters 订阅放大成全库检索,连私有用户源一起搜)。
+            source_ids=source_ids,
+            # HTTP 单订阅检索端点保持既有对外契约：按发布日期倒序，且不把 >100 的 top_k 截到 100。
+            sort_by="recent",
+            cap_top_k=False,
+        )
     meter_call(identity, token_usage_service.SUBSCRIPTION_SEARCH, len(results))
     return {
         "status": "success",

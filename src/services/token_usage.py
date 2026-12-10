@@ -30,7 +30,7 @@ from sqlalchemy import text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlmodel import Session, func, select
 
-from models.db import ReaderFeedTokenRecord, ReaderSubscriptionRecord, TokenDeliveryUsageRecord
+from models.db import ReaderFeedTokenRecord, ReaderSubscriptionRecord, TokenDeliveryUsageRecord, UserRecord
 
 KIND_FEED = "feed"
 KIND_SUBSCRIPTION = "subscription"
@@ -239,11 +239,16 @@ def record_rejected(
 
 
 def token_is_live(session: Session, token_hash: str) -> bool:
-    """这枚哈希此刻是不是某个人现用的令牌(聚合令牌,或启用中订阅的令牌)。"""
+    """这枚哈希此刻是不是某个启用账号现用的令牌(聚合令牌,或启用中订阅的令牌)。"""
     if not token_hash:
         return False
     if session.exec(
-        select(ReaderFeedTokenRecord.owner_username).where(ReaderFeedTokenRecord.token_hash == token_hash)
+        select(ReaderFeedTokenRecord.owner_username)
+        .join(UserRecord, UserRecord.username == ReaderFeedTokenRecord.owner_username)
+        .where(
+            ReaderFeedTokenRecord.token_hash == token_hash,
+            UserRecord.is_active == True,  # noqa: E712
+        )
     ).first() is not None:
         return True
     return session.exec(

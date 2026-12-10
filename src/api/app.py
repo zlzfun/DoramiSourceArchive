@@ -60,6 +60,7 @@ from api.tokens import (
     subscription_token_preview,
 )
 from api.feed_service import (
+    resolve_explicit_subscribed_sources_by_token,
     resolve_subscribed_source_ids,
     resolve_all_visible_source_ids,  # noqa: F401 -- router compatibility export
     resolve_subscription_sources_by_token,
@@ -605,6 +606,7 @@ async def lifespan(app: FastAPI):
         mcp = build_mcp_app(
             db_sink,
             subscription_resolver=resolve_subscription_sources_by_token,
+            subscribed_resolver=resolve_explicit_subscribed_sources_by_token,
             usage_identity=resolve_mcp_identity,   # 令牌交付计量(issue #312):鉴权时定身份,
             usage_recorder=record_mcp_usage,       # 成功 / 被拒后入队
         )
