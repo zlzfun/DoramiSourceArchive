@@ -286,11 +286,10 @@ export function shellSingleQuote(value) {
 }
 
 export function sanitizeMcpUrl(rawUrl) {
-  const val = String(rawUrl ?? '').trim();
-  if (!val || /[\s\p{Cc}]/u.test(val)) {
+  if (typeof rawUrl !== 'string' || !rawUrl || /[\s\p{Cc}]/u.test(rawUrl)) {
     throw new Error('MCP 端点 URL 非法（不得为空或包含空白、换行与控制字符）');
   }
-  return val;
+  return rawUrl;
 }
 
 function tomlDoubleQuote(value) {
@@ -514,10 +513,12 @@ export function beginSessionTokenRotation(prev, { rotateId, isOpen, currentUsern
   };
 }
 
-export function finishSessionTokenRotation(prev, { epoch, rotateId, username }) {
+export function finishSessionTokenRotation(prev, { epoch, rotateId, username } = {}) {
   if (!prev) return prev;
+  if (!Number.isInteger(rotateId) || rotateId <= 0 || prev.activeRotateId !== rotateId) {
+    return prev;
+  }
   if (prev.epoch !== epoch || prev.username !== String(username || '')) return prev;
-  if (rotateId !== undefined && prev.activeRotateId !== rotateId) return prev;
   if (!prev.rotating) return prev;
   return {
     ...prev,
@@ -528,13 +529,14 @@ export function finishSessionTokenRotation(prev, { epoch, rotateId, username }) 
 export function applyIssuedSessionToken(prev, payload, { isOpen, currentUsername }) {
   if (!isOpen || !prev) return prev;
   if (!payload?.token) return prev;
+  if (!Number.isInteger(payload.rotateId) || payload.rotateId <= 0) return prev;
   const activeUser = String(currentUsername || '');
   if (!activeUser || String(payload.username || '') !== activeUser) {
     return prev;
   }
   const base = projectVisibleSessionToken(prev, { isOpen, currentUsername: activeUser });
   if (payload.epoch !== base.epoch) return prev;
-  if (payload.rotateId !== undefined && payload.rotateId !== base.activeRotateId) {
+  if (!base.rotating || payload.rotateId !== base.activeRotateId) {
     return base;
   }
   const nextIssueSeq = Number.isInteger(payload.issueSeq)

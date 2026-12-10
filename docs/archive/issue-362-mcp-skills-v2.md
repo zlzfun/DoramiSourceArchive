@@ -170,3 +170,8 @@
 
 - **F5(P2,父组件跨分区持有轮换单飞锁与 `rotateId` 严格对号)**:将 `rotateFeedToken` 调用与 `rotating` / `activeRotateId` 状态提升至 `SettingsModal` 跨分区单点持有(`beginSessionTokenRotation` / `finishSessionTokenRotation` + `rotateGuardRef`),同一会话一次仅允许一个在途轮换请求——切到「MCP 接入」再切回「聚合接口」时保持 `rotating=true` 禁用重复发起,且 `applyIssuedSessionToken` 严格校验 `payload.rotateId === base.activeRotateId` 杜绝旧响应迟到覆盖新令牌。
 - **F6(P2,原始端点字符串免 `trim()` 空白与全量 Unicode `Cc` 控制字符校验)**:`isConfirmedMcpEndpoint` 直接在原始字符串上拦截任何空白字符与 Unicode `\p{Cc}` 控制字符(覆盖前导空格、末尾换行及 `U+0085` 等 C1 控制字符),`sanitizeMcpUrl` 同步对齐 `\p{Cc}`。
+
+### Wave 3 · R5(`codex exec` `gpt-6.2-astra` `xhigh`,复检 `db4c1fa5..2461514b`,收口强制 `rotateId` 对号与 `sanitizeMcpUrl` 免 `trim()` 原串校验)
+
+- **F5(P2,状态机强制 `rotateId` 正整数对号)**:`applyIssuedSessionToken` 与 `finishSessionTokenRotation` 均强制要求传入正整数 `rotateId` 且与在途 `activeRotateId`(`rotating === true`)严格相等,拒绝缺号调用覆盖既有明文或提前解除轮换锁,并移除 `SettingsModal` 未使用的 `onTokenIssued` 旁路回调。
+- **F6(P3,`sanitizeMcpUrl` 原串前置校验)**:移除 `sanitizeMcpUrl` 的前置 `trim()`,使直接调用 `buildMcpClientBundle` 时对前导空格、末尾换行与 `\p{Cc}` 同样立即抛出异常。

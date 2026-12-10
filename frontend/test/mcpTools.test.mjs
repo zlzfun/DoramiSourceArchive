@@ -382,15 +382,31 @@ test('设置柜明文令牌会话状态机：迟到响应拦截、换号隔离�
   );
   assert.equal(st.token, '');
 
-  // 3) 正常当期签发成功：默认 revealed=true；点隐藏后跨页保持 revealed=false；另一标签页轮换后 token_preview 变化立即清空旧明文
+  // 3) 正常当期签发成功（必须先 beginSessionTokenRotation 分配 rotateId）：默认 revealed=true；点隐藏后跨页保持 revealed=false
   const bobEpoch = st.epoch;
+  st = beginSessionTokenRotation(st, { rotateId: 1, isOpen: true, currentUsername: 'bob' });
+  assert.equal(st.rotating, true);
+  // 缺省 rotateId 的调用必须保持原值与原 rotating 状态不变（F5 R5）
+  const beforeMissingId = st;
+  st = finishSessionTokenRotation(st, { epoch: bobEpoch, username: 'bob' });
+  assert.equal(st.rotating, true);
   st = applyIssuedSessionToken(
     st,
-    { token: 'dfeed_bob_live_1', tokenPreview: 'dfeed_...bob1', epoch: bobEpoch, username: 'bob' },
+    { token: 'dfeed_missing_id', tokenPreview: 'dfeed_...miss', epoch: bobEpoch, username: 'bob' },
+    { isOpen: true, currentUsername: 'bob' },
+  );
+  assert.equal(st, beforeMissingId);
+  assert.equal(st.token, '');
+  assert.equal(st.rotating, true);
+
+  st = applyIssuedSessionToken(
+    st,
+    { token: 'dfeed_bob_live_1', tokenPreview: 'dfeed_...bob1', epoch: bobEpoch, rotateId: 1, username: 'bob' },
     { isOpen: true, currentUsername: 'bob' },
   );
   assert.equal(st.token, 'dfeed_bob_live_1');
   assert.equal(st.revealed, true);
+  assert.equal(st.rotating, false);
 
   st = setSessionTokenRevealed(st, false);
   assert.equal(st.revealed, false);
@@ -405,13 +421,21 @@ test('设置柜明文令牌会话状态机：迟到响应拦截、换号隔离�
   assert.equal(st.revealed, false);
 
   // 4) 连续两次轮换（F5）：第一次轮换的状态 GET 迟于第二次轮换返回时，旧 issueSeq 的预览不得清掉第二次刚签发的有效明文
+  st = beginSessionTokenRotation(st, { rotateId: 2, isOpen: true, currentUsername: 'bob' });
   st = applyIssuedSessionToken(
     st,
-    { token: 'dfeed_bob_live_2', tokenPreview: 'dfeed_...bob2', epoch: bobEpoch, username: 'bob' },
+    { token: 'dfeed_bob_live_2', tokenPreview: 'dfeed_...bob2', epoch: bobEpoch, rotateId: 2, username: 'bob' },
     { isOpen: true, currentUsername: 'bob' },
   );
   assert.equal(st.token, 'dfeed_bob_live_2');
   assert.notEqual(st.issueSeq, bobIssueSeq1);
+  // 接受编号 2 的新令牌后，再传入缺少 rotateId 的旧结果或旧 rotateId=1 的结果 -> 均不得覆盖编号 2 的有效令牌！
+  st = applyIssuedSessionToken(
+    st,
+    { token: 'dfeed_bob_no_id_old', tokenPreview: 'dfeed_...old0', epoch: bobEpoch, username: 'bob' },
+    { isOpen: true, currentUsername: 'bob' },
+  );
+  assert.equal(st.token, 'dfeed_bob_live_2');
   // 第一次轮换的状态 GET 迟到（带旧 reqIssueSeq = bobIssueSeq1 与旧预览 dfeed_...bob1）-> 必须忽略！
   st = reconcileSessionTokenWithServer(
     st,
@@ -495,8 +519,12 @@ test('SettingsModal 组件级提交序列（F1）：同一打开弹窗从 Alice 
       useState: React.useState,
       Modal: ({ open, children }) => (open ? (findChild(children, FeedTokenSection) ?? null) : null),
       markFeedbackSeen: () => {},
-      rotateFeedToken: async () => ({ token: '', token_preview: '' }),
-      runAction: async (fn) => fn(),
+      rotateFeedToken: async () => ({ token: 'dfeed_alice_secret', token_preview: 'dfeed_...alic' }),
+      runAction: async (fn, { onSuccess } = {}) => {
+        const res = await fn();
+        onSuccess?.(res);
+        return res;
+      },
       applyIssuedSessionToken,
       beginSessionTokenRotation,
       createEmptySessionTokenState,
@@ -527,14 +555,8 @@ test('SettingsModal 组件级提交序列（F1）：同一打开弹窗从 Alice 
       });
 
     await renderModal('alice', true);
-    await React.act(() => {
-      latestProps.onTokenIssued({
-        token: 'dfeed_alice_secret',
-        tokenPreview: 'dfeed_...alic',
-        epoch: latestProps.sessionToken.epoch,
-        issueSeq: latestProps.sessionToken.issueSeq + 1,
-        username: 'alice',
-      });
+    await React.act(async () => {
+      await latestProps.onRotateToken();
     });
     assert.equal(latestProps.sessionToken.token, 'dfeed_alice_secret');
 
@@ -924,6 +946,9 @@ test('桌面/编码 Agent 配置生成：.mcp.json 防入库泄密、Codex 纯 T
   assert.ok(codexBundle.primaryText.includes('bearer_token_env_var = "DORAMI_TOKEN"'));
   assert.equal(codexBundle.secondaryText, `export DORAMI_TOKEN='${liveTok}'`);
   assert.throws(() => sanitizeMcpUrl('https://evil.example/mcp\n[injected]'), /MCP 端点 URL 非法/);
+  assert.throws(() => buildMcpClientBundle('codex', ' https://reader.example/mcp', liveTok), /MCP 端点 URL 非法/);
+  assert.throws(() => buildMcpClientBundle('codex', 'https://reader.example/mcp\n', liveTok), /MCP 端点 URL 非法/);
+  assert.throws(() => buildMcpClientBundle('cli', 'https://reader.example/mcp\u0085x', liveTok), /MCP 端点 URL 非法/);
 
   // 5) Cursor / OpenCode / URL
   assert.equal(

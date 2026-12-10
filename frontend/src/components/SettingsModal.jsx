@@ -125,15 +125,6 @@ export default function SettingsModal({ open, initialSection, onClose, theme, on
     setSessionToken((prev) => resetSessionTokenState(prev, username));
   }, [open, username]);
 
-  const handleTokenIssued = useCallback((payload) => {
-    setSessionToken((prev) =>
-      applyIssuedSessionToken(prev, payload, {
-        isOpen: Boolean(openRef.current),
-        currentUsername: usernameRef.current,
-      }),
-    );
-  }, []);
-
   const handleRotateFeedToken = useCallback(() => {
     if (!openRef.current) return Promise.resolve();
     const cur = visibleSessionRef.current;
@@ -294,7 +285,6 @@ export default function SettingsModal({ open, initialSection, onClose, theme, on
                 username={username}
                 sessionToken={visibleSessionToken}
                 onRotateToken={handleRotateFeedToken}
-                onTokenIssued={handleTokenIssued}
                 onToggleReveal={handleToggleTokenReveal}
                 onServerTokenStatus={handleServerTokenStatus}
                 onOpenMcp={() => setActive('mcp')}
