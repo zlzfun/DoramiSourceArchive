@@ -5,6 +5,10 @@
 > `docs/frontend/conventions.md` / `docs/sources/curation_policy.md` 等活跃文档。
 > 按「故事」分组索引;文内常含 ☐/☑ 进度符,均为当时状态。
 
+## MCP Server 2.0 与 Agent 技能包智能升级(2026-12,issue #362,关联 #223)
+
+- [issue-362-mcp-skills-v2.md](./issue-362-mcp-skills-v2.md) — 对外 MCP Server 与可下载技能包面向桌面/编码 Agent(Claude Code / Claude Desktop / Cursor / Codex)的三批闭环升级:背景与旧版 5 工具断代诊断(§1)、拍板红线(100% 纯只读与零付费副作用、订阅域与早报/兴趣透镜双层权限边界、播客已发布原稿 ≤3×800 字片段粒度;§2)、混版本零同步流影响分析(§3)、三批落地(Wave 1 PR #363 基础修缮 + `bm25`/多词并集/短词补召回 + 双评分/摘要/标签投影 + `readOnlyHint` + 热点事件工具;Wave 2 PR #364 个人偏好/纯只读早报/跨公开源兴趣命中/公共精编/播客原稿片段/收藏夹/4 个 MCP Prompts/免 Cookie 公开技能包下载与 v2 模板;Wave 3 设置柜父组件会话代次校验的明文令牌自动填充、`Claude CLI` 与六档桌面/编码 Agent 配置、13 工具按范围分组 + 源码与运行时双重对账守卫与多客户端技能安装命令;§4),以及三批 Codex(`gpt-6.2-astra` `xhigh`)协商式交叉检视记录(§5)。
+
 ## 外网跨境与小带宽接入加速(2026-12,issue #358)
 
 - [issue-358-cross-border-acceleration.md](./issue-358-cross-border-acceleration.md) — 零新购服务器、零付费 CDN 约束下外网新加坡节点的大陆接入提速三波闭环:现网双路径分段实测与 1 Mbps 出口限速归因(§1)、双窗口混版本防线(同步媒体/音频 identity 保护 `Content-Length` + 衍生图 `/api/runtime` 能力协商防 1 年 `immutable` 缓存污染;§2)、Wave P0 `v3.70.6`(构建期 `.gz` 旁文件 + `gzip_static` + `/assets/` 长缓存 + 双跳 SSE/MCP 流式透传,4 路核心包 `7.945s → 1.216s`)、Wave P1 `v3.70.7`(`dorami-serif-v2.css` 跨字重交错 `-47.3%`、撤除 +5s 无条件 Markdown 预拉、早报与详情单飞去重、`SettingsModal` 与桌面/移动双壳按需分包,4 路核心包 `224.9 KB / 922.2ms`,较基线快 `8.62×`)、Wave P2(`variant=reader-v1` 独立 `derived/` 有界 WebP 衍生图与单线程后台队列 + 详情页 `run_in_threadpool` 单 `Session` 与非播客查询裁剪;§3),以及方案与逐波 Codex(`gpt-6.2-astra` `xhigh`)交叉检视记录(§4)。
