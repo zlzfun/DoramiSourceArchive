@@ -136,6 +136,6 @@
 - **F9(P2,多词组播客冷热原稿池按下标严格对齐)**:`_mcp_search_cold_podcast_publications_readonly` 固定返回与 `terms` 等长的一一对应列表(保留空词组占位 `[]`),消除多词组冷热轮询合并时的下标错位。
 - **F10(P2,短词检索与标签过滤单 JSON 参数化)**:将短词匹配、`tier` 分级及 `_tag_filter_condition` 全部收敛为 `json_each` 单 JSON 数组绑定参数 + 原生 `LIKE sw.value ESCAPE '\'`,兼具零逐行 UDF 开销与常数级绑定变量数,`SQLITE_LIMIT_VARIABLE_NUMBER=32` + 122 订阅源下带 `query="AI"` + `kind` + `tag_code` + `min_score` + `sort_by="score"` 全链路通过。
 
-### Wave 2 · R4(`codex exec` `gpt-6.2-astra` `xhigh`,复检 `a616d44f..e50401c1`,F6 / F9 / F10 关闭,收口 F7 路径内嵌书名号/引号边界)
+### Wave 2 · R4 / R5(`codex exec` `gpt-6.2-astra` `xhigh`,终审结论:**同意合入**)
 
-- **F7(P2,路径内嵌中文括号/引号的 feed URL 平衡定界扫描)**:将 `_sanitize_embedded_urls_in_label` 升级为配对定界平衡扫描器(跟踪 `「」`/`『』`/`（）`/`【】`/`《》`/`〈〉` 嵌套深度与外层 `()` 未闭合层数),并在 `_get_personal_brief_impl` 先按快照原始 URL 源名做精确替换,确保 `https://feed.example/feeds(v2)/「周报」/rss.xml?topic=design` 在两层 `selection_reason` 中均精确收敛为 `来自订阅源「feed.example」的更新`。
+- **F7(P2,路径内嵌中文括号/引号的 feed URL 平衡定界扫描)**:R4 确认 `F6`、`F9`、`F10`(单条 SQL 绑定参数峰值降至 14)全部关闭,并将 `_sanitize_embedded_urls_in_label` 升级为配对定界平衡扫描器(跟踪 `「」`/`『』`/`（）`/`【】`/`《》`/`〈〉` 嵌套深度与外层 `()` 未闭合层数),同时在 `_get_personal_brief_impl` 先按快照原始 URL 源名做精确替换;提交 `f70f2750` 后 R5 实测确认两层 `selection_reason` 逐字收敛为 `来自订阅源「feed.example」的更新`,同意合入。
