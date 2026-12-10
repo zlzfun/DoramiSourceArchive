@@ -525,9 +525,16 @@ def test_consumer_default_kinds_and_mcp_listing(tmp_path):
     sink = _bare(tmp_path)
     listed = mcp_server._list_sources_impl(sink)
     sink.engine.dispose()
-    metadata = fetcher_registry.get_all_metadata()
-    assert [item["source_id"] for item in listed] == [meta["id"] for meta in metadata]
-    assert [item["name"] for item in listed] == [meta["name"] for meta in metadata]
+    visible_presets = [meta for meta in fetcher_registry.get_all_metadata() if not meta["is_template"]]
+    preset_ids = [meta["id"] for meta in visible_presets]
+    listed_ids = [item["source_id"] for item in listed]
+    # issue #362 Wave 1: 预设源保持注册顺序且剔除 is_template 内部模板；其后纳入系统日报与非墓碑/非私有归档源。
+    assert listed_ids[:len(preset_ids)] == preset_ids
+    assert [item["name"] for item in listed[:len(preset_ids)]] == [meta["name"] for meta in visible_presets]
+    assert not (set(listed_ids) & set(source_catalog.template_ids()))
+    assert not (set(listed_ids) & set(source_catalog.tombstone_ids()))
+    assert not any(sid.startswith("user_rss_") for sid in listed_ids)
+    assert "dorami_daily_brief" in listed_ids
     assert all(item["last_fetch_status"] is None for item in listed)
 
 
@@ -671,7 +678,12 @@ def test_consumer_enumeration_order_with_a_fake_registry(monkeypatch, tmp_path):
     assert (probe["source_id"], probe["resource_id"]) == ("zz_x_first", "111")       # 注册顺序里的第一个
 
     order = [cls.source_id for cls in fakes]
-    assert [item["source_id"] for item in mcp_server._list_sources_impl(sink)] == order
+    non_template_order = [cls.source_id for cls in fakes if not cls.is_template]
+    assert [item["source_id"] for item in mcp_server._list_sources_impl(sink)] == [
+        *non_template_order,
+        "cfg_shadow",
+        "dorami_daily_brief",
+    ]
     assert selected_fetcher_ids(include_advanced=True) == order
     assert selected_fetcher_ids() == [sid for sid in order if sid not in {"kk_incubating", "bb_template"}]
     sink.engine.dispose()
