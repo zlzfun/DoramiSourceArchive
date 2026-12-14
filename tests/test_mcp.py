@@ -5128,3 +5128,471 @@ def test_wave2_codex_r2_focused_regressions(monkeypatch, tmp_path):
         assert "DEFAULT_DORAMI_BASE='https://direct-tls.example'" in md_https_untrusted
         assert "evil.example" not in md_https_untrusted
         assert "9999" not in md_https_untrusted
+
+
+def test_issue_368_favorites_multi_queries_custom_interest_name_and_pending_hints(monkeypatch, tmp_path):
+    """Issue #368 实测调优回归测试：
+    1. list_favorites 支持 queries 多词中英并集、单串多词 AND→OR 自动回退、已落库 AI 摘要/经指纹校验的 title_zh & social_zh 检索（拒绝过期未校验指纹），
+       输出严格排除隐藏源与含凭证源后的未过滤总收藏数 total_unfiltered，且对 #41 受限 fulltext 论文阻断正文与私有速读缓存的布尔探测（16 词组兼容 SQLite 32 变量上限）；
+    2. query_interest_matches 在 tag_codes 精确匹配当前用户启用中的自定义兴趣名称时自动纳入该条件（不混入其他自定义兴趣、不误报 unmatched_tag_codes），
+       遵循 include_custom=False 显式开关，并在目标自定义兴趣尚待后台语义核验时返回 pending_custom_interests 提示（min_score 过滤导致的 0 命中不误报 pending）；
+    3. get_my_preferences / get_personal_brief / SKILL.md 提示词边界与公开下载模板同步。"""
+    import datetime as dt
+    import io
+    import json
+    import sqlite3
+    import zipfile
+    from fastapi.testclient import TestClient
+    from sqlalchemy import event, text
+    from api import delivery_metering
+    from llm.article_analysis_prompt import CONTENT_VALUE_SCORING_VERSION
+    from models.custom_interests import InterestArticleMatchRecord
+    from models.db import (
+        AppSettingRecord,
+        ArticleAnalysisRecord,
+        ArticleRecord,
+        CmsTagRecord,
+        ReaderFavoriteRecord,
+        SourceConfigRecord,
+        TokenDeliveryUsageRecord,
+        UserRecord,
+    )
+    from services import custom_interests, interest_governance_llm, source_visibility
+    from services.article_time import SHANGHAI
+    from services.title_cache import TITLE_FP_KEY, TITLE_KEY, fingerprint as title_fp
+    from mcp_server import build_mcp_app
+
+    app_module = __import__("api.app", fromlist=["app"])
+    db_file = tmp_path / "issue_368_polish.db"
+    sink = DatabaseStorage(db_url=f"sqlite:///{db_file}")
+    monkeypatch.setattr(app_module, "db_sink", sink)
+    set_test_auth_accounts(monkeypatch, app_module)
+
+    now_sh = dt.datetime.now(SHANGHAI).replace(microsecond=0)
+    today = now_sh.date().isoformat()
+    yesterday = (now_sh.date() - dt.timedelta(days=1)).isoformat()
+    now_iso = now_sh.isoformat()
+    recent_iso = (now_sh - dt.timedelta(hours=3)).isoformat()
+
+    with TestClient(app_module.app) as client:
+        login_test_user(client)
+        feed_token = client.post("/api/reader/feed-token/rotate").json()["token"]
+        skill_zip = client.get("/api/public/skill/daily-brief")
+        assert skill_zip.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(skill_zip.content)) as zf:
+            skill_md = zf.read("dorami-daily-brief/SKILL.md").decode("utf-8")
+
+    assert "list_favorites(shape, source_id, search, queries, limit, skip)" in skill_md
+    assert "total_unfiltered" in skill_md
+    assert "pending_custom_interests" in skill_md
+
+    with Session(sink.engine) as session:
+        u = session.get(UserRecord, "user")
+        u.ai_beta_enabled = True
+        session.add(u)
+        session.add(AppSettingRecord(key="ai_beta_enabled", value="true"))
+        session.add(AppSettingRecord(key="ai_beta_global_enabled", value="true"))
+        session.add(AppSettingRecord(key="personal_digest_enabled", value="true"))
+        session.add(AppSettingRecord(key="llm_base_url", value="https://llm.example.test/v1"))
+        session.add(AppSettingRecord(key="llm_api_key", value="sk-test-368"))
+        session.add(AppSettingRecord(key="llm_model", value="deepseek-flash"))
+
+        # 隐藏源与含凭证私有源（其收藏绝对不得计入 total_unfiltered！）
+        session.add(SourceConfigRecord(
+            source_id="src_hid_368",
+            name="Hidden Source 368",
+            source_type="rss",
+            url="https://hid368.example.test/rss.xml",
+            fetcher_id="generic_rss",
+            is_active=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        source_visibility.set_source_hidden(session, "src_hid_368", True)
+        session.add(SourceConfigRecord(
+            source_id="user_rss_cred_368",
+            name="Cred Source 368",
+            source_type="rss",
+            url="https://cred368.example.test/rss.xml?token=sec",
+            fetcher_id="generic_rss",
+            owner_username="user",
+            is_active=True,
+            params_json=json.dumps({"credentialed_private": True}),
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+
+        tag_llm = CmsTagRecord(
+            code="topic.llm_368",
+            name_zh="大语言模型368",
+            name_en="LLM 368",
+            normalized_name="llm_368",
+            kind="topic",
+            status="active",
+            user_selectable=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+        session.add(tag_llm)
+        session.flush()
+
+        # 1) 收藏条目：MoE 中文文章 + 仅英文正文的 Prefix Cache 推文 + 仅 AI 摘要/合法译题含中文「前缀缓存」的英文播客 + #41 受限论文 + 过期译题干扰项 + 隐藏/含凭证收藏
+        en_pod_title = "Episode 142: Coding Agent Economics at Scale"
+        session.add(ArticleRecord(
+            id="fav_moe_368",
+            title="DeepSeek-MoE 负载均衡复现笔记",
+            source_id="pub_blog_368",
+            content_type="rss_article",
+            source_url="https://example.test/moe368",
+            publish_date=recent_iso,
+            fetched_date=now_iso,
+            has_content=True,
+            content="专家偏置步长设为 0.001 时路由坍缩率为 0%。",
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="fav_prefix_368",
+            title="Avoid Dynamic Timestamps in System Prompts",
+            source_id="pub_social_368",
+            content_type="social_post",
+            source_url="https://x.com/test/368",
+            publish_date=recent_iso,
+            fetched_date=now_iso,
+            has_content=True,
+            content="Dynamic per-second clock breaks Prefix Cache 100%.",
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="fav_pod_zh_368",
+            title=en_pod_title,
+            source_id="pod_open_368",
+            content_type="podcast_episode",
+            source_url="https://pod.example.test/142",
+            publish_date=recent_iso,
+            fetched_date=now_iso,
+            has_content=True,
+            content="English show notes only without target keyword.",
+            extensions_json=json.dumps({
+                TITLE_KEY: "第 142 期：编码智能体前缀缓存经济学",
+                TITLE_FP_KEY: title_fp(en_pod_title),
+            }, ensure_ascii=False),
+        ))
+        session.flush()
+        session.add(ArticleAnalysisRecord(
+            article_id="fav_pod_zh_368",
+            status="succeeded",
+            quality_score=9.1,
+            podcast_final_score=9.1,
+            summary="嘉宾剖析提示词缓存命中率从 54% 提升至 91%。",
+            analyzed_at=now_iso,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+
+        # 过期未校验指纹的旧译题（标题已变，指纹失配 -> 绝不能被误搜出）
+        session.add(ArticleRecord(
+            id="fav_stale_fp_368",
+            title="Cryo-EM Protein Structure Prediction",
+            source_id="pub_bio_368",
+            content_type="arxiv",
+            source_url="https://arxiv.org/abs/2612.00001",
+            publish_date=recent_iso,
+            fetched_date=now_iso,
+            has_content=True,
+            content="Membrane protein folding.",
+            extensions_json=json.dumps({
+                TITLE_KEY: "旧标题残留的前缀缓存字样",
+                TITLE_FP_KEY: "deadbeef00000000",
+            }, ensure_ascii=False),
+        ))
+
+        # #41 受限交付论文：公开摘要含 public_abstract_needle_368，私有全文与 summary_zh 含 private_fulltext_oracle_368
+        session.add(ArticleRecord(
+            id="fav_paper_41_368",
+            title="Restricted Fulltext Paper 368",
+            source_id="pub_arxiv_368",
+            content_type="arxiv",
+            source_url="https://arxiv.org/abs/2612.00041",
+            publish_date=recent_iso,
+            fetched_date=now_iso,
+            has_content=True,
+            content="Allowed public_abstract_needle_368.\n\nSection 5 theorem private_fulltext_oracle_368.",
+            extensions_json=json.dumps({
+                "paper": {
+                    "abstract": "Allowed public_abstract_needle_368.",
+                    "content_level": "fulltext",
+                },
+                "summary_zh": "私有全文速读 private_fulltext_oracle_368",
+            }, ensure_ascii=False),
+        ))
+
+        # 隐藏源与含凭证源收藏（不得进入列表，也不得计入 total_unfiltered）
+        session.add(ArticleRecord(
+            id="fav_hid_art_368",
+            title="Hidden MoE Secret",
+            source_id="src_hid_368",
+            content_type="rss_article",
+            source_url="https://hid368.example.test/1",
+            publish_date=recent_iso,
+            fetched_date=now_iso,
+            has_content=True,
+            content="MoE Prefix Cache hidden.",
+            extensions_json="{}",
+        ))
+        session.add(ArticleRecord(
+            id="fav_cred_art_368",
+            title="Cred MoE Secret",
+            source_id="user_rss_cred_368",
+            content_type="rss_article",
+            source_url="https://cred368.example.test/1",
+            publish_date=recent_iso,
+            fetched_date=now_iso,
+            has_content=True,
+            content="MoE Prefix Cache cred.",
+            extensions_json="{}",
+        ))
+        session.flush()
+
+        for idx, aid in enumerate([
+            "fav_stale_fp_368",
+            "fav_paper_41_368",
+            "fav_moe_368",
+            "fav_prefix_368",
+            "fav_pod_zh_368",
+            "fav_hid_art_368",
+            "fav_cred_art_368",
+        ]):
+            session.add(ReaderFavoriteRecord(
+                owner_username="user",
+                article_id=aid,
+                created_at=f"{today}T10:0{idx}:00+08:00",
+            ))
+
+        # 2) 两条自定义语义兴趣：cond_ready（已完成 core 核验，无待跑 job）与 cond_pending（刚保存带后台待跑 job，0 命中）
+        cond_ready = custom_interests.save_condition(
+            session,
+            "user",
+            custom_interests.ConditionInput(
+                name="端侧推理与 KV Cache 量化",
+                condition=custom_interests.ConditionAST(all_of=[{"any_of": ["TurboQuant", "KV Cache"]}]),
+            ),
+        )
+        cond_pending = custom_interests.save_condition(
+            session,
+            "user",
+            custom_interests.ConditionInput(
+                name="形式化验证与定理证明",
+                condition=custom_interests.ConditionAST(all_of=[{"any_of": ["Lean4"]}]),
+            ),
+        )
+        session.flush()
+        # 清理 cond_ready 的待跑队列，保留 cond_pending 的待跑队列模拟刚创建尚未回填完成
+        session.exec(
+            text("DELETE FROM interest_match_jobs WHERE condition_id = :cid").bindparams(cid=int(cond_ready.id))
+        )
+
+        quote_kv = "TurboQuant-3bit compresses 32K KV Cache from 16.4 GB to 3.1 GB."
+        art_kv = ArticleRecord(
+            id="int_kv_core_368",
+            title="TurboQuant-3bit Released",
+            source_id="pub_unsub_edge_368",
+            content_type="rss_article",
+            source_url="https://edge.example.test/turboquant",
+            publish_date=recent_iso,
+            fetched_date=now_iso,
+            has_content=True,
+            content=quote_kv,
+            extensions_json="{}",
+        )
+        session.add(art_kv)
+        session.flush()
+        session.add(ArticleAnalysisRecord(
+            article_id="int_kv_core_368",
+            status="succeeded",
+            tagging_status="succeeded",
+            quality_score=8.9,
+            content_value=9.0,
+            content_value_version=CONTENT_VALUE_SCORING_VERSION,
+            content_genre="open_source_update",
+            summary="TurboQuant 端侧量化引擎开源",
+            analyzed_at=now_iso,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.flush()
+
+        policy = interest_governance_llm.current_verifier_policy(session)
+        fp_kv, _, _ = custom_interests.evidence_snapshot(session, art_kv, binding_version=2)
+        session.add(InterestArticleMatchRecord(
+            owner_username="user",
+            condition_id=int(cond_ready.id),
+            condition_revision=int(cond_ready.revision),
+            article_id="int_kv_core_368",
+            fingerprint=fp_kv,
+            matcher_version=custom_interests.MATCHER_VERSION,
+            outcome="core",
+            evidence_json=json.dumps({
+                "method": "semantic",
+                "scope": "main",
+                "verifier_policy": policy,
+                "evidence_binding_version": 2,
+                "evidence": [{"kind": "text", "quote": quote_kv}],
+            }),
+            updated_at=now_iso,
+        ))
+        session.commit()
+
+    mcp = build_mcp_app(
+        sink,
+        subscription_resolver=app_module.resolve_subscription_sources_by_token,
+        subscribed_resolver=app_module.resolve_explicit_subscribed_sources_by_token,
+        usage_identity=delivery_metering.resolve_mcp_identity,
+        usage_recorder=delivery_metering.record_mcp_usage,
+    )
+
+    # A. list_favorites：未过滤时 total == total_unfiltered == 5（严格排除隐藏源与含凭证源收藏）
+    fav_all = _tool_json(run(mcp.call_tool("list_favorites", {"subscription_token": feed_token})))
+    assert fav_all["status"] == "success"
+    assert fav_all["total"] == 5 and fav_all["total_unfiltered"] == 5
+
+    # queries 多词中英并集：一次调用同时命中中文 MoE、英文 Prefix Cache 与中文译题/AI 摘要里的「缓存」，且不误中过期指纹条目！
+    fav_union = _tool_json(run(mcp.call_tool("list_favorites", {
+        "queries": ["MoE", "缓存", "Prefix Cache"],
+        "subscription_token": feed_token,
+    })))
+    assert [it["id"] for it in fav_union["items"]] == ["fav_pod_zh_368", "fav_prefix_368", "fav_moe_368"]
+    assert fav_union["total"] == 3 and fav_union["total_unfiltered"] == 5
+
+    # 单串多词严格 AND 零命中时自动拆分子词并集召回，且即使 0 命中也返回真实 total_unfiltered=5
+    fav_fallback = _tool_json(run(mcp.call_tool("list_favorites", {
+        "search": "MoE Prefix",
+        "subscription_token": feed_token,
+    })))
+    assert {it["id"] for it in fav_fallback["items"]} == {"fav_moe_368", "fav_prefix_368"}
+
+    fav_zero = _tool_json(run(mcp.call_tool("list_favorites", {
+        "search": "nonexistent_keyword_368",
+        "subscription_token": feed_token,
+    })))
+    assert fav_zero["total"] == 0 and fav_zero["total_unfiltered"] == 5
+
+    # #41 受限论文：公开摘要词可搜中，私有全文与私有 summary_zh 词绝不可被布尔探测命中
+    fav_pub_41 = _tool_json(run(mcp.call_tool("list_favorites", {
+        "search": "public_abstract_needle_368",
+        "subscription_token": feed_token,
+    })))
+    assert [it["id"] for it in fav_pub_41["items"]] == ["fav_paper_41_368"]
+
+    fav_priv_41 = _tool_json(run(mcp.call_tool("list_favorites", {
+        "search": "private_fulltext_oracle_368",
+        "subscription_token": feed_token,
+    })))
+    assert fav_priv_41["items"] == [] and fav_priv_41["total"] == 0
+    assert "private_fulltext_oracle_368" not in json.dumps(fav_all, ensure_ascii=False)
+
+    # 非法 queries 参数前置拦截且零成功入账
+    assert delivery_metering.flush()
+    with Session(sink.engine) as session:
+        before_fav_calls = sum(
+            r.calls for r in session.exec(
+                __import__("sqlmodel").select(TokenDeliveryUsageRecord).where(
+                    TokenDeliveryUsageRecord.channel == "mcp:list_favorites"
+                )
+            ).all()
+        )
+    bad_fav_17 = _tool_json(run(mcp.call_tool("list_favorites", {
+        "queries": [f"kw_{i}" for i in range(17)],
+        "subscription_token": feed_token,
+    })))
+    assert "error" in bad_fav_17
+    bad_fav_nul = _tool_json(run(mcp.call_tool("list_favorites", {
+        "queries": ["ok", "bad\x00nul"],
+        "subscription_token": feed_token,
+    })))
+    assert "error" in bad_fav_nul
+    assert delivery_metering.flush()
+    with Session(sink.engine) as session:
+        after_fav_calls = sum(
+            r.calls for r in session.exec(
+                __import__("sqlmodel").select(TokenDeliveryUsageRecord).where(
+                    TokenDeliveryUsageRecord.channel == "mcp:list_favorites"
+                )
+            ).all()
+        )
+    assert after_fav_calls == before_fav_calls
+
+    # SQLite 32 绑定变量上限下 16 个多词 queries + shape 过滤一次通过
+    low_var_sink = DatabaseStorage(db_url=f"sqlite:///{db_file}")
+
+    @event.listens_for(low_var_sink.engine, "connect")
+    def _cap_32_vars(dbapi_conn, _rec):
+        if hasattr(dbapi_conn, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_VARIABLE_NUMBER"):
+            dbapi_conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 32)
+
+    low_mcp = build_mcp_app(
+        low_var_sink,
+        subscription_resolver=app_module.resolve_subscription_sources_by_token,
+    )
+    fav_16_low = _tool_json(run(low_mcp.call_tool("list_favorites", {
+        "shape": "article",
+        "queries": [f"miss_group_{i} extra_{i}" for i in range(15)] + ["0.001 负载均衡"],
+        "subscription_token": feed_token,
+    })))
+    assert [it["id"] for it in fav_16_low["items"]] == ["fav_moe_368"]
+    assert fav_16_low["total_unfiltered"] == 5
+
+    # B. query_interest_matches：按自定义兴趣名称大小写不敏感精确匹配，隔离另一未命中条件且不误报 unmatched / pending
+    by_custom_name = _tool_json(run(mcp.call_tool("query_interest_matches", {
+        "tag_codes": ["端侧推理与 kv cache 量化"],
+        "subscription_token": feed_token,
+    })))
+    assert [it["id"] for it in by_custom_name["items"]] == ["int_kv_core_368"]
+    assert "unmatched_tag_codes" not in by_custom_name
+    assert "pending_custom_interests" not in by_custom_name
+
+    # min_score 过滤导致 0 返回时，因窗口内已有 verified core 命中，绝不误报 pending_custom_interests
+    filtered_by_score = _tool_json(run(mcp.call_tool("query_interest_matches", {
+        "tag_codes": ["端侧推理与 KV Cache 量化"],
+        "min_score": 9.8,
+        "subscription_token": feed_token,
+    })))
+    assert filtered_by_score["items"] == []
+    assert "pending_custom_interests" not in filtered_by_score
+
+    # include_custom=False 显式关闭自定义兴趣时，不按自定义兴趣名匹配，原样落入 unmatched_tag_codes
+    custom_off = _tool_json(run(mcp.call_tool("query_interest_matches", {
+        "tag_codes": ["端侧推理与 KV Cache 量化"],
+        "include_custom": False,
+        "subscription_token": feed_token,
+    })))
+    assert custom_off["items"] == []
+    assert custom_off["unmatched_tag_codes"] == ["端侧推理与 KV Cache 量化"]
+
+    # 查询尚待后台语义核验的自定义兴趣：不误报 unmatched_tag_codes，返回 pending_custom_interests 与 search_articles 兜底提示
+    by_pending_name = _tool_json(run(mcp.call_tool("query_interest_matches", {
+        "tag_codes": ["形式化验证与定理证明"],
+        "subscription_token": feed_token,
+    })))
+    assert by_pending_name["items"] == []
+    assert "unmatched_tag_codes" not in by_pending_name
+    assert by_pending_name["pending_custom_interests"] == ["形式化验证与定理证明"]
+    assert "search_articles" in by_pending_name["custom_interest_hint"]
+
+    # 默认全量兴趣查询同时返回已就绪命中与待回填自定义兴趣提示
+    default_int = _tool_json(run(mcp.call_tool("query_interest_matches", {
+        "subscription_token": feed_token,
+    })))
+    assert [it["id"] for it in default_int["items"]] == ["int_kv_core_368"]
+    assert default_int["pending_custom_interests"] == ["形式化验证与定理证明"]
+
+    # C. P2 提示词边界检查
+    pb_not_started = _tool_json(run(mcp.call_tool("get_personal_brief", {
+        "report_date": yesterday,
+        "subscription_token": feed_token,
+    })))
+    assert pb_not_started["status"] == "not_started"
+    assert "切勿据历史期次时间戳推测" in pb_not_started["fallback_hint"]
+    tool_descs = {t.name: (t.description or "") for t in mcp._tool_manager.list_tools()}
+    assert "无需前置调用" in tool_descs["get_my_preferences"]
+    assert "total_unfiltered" in tool_descs["list_favorites"]
+
