@@ -3,13 +3,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { withFreshAnalysis } from '../src/utils/analysisProjection.js';
 import {
   RANKING_SEGMENTS,
   beijingDayLabel,
   beijingStamp,
   beijingTime,
-  eventFollowups,
   eventKicker,
   eventMetaParts,
   eventMovement,
@@ -21,7 +19,6 @@ import {
   memberTime,
   membersByTime,
   normalizeRankingSegment,
-  parseDoramiEventHref,
   rankingDataKey,
   rankingEmptyText,
   representativeOf,
@@ -222,25 +219,10 @@ test('行可悬停:点击由 <li> 接住、内容不再整片关指针;播客分
   assert.ok(!/\.rk-side \{[^}]*pointer-events: none/.test(css), '.rk-side 不应再整片关指针(挡住 title)');
 });
 
-test('事件脉络与 #dorami-event 锚点:一跳/两跳回溯、自环过滤、后续进展列表', () => {
+test('事件详情统一时间线与单跳前序回溯:后续事件成员自动合入时间线、不再单设后续进展分区', () => {
   assert.deepEqual(eventStoryLinks(null), []);
   assert.deepEqual(eventStoryLinks({ event_id: 10, story: {} }), []);
-  // 一跳(origin == follows):合并为单条「前序事件」
-  assert.deepEqual(
-    eventStoryLinks({
-      event_id: 20,
-      story: {
-        origin_event_id: 10,
-        origin_title: 'OpenAI 发布 GPT-6.3 Astra',
-        origin_first_report_at: '2026-10-20T01:00:00Z',
-        follows_event_id: 10,
-        follows_title: 'OpenAI 发布 GPT-6.3 Astra',
-        follows_first_report_at: '2026-10-20T01:00:00Z',
-      },
-    }, NOW),
-    [{ kind: 'origin', label: '前序事件', event_id: 10, title: 'OpenAI 发布 GPT-6.3 Astra', date: '10月20日' }],
-  );
-  // 多跳(origin != follows):同时给出「起初事件」与「上一进展」,自环不入列
+  // 单跳与多跳均只保留单一「前序事件」直溯起初事件(origin 优先)
   assert.deepEqual(
     eventStoryLinks({
       event_id: 30,
@@ -253,50 +235,49 @@ test('事件脉络与 #dorami-event 锚点:一跳/两跳回溯、自环过滤、
         follows_first_report_at: '2026-10-20T01:00:00Z',
       },
     }, NOW),
-    [
-      { kind: 'origin', label: '起初事件', event_id: 10, title: '起初发布', date: '10月10日' },
-      { kind: 'follows', label: '上一进展', event_id: 20, title: '中期降价', date: '10月20日' },
-    ],
+    [{ kind: 'origin', label: '前序事件', event_id: 10, title: '起初发布', date: '10月10日' }],
   );
   assert.deepEqual(eventStoryLinks({ event_id: 10, story: { origin_event_id: 10, origin_title: '自身' } }, NOW), []);
 
-  assert.deepEqual(
-    eventFollowups({
-      event_id: 10,
-      followups: [
-        { event_id: 21, title: '后续一', first_report_at: '2026-10-22T01:00:00Z', first_seen_at: '2026-10-22T02:00:00Z' },
-        { event_id: 0, title: '无效' },
-        { event_id: 22, title: '', first_seen_at: '2026-10-23T01:00:00Z' },
-      ],
-    }, NOW),
-    [{ event_id: 21, title: '后续一', stamp: '10月22日 09:00' }],
-  );
+  const withFollowups = {
+    ...DETAIL,
+    followups: [
+      {
+        event_id: 590,
+        title: '后续深度实测',
+        first_seen_at: '2026-11-02T01:00:00Z',
+        first_report_at: '2026-11-02T01:00:00Z',
+        members: [
+          {
+            article_id: 'f1',
+            title: 'Followup Review',
+            source_id: 'simon',
+            source_name: 'Simon Willison',
+            publisher_key: 'simon',
+            published_at: '2026-11-02T01:00:00Z',
+            report_at: '2026-11-02T01:00:00Z',
+            is_representative: true,
+          },
+        ],
+      },
+    ],
+  };
+  const unified = membersByTime(withFollowups);
+  assert.equal(unified[0].article_id, 'f1');
+  assert.equal(unified[0].is_representative, false);
+  assert.equal(unified.filter((m) => m.is_representative).length, 1);
+  assert.deepEqual(eventMetaParts(withFollowups, NOW), ['4 家报道', '5 篇', '首报 10月29日 07:00']);
 
-  assert.equal(parseDoramiEventHref('#dorami-event-3049'), 3049);
-  assert.equal(parseDoramiEventHref(' #dorami-event-12 '), 12);
-  assert.equal(parseDoramiEventHref('#dorami-event-0'), null);
-  assert.equal(parseDoramiEventHref('https://example.com/#dorami-event-12'), null);
-  assert.equal(parseDoramiEventHref(''), null);
-
-  // R1-6 & R1-7:手机 Sheet 头部返回原处控件与早报往期/滚动上下文恢复护栏
+  // R1-6 & R1-7:手机 Sheet 头部返回早报控件、早报往期/滚动上下文恢复护栏、无「后续进展」独立分区
   const rankingsPage = read('../src/components/RankingsPage.jsx');
+  assert.ok(!rankingsPage.includes('后续进展'), '事件详情不应单独拆出后续进展分区');
   assert.match(rankingsPage, /className="rk-shead-row"[\s\S]*?\{originBackLabel\}/);
   assert.match(rankingsPage, /const \[fromOrigin, setFromOrigin\] = useState/);
 
   const mobileReader = read('../src/components/mobile/MobileReader.jsx');
   assert.match(mobileReader, /onReturnOrigin=\{eventOriginReturn \? returnFromEventOrigin : null\}/);
   assert.match(mobileReader, /setBriefRestore\(\{\s*date: b\.date \|\| null,/);
-  assert.match(mobileReader, /querySelector\('\.m-read-scroll'\)\?\.scrollTop/);
-  assert.match(mobileReader, /pendingReadScrollRef/);
 
   const personalBrief = read('../src/components/PersonalBriefPage.jsx');
   assert.match(personalBrief, /kind: 'brief',\s*date: selDate,\s*revision: edition\?\.revision \?\? null/);
-
-  // 详情回读合并保留 event_context,分析轮询不含该键时不冲掉已有脉络
-  const mergedDetail = withFreshAnalysis({ id: 'a1' }, { id: 'a1', event_context: { event_id: 3, member_count: 2 } });
-  assert.deepEqual(mergedDetail.event_context, { event_id: 3, member_count: 2 });
-  const afterPoll = withFreshAnalysis(mergedDetail, { id: 'a1', quality_score: 8.8 });
-  assert.deepEqual(afterPoll.event_context, { event_id: 3, member_count: 2 });
-  const clearedDetail = withFreshAnalysis(afterPoll, { id: 'a1', event_context: null });
-  assert.equal(clearedDetail.event_context, null);
 });

@@ -189,17 +189,15 @@ function MarkdownImage({ node, alt, loading, ...props }) {
   );
 }
 
-import { parseDoramiEventHref } from '../utils/rankings';
-
-// 行内引用注入（AI 问答 v3.32）与事件锚点回溯（公共日报 issue #366）：
-// `[n](#dorami-cite-n)` 渲染成可点引用 chip；`[标题](#dorami-event-id)` 渲染成站内事件跳转钮（无回调时退化纯文本）。
+// 行内引用注入（AI 问答 v3.32）：回答文本里的 [n] 标记在面板侧被预转换为
+// `[n](#dorami-cite-n)` 链接，这里把命中该形状的链接渲染成可点的引用 chip
+// （Context 注入回调，理由同图片：components 表是模块级常量）。普通正文里
+// 不会出现这种 href，未注入 citations 时命中也只降级为纯文本序号。
 const CitationContext = createContext(null);
-const EventLinkContext = createContext(null);
 const CITE_HREF_RE = /^#dorami-cite-(\d{1,2})$/;
 
 function MarkdownAnchor({ node, href, children, ...props }) {
   const citations = useContext(CitationContext);
-  const onOpenEvent = useContext(EventLinkContext);
   const match = CITE_HREF_RE.exec(href || '');
   if (match) {
     const num = Number(match[1]);
@@ -216,21 +214,6 @@ function MarkdownAnchor({ node, href, children, ...props }) {
       );
     }
     return <span>[{num}]</span>;
-  }
-  const eventId = parseDoramiEventHref(href);
-  if (eventId != null) {
-    if (typeof onOpenEvent === 'function') {
-      return (
-        <button
-          type="button"
-          className="reader-event-ref"
-          onClick={() => onOpenEvent({ event_id: eventId })}
-        >
-          {children}
-        </button>
-      );
-    }
-    return <span>{children}</span>;
   }
   return <a href={href} {...props} target="_blank" rel="noreferrer">{children}</a>;
 }
@@ -399,7 +382,7 @@ function ImageLightbox({ src, fullSrc, alt, onClose }) {
 // 传入方需保证引用稳定（useCallback），否则每次渲染都会打散图片组件的 state。
 // citations（可选，AI 问答）：{ titleFor(n) → 标题, onCite(n) } —— 激活行内引用 chip 渲染；
 // 同样要求引用稳定（useMemo/useCallback）。
-export default function ReaderMarkdown({ children, resolveImageSrc, citations, onOpenEvent = null, sourceUrl, eagerFirstImage = true }) {
+export default function ReaderMarkdown({ children, resolveImageSrc, citations, sourceUrl, eagerFirstImage = true }) {
   const markdownPlugins = useMemo(
     () => [...MARKDOWN_PLUGINS, [remarkArticleImages, { sourceUrl }]],
     [sourceUrl],
@@ -427,16 +410,14 @@ export default function ReaderMarkdown({ children, resolveImageSrc, citations, o
   return (
     <ImageSrcContext.Provider value={resolveImageSrc || readerMediaProxyUrl}>
       <CitationContext.Provider value={citations || null}>
-        <EventLinkContext.Provider value={onOpenEvent || null}>
-          <LightboxContext.Provider value={openLightbox}>
-            <ReactMarkdown remarkPlugins={markdownPlugins} rehypePlugins={rehypePlugins} components={MARKDOWN_COMPONENTS}>
-              {children || ''}
-            </ReactMarkdown>
-            {lightbox ? (
-              <ImageLightbox src={lightbox.src} fullSrc={lightbox.fullSrc} alt={lightbox.alt} onClose={closeLightbox} />
-            ) : null}
-          </LightboxContext.Provider>
-        </EventLinkContext.Provider>
+        <LightboxContext.Provider value={openLightbox}>
+          <ReactMarkdown remarkPlugins={markdownPlugins} rehypePlugins={rehypePlugins} components={MARKDOWN_COMPONENTS}>
+            {children || ''}
+          </ReactMarkdown>
+          {lightbox ? (
+            <ImageLightbox src={lightbox.src} fullSrc={lightbox.fullSrc} alt={lightbox.alt} onClose={closeLightbox} />
+          ) : null}
+        </LightboxContext.Provider>
       </CitationContext.Provider>
     </ImageSrcContext.Provider>
   );

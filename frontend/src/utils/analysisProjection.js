@@ -49,8 +49,5 @@ export function withFreshAnalysis(article, incoming) {
     if (key === 'interest_matches' && !Object.hasOwn(incoming, key)) delete next[key];
     else next[key] = incoming[key];
   }
-  if (Object.hasOwn(incoming, 'event_context')) {
-    next.event_context = incoming.event_context;
-  }
   return next;
 }

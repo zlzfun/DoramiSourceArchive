@@ -80,8 +80,8 @@ function TranslationFoot({ status, job, active, onResume, onRestart }) {
 }
 
 // 同一段文字不重复解析:进行中 SSE 无变化也每 2 秒推一次快照,长文 / 公式整篇重渲很贵
-const MarkdownBlock = memo(function MarkdownBlock({ text, sourceUrl, eagerFirstImage = true, onOpenEvent = null }) {
-  return <ReaderMarkdown sourceUrl={sourceUrl} eagerFirstImage={eagerFirstImage} onOpenEvent={onOpenEvent}>{text}</ReaderMarkdown>;
+const MarkdownBlock = memo(function MarkdownBlock({ text, sourceUrl, eagerFirstImage = true }) {
+  return <ReaderMarkdown sourceUrl={sourceUrl} eagerFirstImage={eagerFirstImage}>{text}</ReaderMarkdown>;
 });
 
 // 首块是与标题同名的标题块时整块不画——原文视图同样剥掉了它(stripDuplicateLeadingHeading)
@@ -142,7 +142,7 @@ class TranslationScrollAnchor extends Component {
  */
 export default function ArticleCopy({
   title, body, rawBody, loading, loadingFallback = null, emptyText, sourceUrl,
-  zhView = false, translation = null, translatedBody = '', onResume, onRestart, onOpenEvent = null,
+  zhView = false, translation = null, translatedBody = '', onResume, onRestart,
 }) {
   const copyRef = useRef(null);
   const metrics = useCopyMetrics(copyRef);
@@ -182,7 +182,7 @@ export default function ArticleCopy({
     content = loadingFallback;
     version = 'loading';
   } else if (!zhView) {
-    content = body ? <MarkdownBlock text={body} sourceUrl={sourceUrl} onOpenEvent={onOpenEvent} /> : emptyText;
+    content = body ? <MarkdownBlock text={body} sourceUrl={sourceUrl} /> : emptyText;
   } else if (preview) {
     const blocks = duplicatesTitle(preview.blocks[0], title) ? preview.blocks.slice(1) : preview.blocks;
     const firstPending = blocks.findIndex((block) => block.translation == null);
@@ -196,7 +196,7 @@ export default function ArticleCopy({
         return (
           <div key={block.id} className="reader-tr-block" data-tr-block={block.id}>
             <div key="zh" className={!seen || seen.has(block.id) ? 'reader-tr-block-body' : 'reader-tr-block-body is-fresh'}>
-              <MarkdownBlock text={block.translation} sourceUrl={sourceUrl} eagerFirstImage={index === firstImageIdx} onOpenEvent={onOpenEvent} />
+              <MarkdownBlock text={block.translation} sourceUrl={sourceUrl} eagerFirstImage={index === firstImageIdx} />
             </div>
           </div>
         );
@@ -212,7 +212,7 @@ export default function ArticleCopy({
     });
     version = `zh|blocks|${blocks.map((block) => (block.translation == null ? 0 : 1)).join('')}|${active ? 1 : 0}`;
   } else if (translatedBody) {
-    content = <MarkdownBlock text={translatedBody} sourceUrl={sourceUrl} onOpenEvent={onOpenEvent} />;
+    content = <MarkdownBlock text={translatedBody} sourceUrl={sourceUrl} />;
     version = 'zh|result';
   } else {
     // 首个预览到达前(刚点「译为中文」/ 回到这篇):按原文结构先画整篇骨架,150ms 内到达则不可见

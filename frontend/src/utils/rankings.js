@@ -155,9 +155,27 @@ const msOf = (member) => {
   return Number.isNaN(ts) ? -Infinity : ts;
 };
 
-// 成员按报道时间倒序(接口已排好;稳定排序兜底)
+// 成员按报道时间倒序(接口已排好;若存在 followups 后续事件成员,去重后统一并入同一时间线并取消后续项的「代表报道」签)
 export function membersByTime(detail) {
-  return (detail?.members || [])
+  const seen = new Set();
+  const combined = [];
+  for (const member of detail?.members || []) {
+    if (!member) continue;
+    const aid = member.article_id || '';
+    if (aid && seen.has(aid)) continue;
+    if (aid) seen.add(aid);
+    combined.push(member);
+  }
+  for (const followup of detail?.followups || []) {
+    for (const member of followup?.members || []) {
+      if (!member) continue;
+      const aid = member.article_id || '';
+      if (aid && seen.has(aid)) continue;
+      if (aid) seen.add(aid);
+      combined.push({ ...member, is_representative: false });
+    }
+  }
+  return combined
     .map((member, index) => ({ member, index }))
     .sort((a, b) => (msOf(b.member) - msOf(a.member)) || (a.index - b.index))
     .map(({ member }) => member);
@@ -221,17 +239,30 @@ export function eventRankNote(range, rank) {
   return `${normalizeEventRange(range) === 'recent' ? '近 2 天' : '本周'}第 ${n} 件`;
 }
 
-// 详情元信息「N 家报道 · M 篇 · 首报 10月31日 17:32」
+// 详情元信息「N 家报道 · M 篇 · 首报 10月31日 17:32」;统一时间线并入了后续事件成员时按整条时间线去重统计
 export function eventMetaParts(detail, now = Date.now()) {
   const parts = [];
-  if (Number(detail?.publisher_count) > 0) parts.push(`${detail.publisher_count} 家报道`);
-  if (Number(detail?.member_count) > 0) parts.push(`${detail.member_count} 篇`);
+  const hasFollowupMembers = Array.isArray(detail?.followups)
+    && detail.followups.some((f) => Array.isArray(f?.members) && f.members.length > 0);
+  if (hasFollowupMembers) {
+    const allMembers = membersByTime(detail);
+    const pubSet = new Set(
+      allMembers.map((m) => m?.publisher_key || m?.source_id || '').filter(Boolean),
+    );
+    const pubCount = Math.max(Number(detail?.publisher_count) || 0, pubSet.size);
+    const memCount = Math.max(Number(detail?.member_count) || 0, allMembers.length);
+    if (pubCount > 0) parts.push(`${pubCount} 家报道`);
+    if (memCount > 0) parts.push(`${memCount} 篇`);
+  } else {
+    if (Number(detail?.publisher_count) > 0) parts.push(`${detail.publisher_count} 家报道`);
+    if (Number(detail?.member_count) > 0) parts.push(`${detail.member_count} 篇`);
+  }
   const first = beijingStamp(firstReportAt(detail), now);
   if (first) parts.push(`首报 ${first}`);
   return parts;
 }
 
-// 事件脉络回溯(issue #366):单跳只出「前序事件」;多跳(origin !== follows)同时出「起初事件」与「上一进展」。
+// 事件回溯(issue #366):只保留单一「前序事件」直溯起初事件(origin 优先,回退 follows),不拆多枚中间节点签。
 export function eventStoryLinks(detail, now = Date.now()) {
   const story = detail?.story;
   if (!story || typeof story !== 'object') return [];
@@ -242,56 +273,23 @@ export function eventStoryLinks(detail, now = Date.now()) {
     const stamp = beijingStamp(iso, now);
     return stamp ? stamp.split(' ')[0] : '';
   };
-  const links = [];
   if (originId > 0 && originId !== selfId && story.origin_title) {
-    links.push({
+    return [{
       kind: 'origin',
-      label: followsId > 0 && followsId !== originId ? '起初事件' : '前序事件',
+      label: '前序事件',
       event_id: originId,
       title: String(story.origin_title),
       date: dateOnly(story.origin_first_report_at),
-    });
+    }];
   }
   if (followsId > 0 && followsId !== selfId && story.follows_title) {
-    if (!links.length) {
-      links.push({
-        kind: 'follows',
-        label: '前序事件',
-        event_id: followsId,
-        title: String(story.follows_title),
-        date: dateOnly(story.follows_first_report_at),
-      });
-    } else if (followsId !== originId) {
-      links.push({
-        kind: 'follows',
-        label: '上一进展',
-        event_id: followsId,
-        title: String(story.follows_title),
-        date: dateOnly(story.follows_first_report_at),
-      });
-    }
+    return [{
+      kind: 'follows',
+      label: '前序事件',
+      event_id: followsId,
+      title: String(story.follows_title),
+      date: dateOnly(story.follows_first_report_at),
+    }];
   }
-  return links;
-}
-
-// 后续进展列表(issue #366):按首报或首见格式化日期时刻,过滤空项。
-export function eventFollowups(detail, now = Date.now()) {
-  const rows = Array.isArray(detail?.followups) ? detail.followups : [];
-  const selfId = Number(detail?.event_id) || 0;
-  return rows
-    .filter((row) => row && Number(row.event_id) > 0 && Number(row.event_id) !== selfId && row.title)
-    .map((row) => ({
-      event_id: Number(row.event_id),
-      title: String(row.title),
-      stamp: beijingStamp(row.first_report_at || row.first_seen_at, now),
-    }));
-}
-
-const DORAMI_EVENT_HREF_RE = /^#dorami-event-(\d+)$/;
-
-export function parseDoramiEventHref(href) {
-  const match = DORAMI_EVENT_HREF_RE.exec(String(href || '').trim());
-  if (!match) return null;
-  const id = Number(match[1]);
-  return Number.isInteger(id) && id > 0 ? id : null;
+  return [];
 }

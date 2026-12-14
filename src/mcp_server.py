@@ -3177,30 +3177,6 @@ def _project_mcp_daily_brief(
     kept_item_dicts: list[dict[str, Any]] = []
     changed = len(raw_items) != len(ext.get("items") or [])
 
-    # issue #366 R1-1:出刊后前序事件来源若被隐藏,实时复核 origin_event 并在变化时重渲染 Markdown
-    brief_eids: set[int] = set()
-    brief_orphan_oids: set[int] = set()
-    for entry in raw_items:
-        raw_eid = entry.get("event_id")
-        if isinstance(raw_eid, int) and not isinstance(raw_eid, bool) and raw_eid > 0:
-            brief_eids.add(raw_eid)
-        elif isinstance(entry.get("origin_event"), dict):
-            raw_oid = entry["origin_event"].get("event_id")
-            if isinstance(raw_oid, int) and not isinstance(raw_oid, bool) and raw_oid > 0:
-                brief_orphan_oids.add(raw_oid)
-    if brief_eids or brief_orphan_oids:
-        from services import event_board as event_board_svc
-
-        live_brief_origins = event_board_svc.visible_origin_events(session, brief_eids) if brief_eids else {}
-        live_brief_summaries = (
-            event_board_svc.visible_event_summaries(session, brief_orphan_oids)
-            if brief_orphan_oids
-            else {}
-        )
-    else:
-        live_brief_origins = {}
-        live_brief_summaries = {}
-
     for idx, entry in enumerate(raw_items):
         aid = str(entry.get("id") or (raw_included[idx] if idx < len(raw_included) else ""))
         live_art = live_articles.get(aid) if aid else None
@@ -3210,32 +3186,6 @@ def _project_mcp_daily_brief(
             continue
 
         entry_copy = dict(entry)
-        raw_eid = entry_copy.get("event_id")
-        if isinstance(raw_eid, int) and not isinstance(raw_eid, bool) and raw_eid > 0:
-            verified_origin = live_brief_origins.get(raw_eid)
-            if entry_copy.get("origin_event") != verified_origin:
-                changed = True
-                if verified_origin is None:
-                    entry_copy.pop("origin_event", None)
-                else:
-                    entry_copy["origin_event"] = verified_origin
-        elif "origin_event" in entry_copy:
-            raw_oid = (
-                entry_copy["origin_event"].get("event_id")
-                if isinstance(entry_copy.get("origin_event"), dict)
-                else None
-            )
-            verified_origin = (
-                live_brief_summaries.get(raw_oid)
-                if isinstance(raw_oid, int) and not isinstance(raw_oid, bool) and raw_oid > 0
-                else None
-            )
-            if entry_copy.get("origin_event") != verified_origin:
-                changed = True
-                if verified_origin is None:
-                    entry_copy.pop("origin_event", None)
-                else:
-                    entry_copy["origin_event"] = verified_origin
         if aid and not entry_copy.get("id"):
             entry_copy["id"] = aid
         entry_copy["source_id"] = eff_sid

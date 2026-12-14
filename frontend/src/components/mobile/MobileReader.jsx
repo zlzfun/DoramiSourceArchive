@@ -455,24 +455,11 @@ export default function MobileReader({
     }
     contentScrollRef.current = { key: contentListKey, top: el.scrollTop, anchor };
   };
-  const pendingReadScrollRef = useRef(null);
-  const openEventDetail = (target, originCtx = 'article') => {
+  const openEventDetail = (target, originCtx = null) => {
     if (!target?.event_id) return;
-    const origin = typeof originCtx === 'string' ? { kind: originCtx } : (originCtx || { kind: 'article' });
-    const fromBrief = origin.kind === 'brief' || (mTab === 'brief' && !activeArticle);
-    const readScrollTop = !fromBrief
-      ? (shellRef.current?.querySelector('.m-read-scroll')?.scrollTop || 0)
-      : 0;
+    const origin = typeof originCtx === 'string' ? { kind: originCtx } : (originCtx || { kind: 'brief' });
     if (contentTab) saveContentPlace();
-    setEventOriginReturn({
-      kind: fromBrief ? 'brief' : 'article',
-      tab,
-      flow,
-      briefReturn,
-      article: activeArticle || null,
-      readScrollTop,
-      briefCtx: fromBrief ? origin : null,
-    });
+    setEventOriginReturn({ briefCtx: origin });
     supersedePendingOpen();
     setBriefReturn(null);
     setFlow(null);
@@ -484,7 +471,7 @@ export default function MobileReader({
     setRankingRestore({
       event: { event_id: Number(target.event_id), title: target.title || '' },
       range: 'week',
-      originBackLabel: fromBrief ? '返回早报' : '返回阅读',
+      originBackLabel: '返回早报',
     });
     setTab('rankings');
   };
@@ -492,58 +479,17 @@ export default function MobileReader({
     const origin = eventOriginReturn;
     setEventOriginReturn(null);
     setRankingRestore(null);
-    if (!origin) return;
-    if (origin.kind === 'brief') {
-      const b = origin.briefCtx;
-      if (b && (b.date || b.revision != null || b.scrollTop || b.itemId != null)) {
-        setBriefRestore({
-          date: b.date || null,
-          revision: b.revision ?? null,
-          scrollTop: b.scrollTop || 0,
-          itemId: b.itemId ?? null,
-        });
-      }
-      setTab('brief');
-      return;
+    const b = origin?.briefCtx;
+    if (b && (b.date || b.revision != null || b.scrollTop || b.itemId != null)) {
+      setBriefRestore({
+        date: b.date || null,
+        revision: b.revision ?? null,
+        scrollTop: b.scrollTop || 0,
+        itemId: b.itemId ?? null,
+      });
     }
-    if (origin.article?.id && origin.readScrollTop > 0) {
-      pendingReadScrollRef.current = { articleId: origin.article.id, top: origin.readScrollTop };
-    }
-    if (origin.flow) setFlow(origin.flow);
-    if (origin.briefReturn) setBriefReturn(origin.briefReturn);
-    if (origin.tab) setTab(origin.tab);
-    if (origin.article) selectArticle(origin.article);
+    setTab('brief');
   };
-  useLayoutEffect(() => {
-    const pending = pendingReadScrollRef.current;
-    if (!pending || !activeArticle?.id) return undefined;
-    if (activeArticle.id !== pending.articleId) {
-      pendingReadScrollRef.current = null;
-      return undefined;
-    }
-    if (rs.activeBodyLoading) return undefined;
-    const el = shellRef.current?.querySelector('.m-read-scroll');
-    if (!el) return undefined;
-    const apply = () => {
-      if (el.scrollHeight > el.clientHeight) {
-        el.scrollTop = pending.top;
-      }
-    };
-    apply();
-    const frame = requestAnimationFrame(apply);
-    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(apply) : null;
-    if (observer && el.firstElementChild) observer.observe(el.firstElementChild);
-    const settle = window.setTimeout(() => {
-      apply();
-      observer?.disconnect();
-      pendingReadScrollRef.current = null;
-    }, 320);
-    return () => {
-      cancelAnimationFrame(frame);
-      window.clearTimeout(settle);
-      observer?.disconnect();
-    };
-  }, [activeArticle?.id, rs.activeBodyLoading, rs.activeBody]);
   const lastTabRef = useRef(mTab);
   useLayoutEffect(() => {
     const entered = mTab === 'content' && lastTabRef.current !== 'content';
@@ -1040,7 +986,6 @@ export default function MobileReader({
       {readOpen && (
         <MobileArticlePage
           onOpenInterest={openMatchedInterest}
-          onOpenEvent={openEventDetail}
           rs={readRs}
           guestAccessEnabled={guestAccessEnabled}
           aiEnabled={aiEnabled}

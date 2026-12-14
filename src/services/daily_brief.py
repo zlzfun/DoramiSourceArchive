@@ -249,9 +249,6 @@ class ScoredItem:
     # (加法键),同日重跑时早间批的论文才能计入当日名额。
     content_kind: str = ""
     content_value: Optional[float] = None
-    # 事件层归属与起初事件回溯(issue #366,加法可选键):有前序故事线时渲染站内回溯锚点,并随同日合并 / MCP 往返保持。
-    event_id: Optional[int] = None
-    origin_event: Optional[Dict[str, Any]] = None
 
     def to_reduce_dict(self) -> Dict[str, Any]:
         return {
@@ -280,8 +277,6 @@ class ScoredItem:
             "merged_ids": list(self.merged_ids),
             "content_kind": self.content_kind,
             "content_value": self.content_value,
-            "event_id": self.event_id,
-            "origin_event": dict(self.origin_event) if isinstance(self.origin_event, dict) else None,
         }
 
 
@@ -1155,28 +1150,6 @@ def load_previously_reported_events(
     return {event_board.resolve_redirect(session, eid)[0] for eid in raw_event_ids}
 
 
-def enrich_items_with_event_origins(
-    session: Session,
-    items: Sequence[ScoredItem],
-    event_ids_by_article: Mapping[str, int],
-) -> None:
-    """为入选条目补齐 event_id 与读者可见的起初事件回溯信息(issue #366)。"""
-    if not items:
-        return
-    from services import event_board
-
-    for item in items:
-        resolved = event_ids_by_article.get(item.candidate.id)
-        if resolved is not None:
-            item.event_id = int(resolved)
-    origins = event_board.visible_origin_events(
-        session, [item.event_id for item in items if item.event_id is not None]
-    )
-    for item in items:
-        if item.event_id is not None and item.event_id in origins:
-            item.origin_event = dict(origins[item.event_id])
-
-
 def precluster_by_event(
     items: List[ScoredItem],
     event_ids_by_article: Optional[Mapping[str, int]],
@@ -1654,14 +1627,7 @@ def _entry_markdown(item: ScoredItem) -> str:
         netloc = urlparse(extra).netloc or "另见"
         source_line += f" · [{netloc}]({extra})"
     lines = [heading, source_line]
-    origin = data.get("origin_event") if isinstance(data.get("origin_event"), dict) else None
-    if origin and origin.get("event_id") and origin.get("title"):
-        origin_title = str(origin["title"]).strip().replace("[", "［").replace("]", "］")
-        origin_date = str(origin.get("first_report_at") or "")[:10]
-        origin_label = f"{origin_date} · {origin_title}" if origin_date else origin_title
-        note_suffix = f" {item.followup_note}" if item.followup_note else ""
-        lines.append(f"*（前序事件：[{origin_label}](#dorami-event-{int(origin['event_id'])})）{note_suffix}*")
-    elif item.followup_note:
+    if item.followup_note:
         lines.append(f"*（接前报）{item.followup_note}*")
     if data["summary"]:
         lines.append("核心总结：")
@@ -1776,23 +1742,6 @@ def _scored_item_from_stored(entry: Dict[str, Any], article_id: str) -> ScoredIt
         merged_ids=[str(i) for i in (entry.get("merged_ids") or []) if i],
         content_kind=str(entry.get("content_kind") or ""),
         content_value=_optional_value(entry.get("content_value")),
-        event_id=(
-            int(entry["event_id"])
-            if isinstance(entry.get("event_id"), int) and not isinstance(entry.get("event_id"), bool)
-            else None
-        ),
-        origin_event=(
-            {
-                "event_id": int(entry["origin_event"]["event_id"]),
-                "title": str(entry["origin_event"].get("title") or ""),
-                "first_report_at": entry["origin_event"].get("first_report_at"),
-            }
-            if isinstance(entry.get("origin_event"), dict)
-            and isinstance(entry["origin_event"].get("event_id"), int)
-            and not isinstance(entry["origin_event"].get("event_id"), bool)
-            and str(entry["origin_event"].get("title") or "").strip()
-            else None
-        ),
     )
 
 
@@ -2371,7 +2320,6 @@ async def _generate_daily_brief(
     # 补足稿计数在同日合并**之后**算:早间批补进的条目随 items 的 backfilled 标记回来
     backfilled_in_brief = sum(1 for it in selected if it.backfilled)
     with Session(engine) as session:
-        enrich_items_with_event_origins(session, selected, event_ids_by_article)
         recommendations = content_recommendations.select_recommendations(
             session, recommendation_pool, report_date=report_date,
             excluded_ids={

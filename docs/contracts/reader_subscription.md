@@ -316,7 +316,7 @@ Detail response:
 ```
 
 `event` carries every list item field plus `members`, `followups`
-(`[{event_id, title, first_seen_at, first_report_at}]`, later events in the same story line or directly following this one) and `merged_into`.
+(`[{event_id, title, first_seen_at, first_report_at, members}]`, later events in the same story line or directly following this one, where `members` lists each follow-up event's visible reports in the same member shape with `is_representative: false` for unified timeline rendering) and `merged_into`.
 `rank` refers to the `window_hours` board and is `null` for an event not currently on it — a
 single-publisher event can be fetched by id but never ranks. `previous_rank` is looked up
 separately in the same window's snapshot, so an event that ranked on that snapshot and has

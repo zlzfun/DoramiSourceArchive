@@ -2109,11 +2109,11 @@ def test_deleting_older_brief_with_same_watermark_does_not_rewind(tmp_path, monk
         assert db.read_cursor(session) == '2026-06-04'
 
 
-# ---------------- issue #366:事件层跨天去重与前序事件回溯 ----------------
+# ---------------- issue #366:事件层跨天去重(公共日报不输出前序事件锚点,交 #370 统一设计) ----------------
 
-def test_event_layer_cross_day_suppression_and_story_origin_link(tmp_path, monkeypatch):
+def test_event_layer_cross_day_suppression_keeps_followup_under_new_title(tmp_path, monkeypatch):
     """历史日报已报道事件的迟到媒体稿(含近线补位与无正文附录)在选优前机械抑制,官方一手确认保留并标跟进;
-    衍生新事件以新标题入选并在 Markdown 与 extensions.items 中携带 #dorami-event-<id> 前序事件链接,同日二跑往返不丢。"""
+    衍生跟进新事件以自身新标题正常入选,正文不附加前序事件锚点且 extensions.items 保持原契约形状。"""
     import datetime as dt
 
     from models.db import ArticleRecord, EventMemberRecord, EventRecord
@@ -2156,7 +2156,7 @@ def test_event_layer_cross_day_suppression_and_story_origin_link(tmp_path, monke
     # 今日候选:
     # 1) 归入 e_root 的迟到媒体高分稿、近线稿、无正文稿 → 均应被机械抑制
     # 2) 归入 e_root 的官方一手稿(rss_openai_news) → 保留并注「官方一手确认」
-    # 3) 衍生跟进新事件 e_follow → 以新标题入选并渲染 #dorami-event-<e_root_id>
+    # 3) 衍生跟进新事件 e_follow → 以新标题入选,不注 #dorami-event 锚点
     _seed(sink.engine, "media_rehash", "web_qbitai", today_iso, publish_date=today_iso)
     _seed_persisted_analysis(sink.engine, "media_rehash", score=8.8, genre="model_release")
     _seed(sink.engine, "near_rehash", "src_near", today_iso, publish_date=today_iso)
@@ -2199,25 +2199,11 @@ def test_event_layer_cross_day_suppression_and_story_origin_link(tmp_path, monke
     assert set(items_by_id) == {"deep_followup", "official_confirm"}
     assert {"media_rehash", "near_rehash", "bodyless_rehash"}.isdisjoint(set(ext["included_article_ids"]))
     assert items_by_id["official_confirm"]["followup_note"] == "官方一手确认"
-    assert items_by_id["deep_followup"]["event_id"] == e_follow_id
-    assert items_by_id["deep_followup"]["origin_event"]["event_id"] == e_root_id
-    assert f"(#dorami-event-{e_root_id})" in record.content
-    assert "前序事件：[" in record.content
+    assert "origin_event" not in items_by_id["deep_followup"]
+    assert "#dorami-event-" not in record.content
+    assert "前序事件：" not in record.content
 
     with Session(sink.engine) as session:
         last_run = db.get_json_setting(session, db.KEY_LAST_RUN)
     assert last_run["suppressed_reported_event"] == 3
-
-    # 同日二跑:存储快照往返保留 origin_event 与 #dorami-event-<id> 渲染
-    later_iso = (now - dt.timedelta(hours=1)).isoformat()
-    _seed(sink.engine, "afternoon_news", "src_pm", later_iso, publish_date=later_iso)
-    _seed_persisted_analysis(sink.engine, "afternoon_news", score=8.0, genre="industry_news")
-    r2 = asyncio.run(generate_daily_brief(storage=sink, llm_config=CONFIGURED, report_date=today_str))
-    assert r2["status"] == "success"
-    record2 = asyncio.run(sink.get(f"daily_brief_{today_str}"))
-    ext2 = json.loads(record2.extensions_json)
-    items2 = {entry["id"]: entry for entry in ext2["items"]}
-    assert set(items2) == {"deep_followup", "official_confirm", "afternoon_news"}
-    assert items2["deep_followup"]["origin_event"]["event_id"] == e_root_id
-    assert f"(#dorami-event-{e_root_id})" in record2.content
 

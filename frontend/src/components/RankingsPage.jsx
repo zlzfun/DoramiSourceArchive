@@ -6,7 +6,6 @@ import {
   RANKING_SEGMENTS,
   beijingStamp,
   beijingTime,
-  eventFollowups,
   eventKicker,
   eventRankNote,
   eventMetaParts,
@@ -268,7 +267,7 @@ function EventDetailHead({ detail, titleRef = null, rankOnly = false, onOpenRela
 // 三节同一种小节标题(左上,卡外);两张卡首行同一种写法:来源在左、时间在右;两张卡都整卡可点进站内原文。
 // 代表报道卡的命中钮铺满整卡(给焦点与读屏名,点击由卡接住,同 RankRow);卡底只留外链「官方原文 ↗」,压在命中钮之上、不冒泡
 // latestCard:「最新进展」卡。桌面两栏事件页不出(它与右栏时间线的第一条是同一篇,同屏出现两次),手机底部层照旧
-function EventDetailBody({ detail, sourceMap, preferChinese, onOpenArticle, onOpenRelatedEvent = null, timelineHead = true, latestCard = true }) {
+function EventDetailBody({ detail, sourceMap, preferChinese, onOpenArticle, timelineHead = true, latestCard = true }) {
   const timelineId = useId();
   if (detail.status === 'loading') {
     return <p className="rk-sec-state"><Loader2 className="animate-spin" aria-hidden="true" />详情加载中…</p>;
@@ -285,7 +284,6 @@ function EventDetailBody({ detail, sourceMap, preferChinese, onOpenArticle, onOp
   const days = timelineDays(members);
   const latest = latestUpdate(data);
   const latestTitle = latest ? displayTitle(latest, preferChinese, '') : '';
-  const followups = eventFollowups(data);
   const open = (articleId) => { if (articleId) onOpenArticle?.(articleId); };
   return (
     <>
@@ -355,7 +353,7 @@ function EventDetailBody({ detail, sourceMap, preferChinese, onOpenArticle, onOp
         <section className="rk-sec" aria-labelledby={timelineId}>
           {/* 桌面不显示这行标题(带时刻与竖线的列表就是时间线,篇数页头已有),但读屏仍按它定位分区 */}
           {timelineHead
-            ? <h3 id={timelineId} className="drawer-sec-title">时间线 · {Number(data.member_count) || members.length} 篇</h3>
+            ? <h3 id={timelineId} className="drawer-sec-title">时间线 · {members.length || Number(data.member_count)} 篇</h3>
             : <h3 id={timelineId} className="sr-only">时间线</h3>}
           <ol className="rk-tl">
             {days.map((day) => (
@@ -387,27 +385,6 @@ function EventDetailBody({ detail, sourceMap, preferChinese, onOpenArticle, onOp
                     );
                   })}
                 </ol>
-              </li>
-            ))}
-          </ol>
-        </section>
-      )}
-
-      {followups.length > 0 && onOpenRelatedEvent && (
-        <section className="rk-sec is-followups" aria-label="后续进展">
-          <h3 className="drawer-sec-title">后续进展 · {followups.length}</h3>
-          <ol className="rk-followups">
-            {followups.map((item) => (
-              <li key={item.event_id}>
-                <button
-                  type="button"
-                  className="rk-followup-btn"
-                  onClick={() => onOpenRelatedEvent({ event_id: item.event_id, title: item.title })}
-                >
-                  {item.stamp && <span className="rk-followup-time">{item.stamp}</span>}
-                  <span className="rk-followup-title" lang={latinLang(item.title)}>{item.title}</span>
-                  <span className="rk-story-arr" aria-hidden="true">›</span>
-                </button>
               </li>
             ))}
           </ol>
@@ -743,7 +720,6 @@ export default function RankingsPage({
       sourceMap={sourceMap}
       preferChinese={preferChinese}
       onOpenArticle={openFromEvent}
-      onOpenRelatedEvent={jumpRelatedEvent}
       timelineHead={mobile} latestCard={mobile}
     />
   ) : null;

@@ -712,49 +712,6 @@ def visible_origin_events(
     return result
 
 
-def article_event_context(
-    session: Session,
-    article_id: str,
-) -> dict[str, Any] | None:
-    """单篇文章详情的读者可见事件上下文(issue #366):多源事件或带上下游故事线时返回,孤立单篇返回 None。"""
-
-    if not (article_id or "").strip():
-        return None
-    member = session.exec(
-        select(EventMemberRecord).where(EventMemberRecord.article_id == str(article_id))
-    ).first()
-    if member is None:
-        return None
-    resolved_id, _ = resolve_redirect(session, int(member.event_id))
-    event = session.get(EventRecord, resolved_id)
-    if event is None or event.status not in ("open", "closed"):
-        return None
-    load = _load_member_views(session, [resolved_id], reader_scope=True)
-    view = _build_view(event, load.for_event(resolved_id), allow_llm_title=not load.incomplete(event))
-    if view is None:
-        return None
-    origin_event = visible_origin_events(session, [resolved_id]).get(resolved_id)
-    followups = _visible_views(session, session.exec(
-        select(EventRecord).where(
-            or_(EventRecord.follows_event_id == resolved_id, EventRecord.story_id == resolved_id),
-            EventRecord.id != resolved_id,
-            EventRecord.status.in_(("open", "closed")),
-        )
-    ).all())
-    followup_count = len(followups)
-    if view.member_count < 2 and origin_event is None and followup_count == 0:
-        return None
-    return {
-        "event_id": resolved_id,
-        "title": view.title,
-        "member_count": view.member_count,
-        "publisher_count": view.publisher_count,
-        "first_report_at": view.first_report.published_at or None,
-        "origin_event": origin_event,
-        "followup_count": followup_count,
-    }
-
-
 def _item_payload(
     view: _EventView,
     *,
@@ -917,19 +874,33 @@ def read_event(
         follows=follows,
     )
     payload["members"] = _members_payload(view)
-    followups = _visible_views(session, session.exec(
+    root_story_id = int(event.story_id) if event.story_id is not None else resolved_id
+    candidate_followups = session.exec(
         select(EventRecord).where(
-            or_(EventRecord.follows_event_id == resolved_id, EventRecord.story_id == resolved_id),
+            or_(
+                EventRecord.follows_event_id == resolved_id,
+                EventRecord.story_id.in_([resolved_id, root_story_id]),
+            ),
             EventRecord.id != resolved_id,
             EventRecord.status.in_(("open", "closed")),
         )
-    ).all())
+    ).all()
+    if resolved_id != root_story_id:
+        candidate_followups = [
+            row for row in candidate_followups
+            if resolved_id in _follows_chain(session, int(row.id or 0))
+        ]
+    followups = _visible_views(session, candidate_followups)
     payload["followups"] = [
         {
             "event_id": int(item.event.id or 0),
             "title": item.title,
             "first_seen_at": item.event.first_seen_at,
             "first_report_at": item.first_report.published_at or None,
+            "members": [
+                _member_payload(member, representative_id="")
+                for member in sorted(item.members, key=lambda m: (-m.report_ts, m.article.id))
+            ],
         }
         for item in sorted(
             followups.values(),
@@ -1317,7 +1288,7 @@ __all__ = [
     "ADMIN_STATUSES", "BOARD_LIMIT", "EMPTY_REASON_NO_EVENTS", "EventBoardError", "MAX_WINDOW_HOURS",
     "MIN_PUBLISHERS", "NEW_HOURS", "READER_WINDOW_HOURS", "RECENT_HOURS", "SNAPSHOT_CRON", "SNAPSHOT_JOB_ID",
     "SNAPSHOT_WINDOWS", "WINDOW_HOURS",
-    "article_event_context", "board_event_ids", "build_rank_snapshot", "detach_member", "list_events",
+    "board_event_ids", "build_rank_snapshot", "detach_member", "list_events",
     "merge_events", "read_board", "read_event", "reader_source_infos", "resolve_redirect", "shanghai_date",
     "visible_event_summaries", "visible_member_links", "visible_origin_events",
 ]

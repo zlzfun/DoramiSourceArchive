@@ -309,81 +309,38 @@ export default function ReaderTab({
     setRankingRestore(null); // 点入口是新开,不落回旧位
     setRankingsOpen(true);
   }, [closeDiscover, goView, leaveBriefTrail, setBriefOpen, setRankingRestore, setRankingsOpen, socialView, supersedePendingOpen]);
-  const pendingReadScrollRef = useRef(null);
-  const openEventDetail = useCallback((target, originCtx = 'article') => {
+  const openEventDetail = useCallback((target, originCtx = null) => {
     if (!target?.event_id) return;
     supersedePendingOpen();
     closeDiscover();
     if (socialView) goView('article');
-    const origin = typeof originCtx === 'string' ? { kind: originCtx } : (originCtx || { kind: 'article' });
-    const fromBrief = origin.kind === 'brief';
-    const readScrollTop = !fromBrief
-      ? (document.querySelector('.reader-pane')?.scrollTop || 0)
-      : 0;
-    setEventOriginReturn({
-      ...origin,
-      articleId: !fromBrief ? (activeArticle?.id || null) : null,
-      readScrollTop,
-    });
+    const origin = typeof originCtx === 'string' ? { kind: originCtx } : (originCtx || { kind: 'brief' });
+    setEventOriginReturn(origin);
     setBriefOpen(false);
     setRankingSegment('events');
     setRankingRange('week');
     setRankingRestore({
       event: { event_id: Number(target.event_id), title: target.title || '' },
       range: 'week',
-      originBackLabel: fromBrief ? '返回早报' : '返回阅读',
+      originBackLabel: '返回早报',
     });
     setRankingsOpen(true);
-  }, [activeArticle?.id, closeDiscover, goView, setBriefOpen, setRankingRange, setRankingRestore, setRankingSegment, setRankingsOpen, socialView, supersedePendingOpen]);
+  }, [closeDiscover, goView, setBriefOpen, setRankingRange, setRankingRestore, setRankingSegment, setRankingsOpen, socialView, supersedePendingOpen]);
   const returnFromEventOrigin = useCallback(() => {
     const origin = eventOriginReturn;
     setEventOriginReturn(null);
     setRankingRestore(null);
     setRankingsOpen(false);
-    if (origin?.kind === 'brief') {
-      if (origin.date || origin.revision != null || origin.scrollTop || origin.itemId != null) {
-        setBriefRestore({
-          date: origin.date || null,
-          revision: origin.revision ?? null,
-          scrollTop: origin.scrollTop || 0,
-          itemId: origin.itemId ?? null,
-        });
-      }
-      setBriefOpen(true);
-    } else if (origin?.articleId && origin.readScrollTop > 0) {
-      pendingReadScrollRef.current = { articleId: origin.articleId, top: origin.readScrollTop };
+    if (origin && (origin.date || origin.revision != null || origin.scrollTop || origin.itemId != null)) {
+      setBriefRestore({
+        date: origin.date || null,
+        revision: origin.revision ?? null,
+        scrollTop: origin.scrollTop || 0,
+        itemId: origin.itemId ?? null,
+      });
     }
+    setBriefOpen(true);
   }, [eventOriginReturn, setBriefOpen, setBriefRestore, setRankingRestore, setRankingsOpen]);
-  useLayoutEffect(() => {
-    const pending = pendingReadScrollRef.current;
-    if (!pending || rankingsOpen || briefOpen || !activeArticle?.id) return undefined;
-    if (activeArticle.id !== pending.articleId) {
-      pendingReadScrollRef.current = null;
-      return undefined;
-    }
-    if (activeBodyLoading) return undefined;
-    const el = document.querySelector('.reader-pane');
-    if (!el) return undefined;
-    const apply = () => {
-      if (el.scrollHeight > el.clientHeight) {
-        el.scrollTop = pending.top;
-      }
-    };
-    apply();
-    const frame = requestAnimationFrame(apply);
-    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(apply) : null;
-    if (observer && el.firstElementChild) observer.observe(el.firstElementChild);
-    const settle = window.setTimeout(() => {
-      apply();
-      observer?.disconnect();
-      pendingReadScrollRef.current = null;
-    }, 320);
-    return () => {
-      cancelAnimationFrame(frame);
-      window.clearTimeout(settle);
-      observer?.disconnect();
-    };
-  }, [rankingsOpen, briefOpen, activeArticle?.id, activeBodyLoading, activeBody]);
   const openMatchedInterest = (ref, article = null) => {
     if (!rs.goInterest(ref, article)) return;
     setBriefOpen(false); setRankingsOpen(false); leaveBriefTrail(); closeDiscover();
@@ -436,42 +393,8 @@ export default function ReaderTab({
   // 标签(AI 打的,归到 AI 那一边):窄窗在速读卡脚,宽窗在页边(issue #279 第三批;此前在标题区尾行)
   const paneTags = activeArticle ? displayAnalysisTags(activeArticle) : [];
   const hasCurrentInterests = !rs.isGuest && normalizeInterestMatches(activeArticle, { basis: 'current' }).length > 0;
-  const activeEventContext = activeArticle?.event_context || null;
-  const hasEventOrigin = Boolean(activeEventContext?.origin_event?.event_id && activeEventContext?.origin_event?.title);
-  const hasEventCluster = Boolean(
-    activeEventContext?.event_id && (Number(activeEventContext.member_count) >= 2 || Number(activeEventContext.followup_count) > 0),
-  );
-  const hasEventContext = hasEventOrigin || hasEventCluster;
-  const paneTagsEl = paneTags.length > 0 || hasCurrentInterests || hasEventContext ? (
+  const paneTagsEl = paneTags.length > 0 || hasCurrentInterests ? (
     <>
-      {hasEventContext && (
-        <section className="reader-side-blk" aria-label="事件脉络">
-          <div className="reader-side-k">事件脉络</div>
-          <div className="reader-event-links">
-            {hasEventOrigin && (
-              <button
-                type="button"
-                className="reader-event-chip"
-                onClick={() => openEventDetail(activeEventContext.origin_event, 'article')}
-              >
-                <span>前序 · {activeEventContext.origin_event.title}</span>
-              </button>
-            )}
-            {hasEventCluster && (
-              <button
-                type="button"
-                className="reader-event-chip"
-                onClick={() => openEventDetail({ event_id: activeEventContext.event_id, title: activeEventContext.title }, 'article')}
-              >
-                <span>
-                  本事件 · {activeEventContext.member_count} 篇报道
-                  {Number(activeEventContext.followup_count) > 0 ? ` · ${activeEventContext.followup_count} 项后续` : ''}
-                </span>
-              </button>
-            )}
-          </div>
-        </section>
-      )}
       {paneTags.length > 0 && <section className="reader-side-blk" aria-label="文章标签">
         <div className="reader-side-k">文章标签</div>
         <div className="reader-pane-tags">
@@ -633,7 +556,6 @@ export default function ReaderTab({
       translatedBody={displayTranslatedBody}
       onResume={resumeTranslation}
       onRestart={restartTranslation}
-      onOpenEvent={(target) => openEventDetail(target, 'article')}
     />
   ) : null;
 
