@@ -1014,6 +1014,8 @@ def _extract_json(raw: str) -> dict[str, Any]:
 
 
 def _coerce_confidence(value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
     try:
         number = float(value)
     except (TypeError, ValueError):
@@ -1095,7 +1097,7 @@ def parse_event_assign_response(raw: str, *, titles: Sequence[str],
                     fid = int(follows_text[1:])
                     if fid not in own:
                         parsed.illegal_target += 1
-                    elif confidence is not None and confidence < FOLLOW_MIN_CONFIDENCE:
+                    elif confidence is None or confidence < FOLLOW_MIN_CONFIDENCE:
                         parsed.low_confidence += 1
                     else:
                         assignment.follows_event_id = fid
@@ -1349,6 +1351,7 @@ def _validate_decisions(session: Session, decisions: Sequence[AssignmentDecision
             continue
         adjusted = AssignmentDecision(**vars(decision))
         shape = _shape_of(article, now)
+        reusing_batch_group = False
         if adjusted.event_id is None and adjusted.new_key and key_events and adjusted.new_key in key_events:
             cached = int(key_events[adjusted.new_key])
             blocked = _blocked_ids(session.get(EventAssignmentLedgerRecord, article.id))
@@ -1361,6 +1364,7 @@ def _validate_decisions(session: Session, decisions: Sequence[AssignmentDecision
                 if int(event.id) != cached:
                     counts["retargeted"] += 1
                 adjusted.event_id, adjusted.new_key = int(event.id), None   # 转成「并入已有事件」,下面按事件成员复核
+                reusing_batch_group = True
         if adjusted.event_id is not None:
             blocked = _blocked_ids(session.get(EventAssignmentLedgerRecord, article.id))
             event, reason = _resolve_target_event(session, adjusted.event_id, blocked=blocked)
@@ -1368,6 +1372,7 @@ def _validate_decisions(session: Session, decisions: Sequence[AssignmentDecision
                 counts["invalid_target"] += 1
                 logger.info("事件目标 %s 不可用(%s),文章 %s 改为单例", adjusted.event_id, reason, article.id)
                 adjusted.event_id, adjusted.assigned_by, adjusted.confidence = None, ASSIGNED_BY_SINGLETON, None
+                reusing_batch_group = False
             else:
                 if int(event.id) != int(adjusted.event_id):
                     counts["retargeted"] += 1
@@ -1376,6 +1381,7 @@ def _validate_decisions(session: Session, decisions: Sequence[AssignmentDecision
                 if _serial_conflict(shape, shapes):
                     counts["serial_split"] += 1
                     adjusted.event_id, adjusted.assigned_by, adjusted.confidence = None, ASSIGNED_BY_SINGLETON, None
+                    reusing_batch_group = False
                 else:
                     shapes.append(shape)
         if adjusted.event_id is None and adjusted.new_key:
@@ -1385,12 +1391,12 @@ def _validate_decisions(session: Session, decisions: Sequence[AssignmentDecision
                 adjusted.new_key, adjusted.assigned_by, adjusted.confidence = None, ASSIGNED_BY_SINGLETON, None
             else:
                 shapes.append(shape)
-        if adjusted.event_id is not None:
+        if adjusted.event_id is not None and not reusing_batch_group:
             adjusted.follows_event_id = None
         elif adjusted.follows_event_id is not None:
             blocked = _blocked_ids(session.get(EventAssignmentLedgerRecord, article.id))
             follows_target, reason = _resolve_target_event(session, adjusted.follows_event_id, blocked=blocked)
-            if follows_target is None:
+            if follows_target is None or (adjusted.event_id is not None and int(follows_target.id) == int(adjusted.event_id)):
                 counts["invalid_target"] += 1
                 logger.info("前序事件目标 %s 不可用(%s),文章 %s 仅建独立事件", adjusted.follows_event_id, reason, article.id)
                 adjusted.follows_event_id = None
@@ -1514,6 +1520,17 @@ def _apply_batch(session: Session, decisions: Sequence[AssignmentDecision], *, n
                             reused.follows_event_id = follows_id
                             reused.story_id = story_id
                             session.add(reused)
+            elif decision.follows_event_id is not None and event_id in set(key_events.values()):
+                # issue #366 R1-8:逐篇隔离重放时同组后续成员被转为已有 event_id,若本批新建组事件首篇因 blocked 未带上 follows,允许同组后续合法成员补链
+                reused = session.get(EventRecord, event_id)
+                if reused is not None and reused.follows_event_id is None:
+                    follows_id, story_id = _resolve_story_chain(
+                        session, decision.follows_event_id, exclude_id=event_id
+                    )
+                    if follows_id is not None:
+                        reused.follows_event_id = follows_id
+                        reused.story_id = story_id
+                        session.add(reused)
             session.add(EventMemberRecord(
                 event_id=event_id,
                 article_id=article.id,

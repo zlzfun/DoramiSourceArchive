@@ -276,4 +276,16 @@ test('事件脉络与 #dorami-event 锚点:一跳/两跳回溯、自环过滤、
   assert.equal(parseDoramiEventHref('#dorami-event-0'), null);
   assert.equal(parseDoramiEventHref('https://example.com/#dorami-event-12'), null);
   assert.equal(parseDoramiEventHref(''), null);
+
+  // R1-6 & R1-7:手机 Sheet 头部返回原处控件与早报往期/滚动上下文恢复护栏
+  const rankingsPage = read('../src/components/RankingsPage.jsx');
+  assert.match(rankingsPage, /className="rk-shead-row"[\s\S]*?\{originBackLabel\}/);
+  assert.match(rankingsPage, /const \[fromOrigin, setFromOrigin\] = useState/);
+
+  const mobileReader = read('../src/components/mobile/MobileReader.jsx');
+  assert.match(mobileReader, /onReturnOrigin=\{eventOriginReturn \? returnFromEventOrigin : null\}/);
+  assert.match(mobileReader, /setBriefRestore\(\{\s*date: b\.date \|\| null,/);
+
+  const personalBrief = read('../src/components/PersonalBriefPage.jsx');
+  assert.match(personalBrief, /kind: 'brief',\s*date: selDate,\s*revision: edition\?\.revision \?\? null/);
 });

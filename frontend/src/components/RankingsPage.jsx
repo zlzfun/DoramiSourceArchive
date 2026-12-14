@@ -467,6 +467,7 @@ export default function RankingsPage({
     seq: 1, id: restore.event.event_id, range: normalizeEventRange(restore.range), item: restore.event, status: 'loading', data: null, error: '',
   } : null));
   const [eventTrail, setEventTrail] = useState([]);
+  const [fromOrigin, setFromOrigin] = useState(() => Boolean(restore?.originBackLabel));
   const seqRef = useRef(restore?.event ? 1 : 0);
   const seenRestoreRef = useRef(restore);
   useEffect(() => {
@@ -475,6 +476,7 @@ export default function RankingsPage({
     if (!restore?.event?.event_id) return;
     seqRef.current += 1;
     setEventTrail([]);
+    setFromOrigin(Boolean(restore.originBackLabel));
     setDetail({
       seq: seqRef.current,
       id: restore.event.event_id,
@@ -507,6 +509,7 @@ export default function RankingsPage({
       listScrollRef.current = main?.scrollTop || 0;
       returnRowRef.current = item.event_id;
       setEventTrail([]);
+      setFromOrigin(false);
       setDetail({ seq: seqRef.current, id: item.event_id, range: rng, item, status: 'loading', data: null, error: '' });
       setDetailOpen(true);
     };
@@ -584,6 +587,7 @@ export default function RankingsPage({
   }, [mobile]);
   const closeEvent = useCallback(() => {
     setEventTrail([]);
+    setFromOrigin(false);
     const main = mainRef.current;
     const page = mobile ? null : main?.querySelector('.rk-event');
     const apply = () => setDetailOpen(false);
@@ -744,7 +748,7 @@ export default function RankingsPage({
     />
   ) : null;
   const detailTitle = (detail?.data || detail?.item)?.title || '';
-  const originBackLabel = restore?.originBackLabel || '';
+  const originBackLabel = fromOrigin ? (restore?.originBackLabel || '') : '';
 
   return (
     <main ref={mainRef} className={`rankings-page rk-page ${mobile ? 'is-mobile' : ''}`.trim()} aria-label="榜单">
@@ -809,11 +813,15 @@ export default function RankingsPage({
           className="rk-sheet"
           head={(
             <div className="rk-shead-row">
-              {eventTrail.length > 0 && (
+              {eventTrail.length > 0 ? (
                 <button type="button" className="rk-back rk-sheet-back" onClick={popEventTrail}>
                   <ChevronLeft aria-hidden="true" />上一事件
                 </button>
-              )}
+              ) : (originBackLabel && onReturnOrigin) ? (
+                <button type="button" className="rk-back rk-sheet-back" onClick={onReturnOrigin}>
+                  <ChevronLeft aria-hidden="true" />{originBackLabel}
+                </button>
+              ) : null}
               <EventDetailHead detail={detail} onOpenRelatedEvent={jumpRelatedEvent} />
             </div>
           )}

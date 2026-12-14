@@ -152,6 +152,9 @@ def serialize_edition(
             session, a, assets=assets, binding_version=version)
             for a in readable_articles for version in (1, 2)}
         projection_context = reader_interest_service.frozen_context(session, edition.owner_username)
+        parsed_rows = []
+        snap_event_ids: set[int] = set()
+        orphan_origin_ids: set[int] = set()
         for row in rows:
             source_id = articles.get(row.article_id)
             if source_id is None or source_id not in allowed:
@@ -160,12 +163,50 @@ def serialize_edition(
             snapshot = item.get("snapshot") or {}
             if snapshot.get("source_id") and snapshot["source_id"] != source_id:
                 continue
+            raw_eid = snapshot.get("event_id")
+            if isinstance(raw_eid, int) and not isinstance(raw_eid, bool) and raw_eid > 0:
+                snap_event_ids.add(raw_eid)
+            elif isinstance(snapshot.get("origin_event"), dict):
+                raw_oid = snapshot["origin_event"].get("event_id")
+                if isinstance(raw_oid, int) and not isinstance(raw_oid, bool) and raw_oid > 0:
+                    orphan_origin_ids.add(raw_oid)
+            parsed_rows.append((row, item, snapshot))
+
+        if snap_event_ids or orphan_origin_ids:
+            from services import event_board as event_board_service
+
+            live_origins = event_board_service.visible_origin_events(session, snap_event_ids) if snap_event_ids else {}
+            live_summaries = (
+                event_board_service.visible_event_summaries(session, orphan_origin_ids)
+                if orphan_origin_ids
+                else {}
+            )
+        else:
+            live_origins = {}
+            live_summaries = {}
+
+        for row, item, snapshot in parsed_rows:
             related = snapshot.get("related_sources", [])
             if related:
                 related_allowed = custom_interest_service.readable_source_ids(session, edition.owner_username,
                     [link.get("source_id") for link in related if isinstance(link, dict)])
                 snapshot["related_sources"] = [link for link in related if isinstance(link, dict)
                     and link.get("source_id") in related_allowed]
+            # issue #366 R1-1:出刊后根事件来源可能被隐藏,输出层按当前可见成员实时重算 origin_event(不改写库快照)
+            raw_eid = snapshot.get("event_id")
+            if isinstance(raw_eid, int) and not isinstance(raw_eid, bool) and raw_eid > 0:
+                snapshot["origin_event"] = live_origins.get(raw_eid)
+            elif "origin_event" in snapshot and snapshot["origin_event"] is not None:
+                raw_oid = (
+                    snapshot["origin_event"].get("event_id")
+                    if isinstance(snapshot["origin_event"], dict)
+                    else None
+                )
+                snapshot["origin_event"] = (
+                    live_summaries.get(raw_oid)
+                    if isinstance(raw_oid, int) and not isinstance(raw_oid, bool) and raw_oid > 0
+                    else None
+                )
             features = _parse_json(row.ranking_features_json, {})
             item["matched_interest_refs"] = features.get("custom_interest_refs", [])
             article = article_rows[row.article_id]

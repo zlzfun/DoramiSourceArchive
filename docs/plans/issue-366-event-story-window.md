@@ -107,20 +107,33 @@
 ## 5. 部署顺序与混版本(`docs/dev/workflow.md` §0)
 
 1. **改了哪条流 / 表 / 字段**:
-   - 数据库**无新增表、无新增列、无 Alembic 迁移**:仅开始写入 `events` 表既有的 `story_id`、`follows_event_id`,并允许向 `closed` 事件追加 `event_members`。
+   - 数据库**无新增表、无新增列、无 Alembic 迁移**:仅开始写入 `events` 表既有的 `story_id`、`follows_event_id`,并允许向 `closed` 事件追加 `event_members`;跨页 `story_id` / `follows_event_id` 待补关系存入节点本地 KV `AppSettingRecord`(`archive_sync_v2:pending_event_links:<authority_id>`,本机表不导出)。
    - `archive_sync_v2` 的 `events` 流早已包含 `story_id`、`follows_event_id`、`status`、`member_count` 与全量 `EventMemberRecord`,**同步线协议零改动**,无需递增 `ANALYSIS_PAYLOAD_GENERATION`。
    - 公共日报 `extensions.items` 仅追加可选键 `event_id`、`origin_event`;对外 `/api/reader/events` 与 `/api/public/feed/events` 的 `story` 对象仅做纯加法扩展。
 2. **新外网(authority)+ 旧内网(replica)**:
    - 旧内网 `archive_sync_v2` 已支持导入 `events.story_id`、`events.follows_event_id` 及 `closed` 事件的新增成员,同步零报错、不卡 checkpoint。
-   - 旧内网的 `/api/reader/events` 已渲染 `story.follows_event_id` / `follows_title` 与 `read_event.followups`;旧内网神灯流水线按已知键读取 `extensions.items`,忽略未知加法键 `event_id` / `origin_event`;旧内网前端渲染外网同步来的公共日报 Markdown 时,`#dorami-event-<id>` 是页内 hash 链接,点击不会跳出页面或报错,内网升级后即刻激活站内事件跳转。
+   - **跨页乱序边界(Codex R1-2)**:当窗口 2 迟到复述追加进旧根事件时,旧根事件的 `revision` 可能大于早先已建好的衍生后续事件。若旧内网做首次全量 bootstrap 或积压多页同步(一页 200 行),衍生事件落在前页而根事件落在后页时,旧版 `_apply_events` 只在单页内解析 `_owned_event_id`,会把衍生事件的 `story_id` / `follows_event_id` 置为 `None`(事件本体与成员正常落库,不报错不卡流)。本波新版接收端已通过节点本地 KV `archive_sync_v2:pending_event_links:<authority_id>` 跨页自动补链并推进下游导出修订,同时允许**同 revision 缺链行幂等重放修复**。
+   - 旧内网神灯流水线按已知键读取 `extensions.items`,忽略未知加法键 `event_id` / `origin_event`;旧内网前端渲染外网同步来的公共日报 Markdown 时,`#dorami-event-<id>` 是页内 hash 链接,点击不会跳出页面或报错,内网升级后即刻激活站内事件跳转。
 3. **旧外网(authority)+ 新内网(replica)**:
    - 旧外网同步来的事件 `story_id` / `follows_event_id` 为 `null`,新内网读取侧与前端全部按空值优雅缺省(不显示回溯胶囊),既有历史日报无 `origin_event` 键亦按 `None` 兼容。
-4. **结论**:天然双向兼容,支持常规「外网按 tag 先发 → 内网随后同步升级」及任意单端回滚,无需关闭同步开关或强制先后顺序。
+4. **推荐部署顺序与自愈办法**:
+   - 日常增量同步(单轮 `< 200` 个变更事件)同页到达,任意顺序均不断链;为彻底规避多页积压期的跨页漏链,推荐**内网(replica)先升级、外网(authority)后按 tag 发布**;
+   - 若外网先升级且内网在旧版期间恰好发生跨页同步导致个别后续事件 `story_id` 为空,内网升级到新版后只需将该上游的 `events` 流 checkpoint 置 `0` 重放一次(无需外网改库或推修订),新版接收端即自动识别同 revision 缺链事件并原地补齐。
 
 ## 6. 验证与检视记录
 
-- [x] 后端单测与回归:`tests/test_event_assignment.py`、`tests/test_event_board.py`、`tests/test_events_api.py`、`tests/test_archive_sync_events.py`、`tests/test_daily_brief.py`、`tests/test_daily_brief_endpoints.py`、`tests/test_personal_digest.py`、`tests/test_docs_index.py`、`tests/test_migrations.py`(351 项通过)
+- **实现方**:Claude Code / Antigravity · **交叉检视方**:Codex(`gpt-6-astra`,`model_reasoning_effort=ultra`,会话 `01a2737e-3d87-7920-9b44-21c2762df11d`)
+- **Codex R1 检视结论与协商处理**(1 P1 + 7 P2,零分歧全部接受并成批修复):
+  1. **R1-1 [P1] 出刊后隐藏根事件在早报 / MCP 公共日报出口的实时重核**:在 `personal_briefs.serialize_edition` 与 `mcp_server._project_mcp_daily_brief` 输出层按 `event_board.visible_origin_events` / `visible_event_summaries` 实时复核 `origin_event`,隐藏根事件自动回退可见前驱或置 `None` 并重渲染 MCP 日报 Markdown,不改写库内冻结快照。
+  2. **R1-2 [P2] Archive Sync `events` 流跨页乱序 `story_id` / `follows_event_id` 补链与混版本说明**:`archive_sync_v2._apply_events` 新增节点本地 KV `archive_sync_v2:pending_event_links:<authority_id>` 跨页补链并调用 `_republish_synced_events` 推进链式下游导出修订,`_accepted_remote_rows` 支持同 revision 缺链事件重放自愈;同步补充 §5 混版本跨页说明。
+  3. **R1-3 [P2] `event_board.merge_events` 多跳链祖先/后代合并防成环**:新增 `_follows_chain` 完整前驱链检测,祖先并入后代(`A → B → C` 合并 `A → C`)时令目标脱离后代分支并继承源的前驱,后代并入祖先(`C → A`)时不反向继承,统一归一化根 `story_id`。
+  4. **R1-4 [P2] `parse_event_assign_response` 对 `follows` 的缺省置信度门禁**:`_coerce_confidence` 拒绝 `bool`,且 `confidence is None or confidence < 0.75` 时一律拒绝建立 `follows`。
+  5. **R1-5 [P2] 个人早报降级兜底排除候选窗外的历史 `closed` 复述稿**:`_load_latest_fallback` 显式接收 `cutoff_at` / `window_hours`,自行过滤首见早于窗口起点的 `closed` 事件非代表成员。
+  6. **R1-6 [P2] 手机端从正文 / 早报跳入事件 `Sheet` 的「返回原处」闭环**:`MobileReader.jsx` 保存跳入前上下文并向移动 `RankingsPage` 传入 `onReturnOrigin`,手机 `Sheet` 头部渲染 `返回阅读` / `返回早报`。
+  7. **R1-7 [P2] 个人早报跳入事件再返回的往期日期与滚动位置恢复**:`PersonalBriefPage.jsx` 携带 `{ date: selDate, revision, scrollTop, itemId }`,`ReaderTab.jsx` 与 `MobileReader.jsx` 返回时写入 `briefRestore`。
+  8. **R1-8 [P2] 逐篇隔离重放复用本批新建 `new:<k>` 事件时补写 `follows_event_id`**:`_validate_decisions` 与 `_apply_batch` 在首篇因 `blocked` 清掉前序、同组后续成员携带合法 `follows` 时补齐前序与 `story_id`。
+- [x] 后端单测与回归:`tests/test_event_assignment.py`、`tests/test_event_board.py`、`tests/test_events_api.py`、`tests/test_archive_sync_events.py`、`tests/test_daily_brief.py`、`tests/test_daily_brief_endpoints.py`、`tests/test_personal_digest.py`、`tests/test_docs_index.py`、`tests/test_migrations.py`
 - [x] 前端守卫与构建:`npm run lint`、`npm test`(`typography` / `explanatorySlots` / `hoverGuard` / `chunkSplit` + 事件脉络与 `#dorami-event` 单测)、`npm run build`
 - [x] 文档同波与 `python3 scripts/check_docs.py`(`0 个问题`)
-- [ ] Codex(`gpt-6-astra`)本地协商式交叉检视
+- [ ] Codex(`gpt-6-astra`)R2 限定复检通过
 - [ ] 隔离沙箱播种端到端视觉验收(桌面亮暗色 + 手机端)与用户目检放行

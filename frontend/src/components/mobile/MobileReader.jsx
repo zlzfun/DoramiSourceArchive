@@ -120,6 +120,7 @@ export default function MobileReader({
   // 订阅 Tab 的推入页(issue #230 批 3a):{ kind: source | all | fav | interest | tag, id?, name?, facet?, count? };
   // 页内是独立的列表实例(MobileSubsFlow),不动内容 Tab
   const [flow, setFlow] = useState(null);
+  const [eventOriginReturn, setEventOriginReturn] = useState(null);
   const {
     // 源目录 / 订阅
     sourcesLoading, discoverSources, subscribedIds, sourceMap, sourceNameMap, shapeOfSource,
@@ -188,19 +189,6 @@ export default function MobileReader({
     selectArticle(null);
     if (residualNarrowing) goContainerAll();   // 只撤收窄,不动刚设下的检索
   }, [selectArticle, setBriefReturn, setTab, residualNarrowing, goContainerAll, alignModeToArticle, activeArticle]);
-  const openEventDetail = useCallback((target) => {
-    if (!target?.event_id) return;
-    supersedePendingOpen();
-    setBriefReturn(null);
-    setFlow(null);
-    closeDiscover();
-    selectArticle(null);
-    if (residualNarrowing) goContainerAll();
-    setRankingSegment('events');
-    setRankingRange('week');
-    setRankingRestore({ event: { event_id: Number(target.event_id), title: target.title || '' }, range: 'week' });
-    setTab('rankings');
-  }, [supersedePendingOpen, setBriefReturn, closeDiscover, selectArticle, residualNarrowing, goContainerAll, setRankingSegment, setRankingRange, setRankingRestore, setTab]);
 
   const onboardingRequired = personalDigestEnabled
     && account?.role === 'user'
@@ -234,6 +222,7 @@ export default function MobileReader({
     if (contentTab && t !== 'content') saveContentPlace();
     supersedePendingOpen(); // 任何主动切 Tab 都作废在途的按 id 打开,迟到响应不再把人拉走
     setBriefReturn(null); // 主动切 Tab = 结束这一程外出
+    setEventOriginReturn(null);
     if (t === 'brief') setBriefRestore(null); // 点 Tab 进早报是新开,不落回旧位
     if (t === 'rankings') setRankingRestore(null); // 榜单同理
     // 已在内容 Tab 再点「内容」= 回到当前视图的聚合(清来源 / 标签 / 搜索,与桌面视图轨同语义);从别的 Tab 回来保留原状
@@ -466,6 +455,57 @@ export default function MobileReader({
     }
     contentScrollRef.current = { key: contentListKey, top: el.scrollTop, anchor };
   };
+  const openEventDetail = (target, originCtx = 'article') => {
+    if (!target?.event_id) return;
+    const origin = typeof originCtx === 'string' ? { kind: originCtx } : (originCtx || { kind: 'article' });
+    const fromBrief = origin.kind === 'brief' || (mTab === 'brief' && !activeArticle);
+    if (contentTab) saveContentPlace();
+    setEventOriginReturn({
+      kind: fromBrief ? 'brief' : 'article',
+      tab,
+      flow,
+      briefReturn,
+      article: activeArticle || null,
+      briefCtx: fromBrief ? origin : null,
+    });
+    supersedePendingOpen();
+    setBriefReturn(null);
+    setFlow(null);
+    closeDiscover();
+    selectArticle(null);
+    if (residualNarrowing) goContainerAll();
+    setRankingSegment('events');
+    setRankingRange('week');
+    setRankingRestore({
+      event: { event_id: Number(target.event_id), title: target.title || '' },
+      range: 'week',
+      originBackLabel: fromBrief ? '返回早报' : '返回阅读',
+    });
+    setTab('rankings');
+  };
+  const returnFromEventOrigin = () => {
+    const origin = eventOriginReturn;
+    setEventOriginReturn(null);
+    setRankingRestore(null);
+    if (!origin) return;
+    if (origin.kind === 'brief') {
+      const b = origin.briefCtx;
+      if (b && (b.date || b.revision != null || b.scrollTop || b.itemId != null)) {
+        setBriefRestore({
+          date: b.date || null,
+          revision: b.revision ?? null,
+          scrollTop: b.scrollTop || 0,
+          itemId: b.itemId ?? null,
+        });
+      }
+      setTab('brief');
+      return;
+    }
+    if (origin.flow) setFlow(origin.flow);
+    if (origin.briefReturn) setBriefReturn(origin.briefReturn);
+    if (origin.tab) setTab(origin.tab);
+    if (origin.article) selectArticle(origin.article);
+  };
   const lastTabRef = useRef(mTab);
   useLayoutEffect(() => {
     const entered = mTab === 'content' && lastTabRef.current !== 'content';
@@ -649,9 +689,11 @@ export default function MobileReader({
               range={rankingRange}
               onRangeChange={setRankingRange}
               restore={rankingRestore}
+              onReturnOrigin={eventOriginReturn ? returnFromEventOrigin : null}
               onOpenArticle={async (articleId, ctx) => {
                 const opened = await openArticleById(articleId, { silent: true });
                 if (!opened) return;
+                setEventOriginReturn(null);
                 setBriefReturn(ctx || null);   // 正文页返回回到榜单(closeArticle)
                 setTab(mode);
               }}

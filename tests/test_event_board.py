@@ -916,3 +916,80 @@ def test_multi_hop_story_origin_visibility_merge_and_article_event_context(tmp_p
         assert session.get(EventRecord, e3.id).story_id == e0.id
         assert event_board.read_event(session, e3.id, now=NOW)["story"]["origin_event_id"] == e0.id
 
+
+def test_merge_events_prevents_cycles_across_multi_hop_follows_chains(tmp_path):
+    """issue #366 R1-3:多跳链(P → A → B → C 及 A → B → C)上无论祖先并入后代(A → C)还是后代并入祖先(C → A),
+    都不产生互指二元环或残存失效根指针。"""
+    sink = _sink(tmp_path, "story-merge-cycles.db")
+    with Session(sink.engine) as session:
+        # 场景 1:P → A → B → C,执行 merge_events(A, C)
+        p = _event(session, hours_ago=100, status="closed")
+        _article(session, "p1", "src-p", hours_ago=100, title="根事件 P")
+        _member(session, p, "p1", hours_ago=100, representative=True)
+
+        a = _event(session, hours_ago=70, status="closed", follows=p.id)
+        a.story_id = p.id
+        _article(session, "a1", "src-a", hours_ago=70, title="事件 A")
+        _member(session, a, "a1", hours_ago=70, representative=True)
+
+        b = _event(session, hours_ago=40, status="closed", follows=a.id)
+        b.story_id = p.id
+        _article(session, "b1", "src-b", hours_ago=40, title="事件 B")
+        _member(session, b, "b1", hours_ago=40, representative=True)
+
+        c = _event(session, hours_ago=10, status="open", follows=b.id)
+        c.story_id = p.id
+        _article(session, "c1", "src-c", hours_ago=10, title="事件 C")
+        _member(session, c, "c1", hours_ago=10, representative=True)
+        session.commit()
+
+        event_board.merge_events(session, a.id, c.id, now=NOW)
+        c_row = session.get(EventRecord, c.id)
+        b_row = session.get(EventRecord, b.id)
+        assert c_row.follows_event_id == p.id
+        assert c_row.story_id == p.id
+        assert b_row.follows_event_id == c.id
+        assert b_row.story_id == p.id
+        assert event_board._follows_chain(session, b.id) == [c.id, p.id]
+        assert event_board.read_event(session, b.id, now=NOW)["story"]["origin_event_id"] == p.id
+
+        # 场景 2:三跳根链 R → M → L,执行 merge_events(R, L)(根并入末跳)与对照链 R2 → M2 → L2 执行 merge_events(L2, R2)
+        r = _event(session, hours_ago=90, status="closed")
+        _article(session, "r_art", "src-r", hours_ago=90, title="根 R")
+        _member(session, r, "r_art", hours_ago=90, representative=True)
+        m = _event(session, hours_ago=50, status="closed", follows=r.id)
+        m.story_id = r.id
+        _article(session, "m_art", "src-m", hours_ago=50, title="中 M")
+        _member(session, m, "m_art", hours_ago=50, representative=True)
+        leaf = _event(session, hours_ago=5, status="open", follows=m.id)
+        leaf.story_id = r.id
+        _article(session, "l_art", "src-l", hours_ago=5, title="末 L")
+        _member(session, leaf, "l_art", hours_ago=5, representative=True)
+        session.commit()
+
+        event_board.merge_events(session, r.id, leaf.id, now=NOW)
+        assert session.get(EventRecord, leaf.id).follows_event_id is None
+        assert session.get(EventRecord, leaf.id).story_id is None
+        assert session.get(EventRecord, m.id).follows_event_id == leaf.id
+        assert session.get(EventRecord, m.id).story_id == leaf.id
+
+        r2 = _event(session, hours_ago=90, status="closed")
+        _article(session, "r2_art", "src-r2", hours_ago=90, title="根 R2")
+        _member(session, r2, "r2_art", hours_ago=90, representative=True)
+        m2 = _event(session, hours_ago=50, status="closed", follows=r2.id)
+        m2.story_id = r2.id
+        _article(session, "m2_art", "src-m2", hours_ago=50, title="中 M2")
+        _member(session, m2, "m2_art", hours_ago=50, representative=True)
+        l2 = _event(session, hours_ago=5, status="open", follows=m2.id)
+        l2.story_id = r2.id
+        _article(session, "l2_art", "src-l2", hours_ago=5, title="末 L2")
+        _member(session, l2, "l2_art", hours_ago=5, representative=True)
+        session.commit()
+
+        event_board.merge_events(session, l2.id, r2.id, now=NOW)
+        assert session.get(EventRecord, r2.id).follows_event_id is None
+        assert session.get(EventRecord, r2.id).story_id is None
+        assert session.get(EventRecord, m2.id).follows_event_id == r2.id
+        assert session.get(EventRecord, m2.id).story_id == r2.id
+
+

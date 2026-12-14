@@ -1345,3 +1345,87 @@ def test_window2_story_anchor_rehash_absorption_and_multi_hop_followup_chain(tmp
     assert follow2_ev.story_id == e_root
 
 
+def test_parse_event_assign_response_enforces_strict_follows_confidence():
+    """issue #366 R1-4:follows 缺 confidence、null、bool、非法字符串、NaN 或 < 0.75 一律拒绝建链,仅 >= 0.75 放行。"""
+    assert ea._coerce_confidence(True) is None
+    assert ea._coerce_confidence(False) is None
+    assert ea._coerce_confidence(float("nan")) is None
+
+    titles = [f"测试跟进文章标题编号{i}" for i in range(8)]
+    raw_cases = [
+        {"idx": 0, "echo": _echo(titles[0]), "event": "single", "follows": "e10"},
+        {"idx": 1, "echo": _echo(titles[1]), "event": "single", "follows": "e10", "confidence": None},
+        {"idx": 2, "echo": _echo(titles[2]), "event": "single", "follows": "e10", "confidence": True},
+        {"idx": 3, "echo": _echo(titles[3]), "event": "single", "follows": "e10", "confidence": False},
+        {"idx": 4, "echo": _echo(titles[4]), "event": "single", "follows": "e10", "confidence": "high"},
+        {"idx": 5, "echo": _echo(titles[5]), "event": "single", "follows": "e10", "confidence": "NaN"},
+        {"idx": 6, "echo": _echo(titles[6]), "event": "single", "follows": "e10", "confidence": 0.74},
+        {"idx": 7, "echo": _echo(titles[7]), "event": "single", "follows": "e10", "confidence": 0.75},
+    ]
+    parsed = ea.parse_event_assign_response(
+        _reply(raw_cases),
+        titles=titles,
+        candidates=[{} for _ in titles],
+        report_ats=[NOW for _ in titles],
+        story_candidates=[{10: _iso(NOW - dt.timedelta(days=5))} for _ in titles],
+    )
+    for rejected_idx in range(7):
+        assert parsed.assignments[rejected_idx].follows_event_id is None, rejected_idx
+    assert parsed.assignments[7].follows_event_id == 10
+    assert parsed.low_confidence == 7
+
+
+def test_isolated_replay_preserves_new_group_follows_when_first_member_blocks_anchor(tmp_path, monkeypatch):
+    """issue #366 R1-8:同批 new:1 组首篇账本拉黑了前序锚点 e_parent、次篇合法携带 follows=e_parent 时,
+    即使整批提交触发逐篇隔离重放,新建组事件仍补写 follows_event_id 与 story_id,与整批正常提交完全一致。"""
+    engine = _sink(tmp_path).engine
+    t0 = NOW - dt.timedelta(days=5)
+    _article(engine, "p0", "Parent release", source_id="rss_p", publish=t0, fetched=t0)
+    _article(engine, "m1", "Group member 1", source_id="rss_a", publish=NOW, fetched=NOW)
+    _article(engine, "m2", "Group member 2", source_id="rss_b", publish=NOW, fetched=NOW)
+
+    with Session(engine) as session:
+        ea.apply_assignments(session, [ea.AssignmentDecision(article_id="p0", assigned_by="singleton")], now=t0)
+        e_parent = _member(engine, "p0").event_id
+        session.add(EventAssignmentLedgerRecord(
+            article_id="m1", status="pending", blocked_event_ids_json=json.dumps([e_parent]),
+            created_at=_iso(NOW), updated_at=_iso(NOW),
+        ))
+        session.commit()
+
+    real_apply_batch = ea._apply_batch
+    calls = {"n": 0}
+
+    def flaky_apply_batch(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("synthetic batch failure forcing isolated replay")
+        return real_apply_batch(*args, **kwargs)
+
+    monkeypatch.setattr(ea, "_apply_batch", flaky_apply_batch)
+    with Session(engine) as session:
+        res = ea.apply_assignments(
+            session,
+            [
+                ea.AssignmentDecision(
+                    article_id="m1", assigned_by="llm", new_key="new:1",
+                    follows_event_id=e_parent, confidence=0.9,
+                ),
+                ea.AssignmentDecision(
+                    article_id="m2", assigned_by="llm", new_key="new:1",
+                    follows_event_id=e_parent, confidence=0.9,
+                ),
+            ],
+            now=NOW,
+            llm_titles={"new:1": "联合后续事件"},
+        )
+    assert calls["n"] == 3  # 1 次整批异常 + 2 次逐篇隔离重放
+    assert res["assigned"] == 2 and res["isolated_failures"] == 0
+    e_group = _member(engine, "m1").event_id
+    assert _member(engine, "m2").event_id == e_group
+    group_ev = _event(engine, e_group)
+    assert group_ev.follows_event_id == e_parent
+    assert group_ev.story_id == e_parent
+
+
+

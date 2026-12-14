@@ -655,6 +655,33 @@ def _story_payload(
     }
 
 
+def visible_event_summaries(
+    session: Session,
+    event_ids: Iterable[int | None],
+) -> dict[int, dict[str, Any]]:
+    """event_id → 读者可见事件自身摘要 ``{event_id, title, first_report_at}``(issue #366 R1-1)。"""
+
+    requested = sorted({int(value) for value in event_ids if value is not None})
+    if not requested:
+        return {}
+    resolved_by_input = {eid: resolve_redirect(session, eid)[0] for eid in requested}
+    events = _events_by_id(session, resolved_by_input.values())
+    views = _visible_views(
+        session,
+        [ev for ev in events.values() if ev.status in ("open", "closed")],
+    )
+    result: dict[int, dict[str, Any]] = {}
+    for eid, resolved_id in resolved_by_input.items():
+        view = views.get(resolved_id)
+        if view is not None and view.title:
+            result[eid] = {
+                "event_id": int(view.event.id or 0),
+                "title": str(view.title),
+                "first_report_at": view.first_report.published_at or None,
+            }
+    return result
+
+
 def visible_origin_events(
     session: Session,
     event_ids: Iterable[int | None],
@@ -1069,6 +1096,28 @@ def _recompute_event(session: Session, event: EventRecord, *, stamp: str) -> Non
     session.add(event)
 
 
+def _follows_chain(session: Session, start_id: int) -> list[int]:
+    """沿 ``follows_event_id``(经 redirect 解析)向上追踪严格前驱链,有环保护(issue #366 R1-3)。"""
+
+    chain: list[int] = []
+    seen = {int(start_id)}
+    current_id = int(start_id)
+    for _ in range(64):
+        ev = session.get(EventRecord, current_id)
+        if ev is None or ev.follows_event_id is None:
+            break
+        nxt, _ = resolve_redirect(session, int(ev.follows_event_id))
+        if nxt in seen:
+            break
+        nxt_ev = session.get(EventRecord, nxt)
+        if nxt_ev is None or nxt_ev.status == "merged":
+            break
+        seen.add(nxt)
+        chain.append(nxt)
+        current_id = nxt
+    return chain
+
+
 def merge_events(
     session: Session,
     source_event_id: int,
@@ -1101,14 +1150,11 @@ def merge_events(
     source_id = int(source.id or 0)
     target_id = int(target.id or 0)
 
-    redirect_map = _resolve_redirect_map(session, [source.follows_event_id, source.story_id, target.story_id])
-    source_follows = redirect_map.get(int(source.follows_event_id)) if source.follows_event_id is not None else None
-    source_story = redirect_map.get(int(source.story_id)) if source.story_id is not None else None
-    target_root = redirect_map.get(int(target.story_id)) if target.story_id is not None else None
-    if target_root is None or target_root == source_id:
-        target_root = target_id
-    if target.follows_event_id is None and source_follows is not None and source_follows != target_id:
-        target_root = source_story if (source_story is not None and source_story not in {source_id, target_id}) else source_follows
+    target_ancestors = _follows_chain(session, target_id)
+    source_ancestors = _follows_chain(session, source_id)
+    source_follows = source_ancestors[0] if source_ancestors else None
+    source_is_ancestor_of_target = source_id in target_ancestors
+    target_is_ancestor_of_source = target_id in source_ancestors
 
     session.exec(
         update(EventMemberRecord)
@@ -1125,11 +1171,6 @@ def merge_events(
         .where(EventRecord.follows_event_id == source_id, EventRecord.id != target_id)
         .values(follows_event_id=target_id, updated_at=stamp)
     )
-    session.exec(
-        update(EventRecord)
-        .where(EventRecord.story_id.in_([source_id, target_id]), EventRecord.id != target_id)
-        .values(story_id=target_root, updated_at=stamp)
-    )
     session.expire_all()
     source = session.get(EventRecord, source_id)
     target = session.get(EventRecord, target_id)
@@ -1144,15 +1185,48 @@ def merge_events(
     source.member_count = 0
     source.publisher_count = 0
     source.representative_article_id = None
-    if target.follows_event_id == source_id:
-        target.follows_event_id = None
-    if target.story_id == source_id:
-        target.story_id = None
-    if target.follows_event_id is None and source_follows is not None and source_follows != target_id:
-        target.follows_event_id = source_follows
-        target.story_id = target_root if target_root != target_id else source_follows
-    source.updated_at = stamp
+    source.follows_event_id = None
+    source.story_id = None
+
+    if source_is_ancestor_of_target:
+        # 祖先并入后代(如 P → A → B → C 合并 A → C):B 已改指 C,C 必须脱离指向后代分支的旧前驱并继承 A 的前驱 P,防成环。
+        target.follows_event_id = source_follows if source_follows != target_id else None
+    else:
+        if target.follows_event_id == source_id:
+            target.follows_event_id = None
+        if (
+            not target_is_ancestor_of_source
+            and target.follows_event_id is None
+            and source_follows is not None
+            and source_follows != target_id
+        ):
+            target.follows_event_id = source_follows
     session.add(source)
+    session.add(target)
+    session.flush()
+
+    post_ancestors = _follows_chain(session, target_id)
+    if post_ancestors:
+        true_root = post_ancestors[-1]
+        target.story_id = true_root
+    else:
+        true_root = target_id
+        target.story_id = None
+    session.add(target)
+    session.flush()
+
+    session.exec(
+        update(EventRecord)
+        .where(
+            or_(
+                EventRecord.story_id.in_([source_id, target_id]),
+                EventRecord.follows_event_id == target_id,
+            ),
+            EventRecord.id != target_id,
+            EventRecord.status != "merged",
+        )
+        .values(story_id=true_root, updated_at=stamp)
+    )
     _recompute_event(session, target, stamp=stamp)
     session.commit()
     session.refresh(target)
@@ -1245,5 +1319,5 @@ __all__ = [
     "SNAPSHOT_WINDOWS", "WINDOW_HOURS",
     "article_event_context", "board_event_ids", "build_rank_snapshot", "detach_member", "list_events",
     "merge_events", "read_board", "read_event", "reader_source_infos", "resolve_redirect", "shanghai_date",
-    "visible_member_links", "visible_origin_events",
+    "visible_event_summaries", "visible_member_links", "visible_origin_events",
 ]

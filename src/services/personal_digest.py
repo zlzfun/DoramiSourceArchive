@@ -1696,6 +1696,8 @@ def _load_latest_fallback(
     limit: int,
     excluded_article_ids: Iterable[str] = (),
     excluded_event_ids: Iterable[int] = (),
+    cutoff_at: dt.datetime | None = None,
+    window_hours: int = PERSONAL_DIGEST_FALLBACK_WINDOW_HOURS,
 ) -> list[
     tuple[
         ArticleRecord,
@@ -1729,12 +1731,27 @@ def _load_latest_fallback(
         query.order_by(ArticleRecord.publish_date.desc(), ArticleRecord.id.asc()).limit(limit * 3)
     ).all()
     event_ids = _event_id_map(session, [article.id for article, _analysis in fetched])
+    stale_closed_events: dict[int, EventRecord] = {}
+    if event_ids and cutoff_at is not None:
+        window_start = _as_shanghai(cutoff_at) - dt.timedelta(hours=window_hours)
+        unique_eids = sorted(set(event_ids.values()))
+        for offset in range(0, len(unique_eids), 400):
+            chunk = unique_eids[offset:offset + 400]
+            for ev in session.exec(
+                select(EventRecord).where(EventRecord.id.in_(chunk), EventRecord.status == "closed")
+            ).all():
+                first_seen = _parse_datetime(ev.first_seen_at)
+                if first_seen is not None and first_seen < window_start and ev.id is not None:
+                    stale_closed_events[int(ev.id)] = ev
     excluded_events = {int(value) for value in excluded_event_ids}
     seen_events: set[int] = set()
     rows: list[tuple[ArticleRecord, ArticleAnalysisRecord | None]] = []
     for article, analysis in fetched:
         event_id = event_ids.get(article.id)
         if event_id is not None:
+            closed_ev = stale_closed_events.get(event_id)
+            if closed_ev is not None and article.id != closed_ev.representative_article_id:
+                continue
             if event_id in excluded_events or event_id in seen_events:
                 continue
             seen_events.add(event_id)
@@ -3125,6 +3142,8 @@ def generate_personal_digest(
             # 本期头条与其事件、以及窗口 2 吸收进历史 closed 事件的迟到复述稿一并排除
             excluded_article_ids=previous_article_ids | previous_event_dropped | value_article_ids | promoted_ids,
             excluded_event_ids=previous_event_ids | breaking_event_ids,
+            cutoff_at=current,
+            window_hours=candidate_window_hours,
         )
         fallback_event_ids = _event_id_map(session, [article.id for article, *_rest in latest])
         event_links.update(_related_sources_by_event(session, fallback_event_ids.values()))

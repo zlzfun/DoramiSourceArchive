@@ -204,7 +204,7 @@ function RelatedChip({ links, open, onToggle }) {
   );
 }
 
-function OriginEventChip({ origin, onOpenEvent }) {
+function OriginEventChip({ origin, item, onOpenEvent }) {
   if (!origin?.event_id || !origin?.title || !onOpenEvent) return null;
   const date = String(origin.first_report_at || '').slice(0, 10);
   const tip = date ? `${date} · ${origin.title}` : origin.title;
@@ -213,7 +213,7 @@ function OriginEventChip({ origin, onOpenEvent }) {
       type="button"
       className="bp-also bp-origin"
       title={tip}
-      onClick={() => onOpenEvent({ event_id: Number(origin.event_id), title: String(origin.title) })}
+      onClick={() => onOpenEvent({ event_id: Number(origin.event_id), title: String(origin.title) }, item)}
     >
       前序 · {origin.title}
     </button>
@@ -290,7 +290,7 @@ function BriefItem({ item, source, flash, onOpen, onOpenEvent = null, onSubscrib
         {!mobile && score}
         {view.why.cls === 'is-breaking' && <WhyMark why={view.why} />}
         <BriefPodcastGuide item={item} source={source} {...guideProps} />
-        <OriginEventChip origin={snapshot.origin_event} onOpenEvent={onOpenEvent} />
+        <OriginEventChip origin={snapshot.origin_event} item={item} onOpenEvent={onOpenEvent} />
         <RelatedChip links={related} open={showRelated} onToggle={() => setShowRelated((value) => !value)} />
         {mobile ? score : <FavoriteButton articleId={item.article_id} favoriteIds={favoriteIds} onToggleFavorite={onToggleFavorite} />}
       </div>
@@ -327,7 +327,7 @@ function MobileHeadline({ item, kicker, source, flash, onOpen, onOpenEvent = nul
             <span className="bp-time" title={formatDateTime(snapshot.publish_date)}>{formatRelativeTime(snapshot.publish_date, '')}</span>
           )}
           <BriefPodcastGuide item={item} source={source} {...guideProps} />
-          <OriginEventChip origin={snapshot.origin_event} onOpenEvent={onOpenEvent} />
+          <OriginEventChip origin={snapshot.origin_event} item={item} onOpenEvent={onOpenEvent} />
           <RelatedChip links={related} open={showRelated} onToggle={() => setShowRelated((value) => !value)} />
         </p>
         {view.summary && <p className="bp-sum">{view.summary}</p>}
@@ -393,7 +393,7 @@ function Headline({ item, kicker, source, flash, restCount, onOpen, onOpenEvent 
               <span className="bp-time" title={formatDateTime(snapshot.publish_date)}>{formatRelativeTime(snapshot.publish_date, '')}</span>
             )}
             <BriefPodcastGuide item={item} source={source} {...guideProps} />
-            <OriginEventChip origin={snapshot.origin_event} onOpenEvent={onOpenEvent} />
+            <OriginEventChip origin={snapshot.origin_event} item={item} onOpenEvent={onOpenEvent} />
             <RelatedChip links={related} open={showRelated} onToggle={() => setShowRelated((value) => !value)} />
           </p>
           {view.summary && <p className="bp-sum">{view.summary}</p>}
@@ -892,6 +892,17 @@ export default function PersonalBriefPage({
     else window.open(url, '_blank', 'noopener,noreferrer');
   };
 
+  const openOriginEvent = (target, item) => {
+    if (!onOpenEvent || !target?.event_id) return;
+    onOpenEvent(target, {
+      kind: 'brief',
+      date: selDate,
+      revision: edition?.revision ?? null,
+      scrollTop: sheetRef.current?.scrollTop || 0,
+      itemId: item?.id ?? item?.position ?? null,
+    });
+  };
+
   const openItem = async (item) => {
     const snapshot = item.snapshot || {};
     if (isSocialRow(item) && snapshot.source_url) {
@@ -1123,7 +1134,7 @@ export default function PersonalBriefPage({
         source={sourceMap[headline.snapshot?.source_id]}
         flash={flashId != null && (headline.id ?? headline.position) === flashId}
         onOpen={openItem}
-        onOpenEvent={onOpenEvent}
+        onOpenEvent={onOpenEvent ? openOriginEvent : null}
         onSubscribeSource={onSubscribeSource}
         press={pressOf(headline)}
         anchored={anchoredOf(headline)}
@@ -1141,7 +1152,7 @@ export default function PersonalBriefPage({
         flash={flashId != null && (headline.id ?? headline.position) === flashId}
         restCount={items.length - 1}
         onOpen={openItem}
-        onOpenEvent={onOpenEvent}
+        onOpenEvent={onOpenEvent ? openOriginEvent : null}
         onSubscribeSource={onSubscribeSource}
         favoriteIds={favoriteIds}
         onToggleFavorite={onToggleFavorite}
@@ -1382,7 +1393,7 @@ export default function PersonalBriefPage({
                   source={sourceMap[item.snapshot?.source_id]}
                   flash={flashId != null && (item.id ?? item.position) === flashId}
                   onOpen={openItem}
-                  onOpenEvent={onOpenEvent}
+                  onOpenEvent={onOpenEvent ? openOriginEvent : null}
                   onSubscribeSource={onSubscribeSource}
                   favoriteIds={favoriteIds}
                   onToggleFavorite={onToggleFavorite}

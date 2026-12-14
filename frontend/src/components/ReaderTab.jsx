@@ -309,13 +309,14 @@ export default function ReaderTab({
     setRankingRestore(null); // 点入口是新开,不落回旧位
     setRankingsOpen(true);
   }, [closeDiscover, goView, leaveBriefTrail, setBriefOpen, setRankingRestore, setRankingsOpen, socialView, supersedePendingOpen]);
-  const openEventDetail = useCallback((target, originKind = 'article') => {
+  const openEventDetail = useCallback((target, originCtx = 'article') => {
     if (!target?.event_id) return;
     supersedePendingOpen();
     closeDiscover();
     if (socialView) goView('article');
-    const fromBrief = originKind === 'brief';
-    setEventOriginReturn({ kind: fromBrief ? 'brief' : 'article' });
+    const origin = typeof originCtx === 'string' ? { kind: originCtx } : (originCtx || { kind: 'article' });
+    const fromBrief = origin.kind === 'brief';
+    setEventOriginReturn(origin);
     setBriefOpen(false);
     setRankingSegment('events');
     setRankingRange('week');
@@ -332,9 +333,17 @@ export default function ReaderTab({
     setRankingRestore(null);
     setRankingsOpen(false);
     if (origin?.kind === 'brief') {
+      if (origin.date || origin.revision != null || origin.scrollTop || origin.itemId != null) {
+        setBriefRestore({
+          date: origin.date || null,
+          revision: origin.revision ?? null,
+          scrollTop: origin.scrollTop || 0,
+          itemId: origin.itemId ?? null,
+        });
+      }
       setBriefOpen(true);
     }
-  }, [eventOriginReturn, setBriefOpen, setRankingRestore, setRankingsOpen]);
+  }, [eventOriginReturn, setBriefOpen, setBriefRestore, setRankingRestore, setRankingsOpen]);
   const openMatchedInterest = (ref, article = null) => {
     if (!rs.goInterest(ref, article)) return;
     setBriefOpen(false); setRankingsOpen(false); leaveBriefTrail(); closeDiscover();
@@ -1152,7 +1161,7 @@ export default function ReaderTab({
           onSubscribeSource={onRowSubscribeSource}
           guest={rs.isGuest}
           onGuestLogin={() => onGuestLogin?.()}
-          onOpenEvent={(target) => openEventDetail(target, 'brief')}
+          onOpenEvent={(target, ctx) => openEventDetail(target, ctx || 'brief')}
           onOpenArticle={async (articleId, ctx) => {
             // 结果回传早报页:false=不在库(早报页退到原链),null=被更晚的点击盖过(不动)
             const intent = holdIntent();

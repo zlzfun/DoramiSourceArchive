@@ -2268,6 +2268,34 @@ def clear_dependency_replay(engine: Engine, stream: str, generation: Optional[in
         session.commit()
 
 
+def _event_needs_link_repair(
+    session: Session,
+    item: dict[str, Any],
+    authority_id: str,
+) -> bool:
+    """issue #366 R1-2:同 revision 重放时,若远端事件携带 story_id / follows_event_id 而本地记录因旧端跨页到达曾被置空,允许进入补链修复。"""
+    if item.get("operation", "upsert") != "upsert":
+        return False
+    payload = item.get("payload")
+    if not isinstance(payload, dict):
+        return False
+    event_data = payload.get("event")
+    if not isinstance(event_data, dict) or event_data.get("status") == "merged":
+        return False
+    want_story = event_data.get("story_id") is not None
+    want_follows = event_data.get("follows_event_id") is not None
+    if not want_story and not want_follows:
+        return False
+    try:
+        eid = int(item["identity"])
+    except (TypeError, ValueError):
+        return False
+    record = session.get(EventRecord, eid)
+    if record is None or record.authority_id != authority_id or record.status == "merged":
+        return False
+    return (want_story and record.story_id is None) or (want_follows and record.follows_event_id is None)
+
+
 def _accepted_remote_rows(
     session: Session,
     stream: str,
@@ -2290,6 +2318,12 @@ def _accepted_remote_rows(
             and state.authority_id == authority_id
             and int(state.revision) >= revision
         ):
+            if (
+                stream == "events"
+                and int(state.revision) == revision
+                and _event_needs_link_repair(session, item, authority_id)
+            ):
+                accepted.append(item)
             continue
         accepted.append(item)
     return accepted
@@ -2485,9 +2519,8 @@ def _apply_tombstones(
                     session.add(record)
                     deleted += 1
         elif stream == "events":
-            record = session.get(
-                EventRecord, _canonical_event_id(identity, field="event identity")
-            )
+            eid = _canonical_event_id(identity, field="event identity")
+            record = session.get(EventRecord, eid)
             if record is not None:
                 if record.authority_id != authority_id:
                     # 与 upsert 同一姿态(检视 R1 #8):撞上本地 / 第三 authority 的事件就整页回滚,
@@ -2500,6 +2533,7 @@ def _apply_tombstones(
                 # 运行期连接 PRAGMA foreign_keys=ON:成员、重定向、待补账与本地榜单快照行随事件级联删除。
                 session.delete(record)
                 deleted += 1
+            _drop_pending_event_link(session, authority_id, eid)
         else:
             raise SyncV2Error(f"{stream} does not support tombstones")
     return deleted
@@ -3537,6 +3571,47 @@ def remote_events_present(session: Session) -> bool:
     )
 
 
+_PENDING_EVENT_LINKS_KEY_PREFIX = "archive_sync_v2:pending_event_links:"
+
+
+def _pending_event_links_key(authority_id: str) -> str:
+    return f"{_PENDING_EVENT_LINKS_KEY_PREFIX}{authority_id}"
+
+
+def _load_pending_event_links(session: Session, authority_id: str) -> dict[str, dict[str, Any]]:
+    row = session.get(AppSettingRecord, _pending_event_links_key(authority_id))
+    if row is None or not row.value:
+        return {}
+    parsed = _json_object(row.value, {})
+    return {str(k): dict(v) for k, v in parsed.items() if isinstance(v, dict)}
+
+
+def _save_pending_event_links(
+    session: Session,
+    authority_id: str,
+    pending: Mapping[str, Mapping[str, Any]],
+) -> None:
+    key = _pending_event_links_key(authority_id)
+    row = session.get(AppSettingRecord, key)
+    if not pending:
+        if row is not None:
+            session.delete(row)
+        return
+    encoded = json.dumps(pending, sort_keys=True, separators=(",", ":"))
+    if row is None:
+        row = AppSettingRecord(key=key, value=encoded)
+    else:
+        row.value = encoded
+    session.add(row)
+
+
+def _drop_pending_event_link(session: Session, authority_id: str, event_id: int) -> None:
+    pending = _load_pending_event_links(session, authority_id)
+    if str(event_id) in pending:
+        pending.pop(str(event_id), None)
+        _save_pending_event_links(session, authority_id, pending)
+
+
 def _apply_events(
     session: Session,
     rows: list[dict[str, Any]],
@@ -3550,15 +3625,14 @@ def _apply_events(
     该 authority(例如接收端自己的 ``user_rss_`` 文章撞了同一 ID)→ 跳过并计数(``skipped``),本地
     文章一字不动。事件行与其余成员照常落库;成员列(含 ``assigned_by``)原样照抄生产端。
     story / follows 与重定向的对端事件可能落在同一页稍后的行甚至下一页,所以整页先落事件与
-    成员,再补链接;对端仍不在本地的链接留空、重定向跳过——重定向同时挂在旧事件(``merged_into``)
-    与新事件(``redirects_from``)两侧,后到的一侧会把它补上。本地同 ID 事件(authority 为空)
-    一律 fail-closed:整页回滚、checkpoint 不前移,交人工处理。
+    成员,再补链接;跨页未到的 story / follows 记入节点本地 KV 待补账,对端随后页到达时自动补链并推进导出修订。
+    本地同 ID 事件(authority 为空)一律 fail-closed:整页回滚、checkpoint 不前移,交人工处理。
     """
 
     outcome = outcome or _PageOutcome()
     inserted = updated = skipped = deferred = 0
     now = _now_iso()
-    links: list[tuple[int, Any, Any]] = []
+    links: list[tuple[int, Any, Any, int, bool]] = []
     redirects: dict[int, tuple[int, str, str]] = {}
     for item in rows:
         data = _validated_event_payload(item["payload"])
@@ -3673,7 +3747,7 @@ def _apply_events(
                     **{field: member[field] for field in _EVENT_MEMBER_WIRE_FIELDS},
                 )
             )
-        links.append((event_id, event.get("story_id"), event.get("follows_event_id")))
+        links.append((event_id, event.get("story_id"), event.get("follows_event_id"), revision, merged))
         for redirect in data.get("redirects_from") or []:
             redirects[int(redirect["old_event_id"])] = (
                 event_id,
@@ -3688,13 +3762,70 @@ def _apply_events(
                 str(merged_into["created_at"]),
             )
     session.flush()
-    for event_id, story_id, follows_event_id in links:
+    pending_links = _load_pending_event_links(session, authority_id)
+    page_event_ids = {event_id for event_id, *_rest in links}
+    for event_id, story_id, follows_event_id, revision, merged in links:
         record = session.get(EventRecord, event_id)
-        record.story_id = _owned_event_id(session, story_id, authority_id)
-        record.follows_event_id = _owned_event_id(
-            session, follows_event_id, authority_id
-        )
+        resolved_story = None if merged else _owned_event_id(session, story_id, authority_id)
+        resolved_follows = None if merged else _owned_event_id(session, follows_event_id, authority_id)
+        record.story_id = resolved_story
+        record.follows_event_id = resolved_follows
         session.add(record)
+        key = str(event_id)
+        if merged or (
+            (story_id is None or resolved_story is not None)
+            and (follows_event_id is None or resolved_follows is not None)
+        ):
+            pending_links.pop(key, None)
+        else:
+            pending_links[key] = {
+                "revision": int(revision),
+                "story_id": story_id,
+                "follows_event_id": follows_event_id,
+            }
+    # 跨页补链(issue #366 R1-2):前序页到达的后续事件若有待补 story_id / follows_event_id,在本页对端到达后立即补写并推进下游导出修订
+    repaired_other_pages: set[int] = set()
+    for child_key in list(pending_links.keys()):
+        try:
+            child_id = int(child_key)
+        except (TypeError, ValueError):
+            pending_links.pop(child_key, None)
+            continue
+        if child_id in page_event_ids:
+            continue
+        entry = pending_links[child_key]
+        child = session.get(EventRecord, child_id)
+        if (
+            child is None
+            or child.authority_id != authority_id
+            or child.status == "merged"
+            or _applied_event_revision(session, authority_id, child_id) > int(entry.get("revision", -1))
+        ):
+            pending_links.pop(child_key, None)
+            continue
+        want_story = entry.get("story_id")
+        want_follows = entry.get("follows_event_id")
+        changed_child = False
+        if want_story is not None and child.story_id is None:
+            resolved_story = _owned_event_id(session, want_story, authority_id)
+            if resolved_story is not None:
+                child.story_id = resolved_story
+                changed_child = True
+        if want_follows is not None and child.follows_event_id is None:
+            resolved_follows = _owned_event_id(session, want_follows, authority_id)
+            if resolved_follows is not None:
+                child.follows_event_id = resolved_follows
+                changed_child = True
+        if changed_child:
+            session.add(child)
+            repaired_other_pages.add(child_id)
+        if (want_story is None or child.story_id is not None) and (
+            want_follows is None or child.follows_event_id is not None
+        ):
+            pending_links.pop(child_key, None)
+    _save_pending_event_links(session, authority_id, pending_links)
+    if repaired_other_pages:
+        _republish_synced_events(session, repaired_other_pages)
     for old_id, (new_id, reason, created_at) in redirects.items():
         if (
             _owned_event_id(session, old_id, authority_id) is None

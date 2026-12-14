@@ -2268,3 +2268,175 @@ def test_stale_closed_event_rehash_is_suppressed_while_followup_records_origin_e
         assert bob_result.status == "degraded"
         assert [item.article_id for item in bob_result.items] == []
 
+
+def test_degraded_fallback_excludes_5d_old_rehash_outside_candidate_window(storage):
+    """issue #366 R1-5:5 天前吸收进 15 天前已关闭(closed)事件的非代表复述稿不在 48h/72h 候选窗内,
+    _load_latest_fallback 自行核对事件首见时间与代表身份,不把旧闻复述捞进降级版面。"""
+    with Session(storage.engine) as session:
+        session.add_all([_user("carol"), _subscribe("carol", "rss_only")])
+        session.flush()
+        old_stamp = (NOW - dt.timedelta(days=15)).isoformat()
+        rehash_stamp = (NOW - dt.timedelta(days=5)).isoformat()
+        root_art = _seed_article(session, 21, source="rss_other", score=9.1, published_at=NOW - dt.timedelta(days=15))
+        rehash_5d = _seed_article(session, 22, source="rss_only", score=4.2, published_at=NOW - dt.timedelta(days=5))
+        session.flush()
+        closed_ev = EventRecord(
+            status="closed", title="15天前旧发布", title_source="representative",
+            representative_article_id=root_art.id, member_count=2, publisher_count=2,
+            first_seen_at=old_stamp, last_member_at=rehash_stamp,
+            created_at=old_stamp, updated_at=rehash_stamp,
+        )
+        session.add(closed_ev)
+        session.flush()
+        session.add_all([
+            EventMemberRecord(
+                event_id=closed_ev.id, article_id=root_art.id, publisher_key="rss_other",
+                report_at=old_stamp, first_seen_at=old_stamp, is_representative=True, created_at=old_stamp,
+            ),
+            EventMemberRecord(
+                event_id=closed_ev.id, article_id=rehash_5d.id, publisher_key="rss_only",
+                report_at=rehash_stamp, first_seen_at=rehash_stamp, is_representative=False, created_at=rehash_stamp,
+            ),
+        ])
+        session.commit()
+
+        carol_result = generate_personal_digest(session, "carol", now=NOW)
+        assert carol_result.status == "degraded"
+        assert [item.article_id for item in carol_result.items] == []
+
+
+def test_hidden_origin_event_redacted_at_personal_brief_and_mcp_daily_brief_outputs(storage):
+    """issue #366 R1-1:出刊后根事件来源被隐藏时,个人早报 serialize_edition 与 MCP _project_mcp_daily_brief
+    实时回退可见前驱或置空并重渲染 Markdown,绝不泄露已隐藏根事件标题/ID,也不改写库内冻结快照。"""
+    from api.routers import personal_briefs as personal_briefs_router
+    import mcp_server
+    from services import daily_brief as daily_brief_svc
+    from services import generation_flows
+
+    with Session(storage.engine) as session:
+        session.add_all([_user(), _subscribe("alice", "rss_a")])
+        session.flush()
+        t_root = (NOW - dt.timedelta(days=12)).isoformat()
+        t_mid = (NOW - dt.timedelta(days=5)).isoformat()
+        root_art = _seed_article(session, 31, source="rss_root_secret", score=9.2, published_at=NOW - dt.timedelta(days=12))
+        root_art.title = "机密根事件标题Alpha"
+        mid_art = _seed_article(session, 32, source="rss_mid_pub", score=8.6, published_at=NOW - dt.timedelta(days=5))
+        mid_art.title = "中期公开进展Beta"
+        leaf_art = _seed_article(session, 33, source="rss_a", score=8.5, published_at=NOW - dt.timedelta(hours=2))
+        leaf_art.title = "今日深度实测Gamma"
+        session.add_all([root_art, mid_art, leaf_art])
+        session.flush()
+
+        root_ev = EventRecord(
+            status="closed", title=root_art.title, title_source="representative",
+            representative_article_id=root_art.id, member_count=1, publisher_count=1,
+            first_seen_at=t_root, last_member_at=t_root, created_at=t_root, updated_at=t_root,
+        )
+        session.add(root_ev)
+        session.flush()
+        session.add(EventMemberRecord(
+            event_id=root_ev.id, article_id=root_art.id, publisher_key="rss_root_secret",
+            report_at=t_root, first_seen_at=t_root, is_representative=True, created_at=t_root,
+        ))
+
+        mid_ev = EventRecord(
+            status="closed", title=mid_art.title, title_source="representative",
+            representative_article_id=mid_art.id, member_count=1, publisher_count=1,
+            follows_event_id=root_ev.id, story_id=root_ev.id,
+            first_seen_at=t_mid, last_member_at=t_mid, created_at=t_mid, updated_at=t_mid,
+        )
+        session.add(mid_ev)
+        session.flush()
+        session.add(EventMemberRecord(
+            event_id=mid_ev.id, article_id=mid_art.id, publisher_key="rss_mid_pub",
+            report_at=t_mid, first_seen_at=t_mid, is_representative=True, created_at=t_mid,
+        ))
+
+        leaf_ev = EventRecord(
+            status="open", title=leaf_art.title, title_source="representative",
+            representative_article_id=leaf_art.id, member_count=1, publisher_count=1,
+            follows_event_id=mid_ev.id, story_id=root_ev.id,
+            first_seen_at=NOW_ISO, last_member_at=NOW_ISO, created_at=NOW_ISO, updated_at=NOW_ISO,
+        )
+        session.add(leaf_ev)
+        session.flush()
+        session.add(EventMemberRecord(
+            event_id=leaf_ev.id, article_id=leaf_art.id, publisher_key="rss_a",
+            report_at=NOW_ISO, first_seen_at=NOW_ISO, is_representative=True, created_at=NOW_ISO,
+        ))
+        session.commit()
+
+        # 1. 出刊时根事件可见:个人早报快照与公共日报条目均记录 root_ev
+        digest_res = generate_personal_digest(session, "alice", now=NOW)
+        stored_raw_snapshot = digest_res.items[0].snapshot_json
+        assert json.loads(stored_raw_snapshot)["origin_event"]["event_id"] == root_ev.id
+
+        cand = daily_brief_svc.BriefCandidate(
+            id=leaf_art.id, title=leaf_art.title, source_id="rss_a",
+            source_url=leaf_art.source_url, content_type="rss_article",
+            publish_date=leaf_art.publish_date, fetched_date=leaf_art.fetched_date,
+            has_content=True, body=leaf_art.content, source_role="media",
+        )
+        scored = daily_brief_svc.ScoredItem(
+            candidate=cand, title_cn=leaf_art.title, classification="industry_news",
+            source="RSS A", company="OpenAI", realm="LLM", summary=["实测要点"],
+            comment="", tags=[], score=8.5, event_id=leaf_ev.id,
+            origin_event={"event_id": root_ev.id, "title": root_art.title, "first_report_at": root_art.publish_date},
+        )
+        report_date = NOW.date().isoformat()
+        brief_md = daily_brief_svc.render_brief_markdown([scored], [], report_date=report_date)
+        assert "机密根事件标题Alpha" in brief_md
+        brief_record = ArticleRecord(
+            id=f"daily_brief_{report_date}",
+            title=f"哆啦美 AI 资讯日报 · {report_date}",
+            content_type="daily_brief",
+            source_id="dorami_daily_brief",
+            source_url="",
+            publish_date=NOW_ISO,
+            fetched_date=NOW_ISO,
+            has_content=True,
+            content=brief_md,
+            extensions_json=json.dumps({
+                "report_date": report_date,
+                "articles_count": 1,
+                "categories_count": 1,
+                "included_article_ids": [leaf_art.id],
+                "items": [scored.to_reduce_dict()],
+            }, ensure_ascii=False),
+        )
+        session.add(brief_record)
+        session.commit()
+
+        # 2. 隐藏根事件来源 rss_root_secret:输出层实时回退到可见中间节点 mid_ev,不泄露根事件
+        session.add(AppSettingRecord(key="reader_hidden_source_ids", value=json.dumps(["rss_root_secret"])))
+        session.commit()
+
+        serialized_mid = personal_briefs_router.serialize_edition(session, digest_res.edition)
+        assert serialized_mid["items"][0]["snapshot"]["origin_event"]["event_id"] == mid_ev.id
+        assert "机密根事件标题Alpha" not in json.dumps(serialized_mid, ensure_ascii=False)
+        # 库内原始冻结快照未被篡改
+        session.refresh(digest_res.items[0])
+        assert digest_res.items[0].snapshot_json == stored_raw_snapshot
+
+        flow_obj = generation_flows.get_flow("daily_brief")
+        proj_md_mid, proj_ext_mid, _, _ = mcp_server._project_mcp_daily_brief(session, brief_record, flow_obj)
+        assert proj_ext_mid["items"][0]["origin_event"]["event_id"] == mid_ev.id
+        assert "中期公开进展Beta" in proj_md_mid
+        assert "机密根事件标题Alpha" not in proj_md_mid
+        assert f"#dorami-event-{root_ev.id}" not in proj_md_mid
+
+        # 3. 连中间节点来源 rss_mid_pub 一并隐藏:origin_event 彻底清除,不再渲染前序事件锚点
+        hidden_row = session.get(AppSettingRecord, "reader_hidden_source_ids")
+        hidden_row.value = json.dumps(["rss_root_secret", "rss_mid_pub"])
+        session.add(hidden_row)
+        session.commit()
+
+        serialized_none = personal_briefs_router.serialize_edition(session, digest_res.edition)
+        assert serialized_none["items"][0]["snapshot"]["origin_event"] is None
+
+        proj_md_none, proj_ext_none, _, _ = mcp_server._project_mcp_daily_brief(session, brief_record, flow_obj)
+        assert proj_ext_none["items"][0]["origin_event"] is None
+        assert "前序事件：" not in proj_md_none
+        assert "机密根事件标题Alpha" not in proj_md_none
+
+
