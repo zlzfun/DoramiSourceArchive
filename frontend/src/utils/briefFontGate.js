@@ -85,7 +85,7 @@ function collectItemTitleChars(item, { preferChinese = true, showOrig = true }, 
       addChars(serifChars, titles.title);
     }
   }
-  if (titles.orig && showOrig) {
+  if (titles.orig && showOrig && !item?.hideOrig) {
     addLatinWithOverflow(latinItalicChars, serifChars, titles.orig);
   }
 }
@@ -188,8 +188,12 @@ export function degradedHeadlineTitleOf({ interestOnly = false, ratioUnfillable 
   return `${dayWord}${reason}`;
 }
 
-/** 非版面展示态(错误 / 空订阅 / 编排中 / 失败 / 无早报)的实际海报标题,严格对齐 JSX 分支优先级(Codex R1 F5)。 */
-export function resolveBriefStaticTitle({
+/**
+ * 海报显示形态与静态标题的单一优先级判定(严格对齐 JSX 分支顺序,Codex R1/R2 F5):
+ * 保证 loading → 今日错误 → 空订阅 → 编排中 → 往期详情加载骨架 → 往期错误 → 失败 → 无早报 → 正式版面
+ * 在骨架屏判断与文案提取之间绝不漂移(如恢复今日旧版次时若今日请求已报错,错误块与重试按钮不被在途详情骨架屏遮挡)。
+ */
+export function resolveBriefPosterState({
   loading = false,
   detailLoading = false,
   error = '',
@@ -201,15 +205,23 @@ export function resolveBriefStaticTitle({
   status = '',
   hasEdition = false,
 } = {}) {
-  if (loading) return '';
-  if (error && isToday) return error;
-  if (isToday && todayStatus === 'empty_subscriptions') return '还没有订阅来源，也没有设置兴趣';
-  if (live) return '早报编排中…';
-  if (detailLoading) return '';
-  if (!usesToday && detailError) return detailError;
-  if (status === 'failed') return isToday ? '今日早报没有完成' : '这一版没有完成';
-  if (!hasEdition) return '这一天没有早报';
-  return '';
+  if (loading) return { kind: 'skeleton', staticTitle: '' };
+  if (error && isToday) return { kind: 'static', staticTitle: error };
+  if (isToday && todayStatus === 'empty_subscriptions') {
+    return { kind: 'static', staticTitle: '还没有订阅来源，也没有设置兴趣' };
+  }
+  if (live) return { kind: 'static', staticTitle: '早报编排中…' };
+  if (detailLoading) return { kind: 'skeleton', staticTitle: '' };
+  if (!usesToday && detailError) return { kind: 'static', staticTitle: detailError };
+  if (status === 'failed') {
+    return { kind: 'static', staticTitle: isToday ? '今日早报没有完成' : '这一版没有完成' };
+  }
+  if (!hasEdition) return { kind: 'static', staticTitle: '这一天没有早报' };
+  return { kind: 'edition', staticTitle: '' };
+}
+
+export function resolveBriefStaticTitle(args = {}) {
+  return resolveBriefPosterState(args).staticTitle;
 }
 
 export function sameBriefEdition(a, b) {
@@ -309,9 +321,10 @@ function collectSingleItemTitleRequests(item, { preferChinese = true, showOrig =
 }
 
 /**
- * 同版已锁思源宋体(fallback === false)期间后台补入 title_zh 时的防跳投影(Codex R1 F1):
- * 仅对「新增/变更了 title_zh 且其主标题+斜体原题分片尚未就绪」的条目暂时保留上一帧已就绪的 title_zh(通常为 null,即继续展示原题),
- * 其余已就绪条目照常更新;待后台 warmBriefFonts 把新分片拉齐后自动放行完整新版。
+ * 同版已锁思源宋体(fallback === false)期间后台补入 title_zh 或移动档删头条后新头条首次露出斜体原题时的防跳投影(Codex R1/R2 F1):
+ * - 新增/变更了 title_zh 且分片未就绪 → 暂扣为上一帧已就绪的 title_zh;
+ * - 手机端原头条被移除、已有译题的板块条目升为新头条首次需要渲染 .bp-orig 斜体而斜体分片尚未就绪 → 保留已就绪中文主标题并挂 hideOrig: true
+ *   暂缓渲染斜体副题,待后台 warmBriefFonts 拉齐分片后自动放行完整新版。
  */
 export function projectReadyBriefEdition(
   prevEdition,
@@ -334,27 +347,57 @@ export function projectReadyBriefEdition(
     if (key) prevByKey.set(key, prevItem);
   }
 
-  const { headline } = groupBriefEdition(nextEdition);
+  const { headline: prevHeadline } = groupBriefEdition(prevEdition);
+  const { headline: nextHeadline } = groupBriefEdition(nextEdition);
+  const prevHeadlineKey = itemIdentityOf(prevHeadline);
+
   let changed = false;
   const projectedItems = nextItems.map((item) => {
-    const nextZh = item?.snapshot?.title_zh;
-    if (!nextZh) return item;
-    const prevItem = prevByKey.get(itemIdentityOf(item));
+    const key = itemIdentityOf(item);
+    const prevItem = key ? prevByKey.get(key) : null;
     const prevZh = prevItem?.snapshot?.title_zh ?? null;
-    if (prevItem && prevZh === nextZh) return item;
+    const nextZh = item?.snapshot?.title_zh ?? null;
+    const prevShowOrig = Boolean(prevItem)
+      && !prevItem.hideOrig
+      && (!mobile || (Boolean(prevHeadlineKey) && key === prevHeadlineKey));
+    const nextShowOrig = !mobile || item === nextHeadline;
+    const nextTitles = titleView(item?.snapshot || {}, true);
+    const newlyShowsOrig = !prevShowOrig && nextShowOrig && Boolean(nextTitles.orig);
 
-    const showOrig = !mobile || item === headline;
-    const itemReqs = collectSingleItemTitleRequests(item, { preferChinese: true, showOrig });
-    if (areBriefFontsReady(itemReqs, fontSet)) return item;
+    if (!nextZh && !newlyShowsOrig) return item;
+    if (prevItem && prevZh === nextZh && !newlyShowsOrig) return item;
 
-    changed = true;
-    return {
-      ...item,
-      snapshot: {
-        ...item.snapshot,
-        title_zh: prevZh,
-      },
-    };
+    const fullItemReqs = collectSingleItemTitleRequests(
+      item?.hideOrig ? { ...item, hideOrig: false } : item,
+      { preferChinese: true, showOrig: nextShowOrig },
+    );
+    if (areBriefFontsReady(fullItemReqs, fontSet)) {
+      if (!item?.hideOrig) return item;
+      changed = true;
+      return { ...item, hideOrig: false };
+    }
+
+    // 主标题本身已就绪(如手机端已有译题的板块条目升为新头条),仅新露出的斜体原题未就绪:保住主标题、暂隐斜体原题
+    const candidateWithPrevZh = prevZh === nextZh
+      ? item
+      : { ...item, snapshot: { ...item.snapshot, title_zh: prevZh } };
+    const candidateTitles = titleView(candidateWithPrevZh?.snapshot || {}, true);
+    if (candidateTitles.orig && nextShowOrig && !prevShowOrig) {
+      const mainOnlyReqs = collectSingleItemTitleRequests(candidateWithPrevZh, {
+        preferChinese: true,
+        showOrig: false,
+      });
+      if (areBriefFontsReady(mainOnlyReqs, fontSet)) {
+        changed = true;
+        return { ...candidateWithPrevZh, hideOrig: true };
+      }
+    }
+
+    if (prevZh !== nextZh) {
+      changed = true;
+      return candidateWithPrevZh;
+    }
+    return item;
   });
 
   return changed ? { ...nextEdition, items: projectedItems } : nextEdition;

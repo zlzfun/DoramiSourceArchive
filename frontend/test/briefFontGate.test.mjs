@@ -12,6 +12,7 @@ import {
   isCoveredByLatinSerif,
   LATIN_SERIF_FAMILY,
   projectReadyBriefEdition,
+  resolveBriefPosterState,
   resolveBriefStaticTitle,
   SERIF_FAMILY,
   settleBriefFonts,
@@ -232,6 +233,57 @@ test('F1:同版删项保持相同锁键不翻转;同版锁思源宋体期间补�
   });
   assert.equal(released, backfilledEdition);
   assert.equal(released.items[1].snapshot.title_zh, '推理内核');
+
+  // R2-F1b:手机端原头条被移除后,已有译题的板块条目升为新头条首次需要显示斜体原题(含西文扩展 Ā),
+  // 若斜体分片尚未就绪,保留已就绪中文主标题并挂 hideOrig: true 暂隐斜体原题,待斜体分片就绪后放开
+  const mobileBeforeDelete = {
+    id: 201,
+    report_date: '2026-12-14',
+    revision: 1,
+    status: 'ready',
+    items: [
+      {
+        id: 10,
+        section: '重大事件',
+        selection_lane: 'breaking',
+        quality_score: 9.5,
+        snapshot: { title: 'Headline alpha', title_zh: '第一头条' },
+      },
+      {
+        id: 20,
+        section: '模型发布',
+        selection_lane: 'quality',
+        quality_score: 8.7,
+        snapshot: { title: 'Āngström article', title_zh: '埃格斯特朗研究' },
+      },
+    ],
+  };
+  const mobileAfterDelete = {
+    ...mobileBeforeDelete,
+    items: [mobileBeforeDelete.items[1]],
+  };
+  let latinExtItalicReady = false;
+  const mobileFontSet = createMockFontSet({
+    initialReady: (descriptor, text) => {
+      if (descriptor.startsWith('italic 400') && text.includes('Ā')) return latinExtItalicReady;
+      return true;
+    },
+  });
+  const mobileProjected = projectReadyBriefEdition(mobileBeforeDelete, mobileAfterDelete, {
+    preferChinese: true,
+    mobile: true,
+    fontSet: mobileFontSet,
+  });
+  assert.equal(mobileProjected.items[0].snapshot.title_zh, '埃格斯特朗研究');
+  assert.equal(mobileProjected.items[0].hideOrig, true, '斜体扩展分片未就绪前暂隐新头条斜体原题');
+
+  latinExtItalicReady = true;
+  const mobileReleased = projectReadyBriefEdition(mobileBeforeDelete, mobileAfterDelete, {
+    preferChinese: true,
+    mobile: true,
+    fontSet: mobileFontSet,
+  });
+  assert.equal(Boolean(mobileReleased.items[0].hideOrig), false);
 });
 
 test('F5:错误态与空版/降级版与 JSX 共享精确单句文案,错误态不漏片、空版不多拉未显示分片', () => {
@@ -274,6 +326,18 @@ test('F5:错误态与空版/降级版与 JSX 共享精确单句文案,错误态�
     degradedHeadlineTitleOf({ interestOnly: false, ratioUnfillable: false, isToday: true }),
     '今天没有达到入选标准的内容',
   );
+
+  // 4. R2-F5:从正文恢复到今天的旧版次(!usesToday && isToday)时,若今日请求已报错而旧版详情仍在途(detailLoading=true),
+  // 必须按 JSX 真实优先级判为 static 错误态(不判成 skeleton),绝不遮住错误文本与「重试」按钮
+  const restoreErrorState = resolveBriefPosterState({
+    loading: false,
+    detailLoading: true,
+    error: '加载今日早报失败，请重试',
+    isToday: true,
+    usesToday: false,
+    hasEdition: false,
+  });
+  assert.deepEqual(restoreErrorState, { kind: 'static', staticTitle: '加载今日早报失败，请重试' });
 });
 
 test('F6 & F8:英文头条 + 数字评分只命中 100 分片不拉 096;历史未排序重大事件与页面选出同一条头条', () => {
@@ -442,7 +506,11 @@ test('样式与组件接线护栏(F2 / F3 / F7):is-font-fallback、显式字体�
   const page = read('../src/components/PersonalBriefPage.jsx');
   assert.doesNotMatch(page, /stageEditionFonts/, '旧暂存表 staged 已退役,杜绝后台预热或取消请求残留 fallback');
   assert.match(page, /if \(!selShowsToday \|\| willHold \|\| sameAsCurrent\) \{\s*\n\s*[^\n]*\n\s*warmBriefFonts\(reqs\);/);
-  assert.match(page, /if \(!order\.adopt\(seq\)\) return data;[\s\S]*if \(timedOutLockKey && stillShowsToday\) setPreSettledKey\(timedOutLockKey\);/);
+  assert.match(page, /if \(currentKey === timedOutLockKey\) setPreSettledKey\(timedOutLockKey\);/);
+  assert.match(page, /if \(preSettledKey && preSettledKey !== targetLockKey\) \{\s*\n\s*setPreSettledKey\(''\);/);
+  assert.match(page, /if \(isRawSkeleton\) \{\s*\n\s*if \(gate\.key !== ''\)/, '离开版期进入详情骨架屏时立即结束旧阅读锁');
+  assert.match(page, /gate\.fallback\s*\n\s*\? rawEdition\s*\n\s*: projectReadyBriefEdition\(gate\.edition, rawEdition/, '切语言等待期间以最新 rawEdition 条目集为底,不复活已删条目');
+  assert.match(page, /const latestReady = areBriefFontsReady\(latest\.reqs\);/, '预算结束时必须核验最新请求集而非仅凭旧请求 mode===ready 短路');
   assert.match(page, /projectReadyBriefEdition\(gate\.edition, rawEdition/);
   assert.match(page, /<TitleFontModeContext\.Provider value=\{fontFallback \? 'fallback' : 'ready'\}>/);
   assert.match(page, /<BriefPeek[^>]*fontFallback=\{fontFallback\}[^>]*preferChinese=\{shownPreferChinese\}/);

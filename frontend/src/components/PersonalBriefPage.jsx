@@ -35,7 +35,7 @@ import {
   emptyEditionTitleOf,
   groupBriefEdition,
   projectReadyBriefEdition,
-  resolveBriefStaticTitle,
+  resolveBriefPosterState,
   sameBriefEdition,
   settleBriefFonts,
   warmBriefFonts,
@@ -138,7 +138,7 @@ function viewOf(item, source, preferChinese, guest = false) {
     sourceName,
     company: source ? resolveCompany(source) : resolveCompany({ source_id: snapshot.source_id, name: sourceName, user_source: true }),
     title: titles.title,
-    titleOrig: titles.orig,
+    titleOrig: item.hideOrig ? '' : titles.orig,
     // 订阅外(v3.54「订阅 ∪ 兴趣」):快照事实 subscribed=false,且当前仍未订阅(订阅后即不再画,不必等重编)
     unsubscribed: snapshot.subscribed === false && !(source && source.subscribed) && !!snapshot.source_id,
   };
@@ -645,7 +645,16 @@ export default function PersonalBriefPage({
       if (!force && readingRef.current && isBriefSwap(todayRef.current, data)) {
         heldTodayRef.current = data;
       } else {
-        if (timedOutLockKey && stillShowsToday) setPreSettledKey(timedOutLockKey);
+        if (timedOutLockKey && stillShowsToday && todayEd) {
+          const currentGuest = guestRef.current;
+          const currentEd = currentGuest ? guestEdition(todayEd) : todayEd;
+          const currentKey = `ed:${editionFontKeyOf(currentEd, {
+            preferChinese: preferChineseRef.current,
+            mobile: mobileRef.current,
+            guest: currentGuest,
+          })}`;
+          if (currentKey === timedOutLockKey) setPreSettledKey(timedOutLockKey);
+        }
         showToday(data, { soft: quiet });
       }
       return data;
@@ -771,7 +780,16 @@ export default function PersonalBriefPage({
             timedOutLockKey = `ed:${editionFontKeyOf(projectedEd, opts)}`;
           }
         }
-        if (timedOutLockKey) setPreSettledKey(timedOutLockKey);
+        if (timedOutLockKey && fetchedEdition) {
+          const currentGuest = guestRef.current;
+          const currentEd = currentGuest ? guestEdition(fetchedEdition) : fetchedEdition;
+          const currentKey = `ed:${editionFontKeyOf(currentEd, {
+            preferChinese: preferChineseRef.current,
+            mobile: mobileRef.current,
+            guest: currentGuest,
+          })}`;
+          if (currentKey === timedOutLockKey) setPreSettledKey(timedOutLockKey);
+        }
         setDetail({ key: viewKey, edition: fetchedEdition, loading: false, error: '' });
       })
       .catch((err) => {
@@ -801,34 +819,29 @@ export default function PersonalBriefPage({
   const status = usesToday ? (todayStatus || rawEdition?.status) : rawEdition?.status;
   // 失败了但系统还会自己重试时也照「编排中」画(issue #343:失败后的重试是自动的,读者面没有重试钮)
   const live = isToday && (LIVE.has(status) || (usesToday && isBriefPreparing(today)));
-  const rawShowEdition = !loading && !detailLoading && !live && !(error && isToday)
-    && !(isToday && todayStatus === 'empty_subscriptions') && !(!usesToday && detail.error)
-    && status !== 'failed' && !!rawEdition;
   const pastDays = useMemo(() => days.filter((day) => day.key !== selDate).slice(0, PAST_CHIPS), [days, selDate]);
   const hasPastDays = pastDays.length > 0;
 
-  // ── 统一字体防跳门控(issue #367,Codex R1 F1/F2/F3/F5) ──
-  // 1. 所有首次上屏的新键(含切换「优先显示中文」、命中 cacheRef 的往期、从往期点「回到今天」、放下 heldToday)统一走同一套门禁:
-  //    内存已就绪 0ms 直出;否则走 BRIEF_FONT_BUDGET_MS(300ms,磁盘缓存通常 <25ms)异步等待,切换同版语言偏好期间保留上一帧版面不闪骨架屏;
-  // 2. 同一锁键阅读期间:已锁 fallback 的版面即使删项也保持 fallback 不翻转;已锁思源宋体的版面若轮询补入未就绪的 title_zh,
-  //    由 projectReadyBriefEdition 暂扣未就绪译题并在后台 warmBriefFonts 完成后无跳动换上。
-  const isRawSkeleton = loading || detailLoading;
-  const staticTitle = useMemo(() => (
-    rawShowEdition
-      ? ''
-      : resolveBriefStaticTitle({
-        loading,
-        detailLoading,
-        error,
-        isToday,
-        todayStatus,
-        live,
-        usesToday,
-        detailError: detail.error,
-        status,
-        hasEdition: !!rawEdition,
-      })
-  ), [rawShowEdition, loading, detailLoading, error, isToday, todayStatus, live, usesToday, detail.error, status, rawEdition]);
+  // ── 统一字体防跳门控(issue #367,Codex R1/R2 F1/F2/F3/F5) ──
+  // 1. 先按 resolveBriefPosterState 单一优先级定出当前应当显示骨架屏、静态说明还是正式版面(防止在途往期骨架遮挡今日错误态);
+  // 2. 所有首次上屏的新键统一走同一套门禁:内存已就绪 0ms 直出;否则走 BRIEF_FONT_BUDGET_MS(300ms)异步等待,离开版期进入新骨架即清空旧锁;
+  // 3. 同版切换语言偏好等待期间以最新条目列表(rawEdition)为底、保留上一帧语言偏好与已就绪标题,既不闪骨架屏也不短暂复活已移除条目。
+  const posterState = useMemo(() => resolveBriefPosterState({
+    loading,
+    detailLoading,
+    error,
+    isToday,
+    todayStatus,
+    live,
+    usesToday,
+    detailError: detail.error,
+    status,
+    hasEdition: !!rawEdition,
+  }), [loading, detailLoading, error, isToday, todayStatus, live, usesToday, detail.error, status, rawEdition]);
+
+  const isRawSkeleton = posterState.kind === 'skeleton';
+  const rawShowEdition = posterState.kind === 'edition';
+  const staticTitle = posterState.staticTitle;
 
   const targetLockKey = isRawSkeleton
     ? ''
@@ -853,7 +866,22 @@ export default function PersonalBriefPage({
     viewKey: '',
   }));
 
-  if (!isRawSkeleton && targetLockKey && gate.key !== targetLockKey) {
+  if (preSettledKey && preSettledKey !== targetLockKey) {
+    setPreSettledKey('');
+  }
+
+  if (isRawSkeleton) {
+    if (gate.key !== '') {
+      setGate({
+        key: '',
+        fallback: false,
+        preferChinese,
+        edition: null,
+        showEdition: false,
+        viewKey: '',
+      });
+    }
+  } else if (targetLockKey && gate.key !== targetLockKey) {
     const readyNow = areBriefFontsReady(targetReqs);
     const preTimedOut = !readyNow && preSettledKey === targetLockKey;
     if (readyNow || preTimedOut) {
@@ -870,7 +898,12 @@ export default function PersonalBriefPage({
   }
 
   const fontSettling = !isRawSkeleton && Boolean(targetLockKey) && gate.key !== targetLockKey;
-  const holdPreviousEdition = fontSettling && rawShowEdition && gate.showEdition && gate.viewKey === viewKey && Boolean(gate.edition);
+  const holdPreviousEdition = fontSettling
+    && rawShowEdition
+    && gate.showEdition
+    && gate.viewKey === viewKey
+    && Boolean(gate.edition)
+    && sameBriefEdition(gate.edition, rawEdition);
   const fontSkeleton = isRawSkeleton || (fontSettling && !holdPreviousEdition);
 
   const shownPreferChinese = holdPreviousEdition ? gate.preferChinese : preferChinese;
@@ -885,7 +918,9 @@ export default function PersonalBriefPage({
     ? areBriefFontsReady(targetReqs)
     : true;
   const edition = holdPreviousEdition
-    ? gate.edition
+    ? (gate.fallback
+      ? rawEdition
+      : projectReadyBriefEdition(gate.edition, rawEdition, { preferChinese: gate.preferChinese, mobile }))
     : (rawShowEdition && !fontSkeleton && !gate.fallback && !rawTargetReady)
       ? projectReadyBriefEdition(gate.edition, rawEdition, { preferChinese: shownPreferChinese, mobile })
       : rawEdition;
@@ -893,6 +928,7 @@ export default function PersonalBriefPage({
   const latestTargetRef = useRef({
     reqs: targetReqs,
     preferChinese,
+    mobile,
     rawShowEdition,
     rawEdition,
     viewKey,
@@ -901,6 +937,7 @@ export default function PersonalBriefPage({
     latestTargetRef.current = {
       reqs: targetReqs,
       preferChinese,
+      mobile,
       rawShowEdition,
       rawEdition,
       viewKey,
@@ -911,18 +948,34 @@ export default function PersonalBriefPage({
     if (!fontSettling || !targetLockKey) return undefined;
     const controller = new AbortController();
     let cancelled = false;
-    settleBriefFonts(latestTargetRef.current.reqs, {
+    const initialSnapshot = latestTargetRef.current;
+    settleBriefFonts(initialSnapshot.reqs, {
       budgetMs: BRIEF_FONT_BUDGET_MS,
       signal: controller.signal,
     }).then((mode) => {
       if (cancelled) return;
       const latest = latestTargetRef.current;
-      const ready = mode === 'ready' || areBriefFontsReady(latest.reqs);
+      const latestReady = areBriefFontsReady(latest.reqs);
+      const initialReady = mode === 'ready' && areBriefFontsReady(initialSnapshot.reqs);
+      const canProjectFromInitial = !latestReady
+        && initialReady
+        && latest.rawShowEdition
+        && initialSnapshot.rawShowEdition
+        && sameBriefEdition(initialSnapshot.rawEdition, latest.rawEdition);
+      const ready = latestReady || canProjectFromInitial;
+      const baselineEdition = !latest.rawShowEdition
+        ? null
+        : canProjectFromInitial
+          ? projectReadyBriefEdition(initialSnapshot.rawEdition, latest.rawEdition, {
+            preferChinese: latest.preferChinese,
+            mobile: latest.mobile,
+          })
+          : latest.rawEdition;
       setGate({
         key: targetLockKey,
         fallback: !ready,
         preferChinese: latest.preferChinese,
-        edition: latest.rawShowEdition ? latest.rawEdition : null,
+        edition: baselineEdition,
         showEdition: latest.rawShowEdition,
         viewKey: latest.viewKey,
       });
@@ -934,8 +987,17 @@ export default function PersonalBriefPage({
   }, [fontSettling, targetLockKey]);
 
   useEffect(() => {
-    if (fontSettling || !rawShowEdition || gate.key !== targetLockKey || gate.fallback) return undefined;
+    if (fontSettling || !rawShowEdition || gate.key !== targetLockKey) return undefined;
     let cancelled = false;
+    if (gate.fallback) {
+      if (gate.edition !== rawEdition) {
+        Promise.resolve().then(() => {
+          if (cancelled) return;
+          setGate((prev) => (prev.key === targetLockKey && prev.edition !== rawEdition ? { ...prev, edition: rawEdition } : prev));
+        });
+      }
+      return () => { cancelled = true; };
+    }
     if (!rawTargetReady) {
       warmBriefFonts(targetReqs).then((ok) => {
         if (cancelled || !ok) return;
