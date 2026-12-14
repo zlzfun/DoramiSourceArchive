@@ -42,9 +42,9 @@ export const MCP_TOOL_GROUPS = [
       },
       {
         name: 'list_favorites',
-        desc: '按内容形态、来源或关键词浏览与检索个人收藏夹。',
+        desc: '按内容形态、来源或多关键词并集浏览与检索个人收藏夹。',
         requiredParams: [],
-        optionalParams: ['shape', 'source_id', 'search', 'limit', 'skip', 'subscription_token'],
+        optionalParams: ['shape', 'source_id', 'search', 'queries', 'limit', 'skip', 'subscription_token'],
         auth: 'feed_token',
       },
     ],

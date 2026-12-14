@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import re
+from contextvars import ContextVar
 from functools import lru_cache
 from itertools import zip_longest
 from typing import Annotated, Any, Iterable, Optional
@@ -157,7 +158,7 @@ MCP_TOOLS_MANIFEST: list[dict[str, str]] = [
     },
     {
         "name": "list_favorites",
-        "description": "按内容形态、来源或关键词浏览与检索当前用户的个人收藏夹（需 dfeed_ 个人聚合令牌）",
+        "description": "按内容形态、来源或多关键词并集浏览与检索当前用户的个人收藏夹（含未过滤总收藏数 total_unfiltered；需 dfeed_ 个人聚合令牌）",
     },
 ]
 
@@ -671,8 +672,91 @@ def _sqlite_primary_score(
         return None
 
 
+@lru_cache(maxsize=1024)
+def _sqlite_norm_cf(raw: Optional[str]) -> str:
+    if not raw:
+        return ""
+    text_val = str(raw)
+    return (normalize_for_search(text_val) or text_val).casefold()
+
+
+_FAV_SEARCHABLE_CACHE: ContextVar[Optional[dict[str, str]]] = ContextVar(
+    "_FAV_SEARCHABLE_CACHE", default=None
+)
+
+
+class _LiteArticleProxy:
+    __slots__ = ("content_type", "source_id", "source_url", "title", "content", "extensions_json")
+
+    def __init__(
+        self,
+        content_type: Optional[str],
+        source_id: Optional[str],
+        source_url: Optional[str],
+        title: Optional[str],
+        content: Optional[str],
+        extensions_json: Optional[str],
+    ) -> None:
+        self.content_type = content_type or ""
+        self.source_id = source_id or ""
+        self.source_url = source_url or ""
+        self.title = title or ""
+        self.content = content or ""
+        self.extensions_json = extensions_json or "{}"
+
+
+def _sqlite_fav_searchable_cf(
+    content_type: Optional[str],
+    source_id: Optional[str],
+    source_url: Optional[str],
+    title: Optional[str],
+    content: Optional[str],
+    extensions_json: Optional[str],
+    aa_status: Optional[str],
+    aa_analyzed_at: Optional[str],
+    aa_summary: Optional[str],
+    article_id: Optional[str] = None,
+) -> str:
+    """汇总收藏单条对外可交付的全部文本字段并做 Unicode 归一化 + casefold：
+    包含标题、经指纹校验的中文译题（title_zh）、可交付正文（#41 受限论文仅含公开摘要）、
+    经指纹校验的推文译文（social_zh）与可交付 AI 摘要（与 ``_extract_ai_summary`` 共用回退规则，绝不读取 #41 私有全文或未校验旧缓存）。"""
+    cache = _FAV_SEARCHABLE_CACHE.get()
+    if cache is not None and article_id and article_id in cache:
+        return cache[article_id]
+
+    proxy = _LiteArticleProxy(content_type, source_id, source_url, title, content, extensions_json)
+    parts: list[str] = [proxy.title, delivery_body(proxy)]
+    t_zh = cached_title(proxy)
+    if t_zh:
+        parts.append(t_zh)
+    if proxy.content_type == "social_post":
+        s_zh = _extract_social_zh(proxy)
+        if isinstance(s_zh, dict):
+            for k in ("text", "quoted"):
+                val = s_zh.get(k)
+                if isinstance(val, str) and val:
+                    parts.append(val)
+    ai_sum = ""
+    if aa_status == "succeeded" or aa_analyzed_at is not None:
+        if aa_summary and str(aa_summary).strip():
+            ai_sum = str(aa_summary).strip()
+    if not ai_sum:
+        ext = delivery_metadata(proxy)
+        if isinstance(ext, dict):
+            s_fallback = ext.get("summary_zh")
+            if isinstance(s_fallback, str) and s_fallback.strip():
+                ai_sum = s_fallback.strip()
+    if ai_sum:
+        parts.append(ai_sum)
+    joined = "\n".join(p for p in parts if p)
+    normalized = (normalize_for_search(joined) or joined).casefold()
+    if cache is not None and article_id:
+        cache[article_id] = normalized
+    return normalized
+
+
 def _ensure_sqlite_utc_fn(session: Session) -> None:
-    """在当前 SQLite 连接上幂等注册确定性微秒级 UTC 归一化与零变量开销分类/主分函数。"""
+    """在当前 SQLite 连接上幂等注册确定性微秒级 UTC 归一化与零变量开销分类/主分/收藏检索函数。"""
     conn = session.connection()
     if conn.dialect.name != "sqlite":
         return
@@ -681,6 +765,9 @@ def _ensure_sqlite_utc_fn(session: Session) -> None:
         raw_driver.create_function("dorami_utc_iso", 1, _to_utc_micro_iso, deterministic=True)
         raw_driver.create_function("dorami_item_kind", 6, _sqlite_item_kind, deterministic=True)
         raw_driver.create_function("dorami_primary_score", 9, _sqlite_primary_score, deterministic=True)
+        raw_driver.create_function("dorami_norm_cf", 1, _sqlite_norm_cf, deterministic=True)
+        raw_driver.create_function("dorami_fav_searchable_cf", 9, _sqlite_fav_searchable_cf, deterministic=True)
+        raw_driver.create_function("dorami_fav_searchable_cf", 10, _sqlite_fav_searchable_cf, deterministic=True)
 
 
 def _has_time_sep(val: str) -> bool:
@@ -2436,7 +2523,7 @@ def _get_personal_brief_impl(
                 "latest_available_date": latest_avail,
                 "edition": None,
                 "fallback_hint": (
-                    "该日期的个人早报尚未编排（MCP 只读接口不触发后台生成）；"
+                    "该日期的个人早报尚未编排（个人早报每日早晨定时自动编排，MCP 只读接口不触发后台生成，切勿据历史期次时间戳推测今日出刊时刻）；"
                     "可传 latest_available_date 查看最近一期，或直接调用 query_interest_matches + get_hot_events 获取最新内容。"
                 ),
             }
@@ -2704,14 +2791,18 @@ def _resolve_active_tags_for_tokens(
     lowered_list = list(lowered_map)
     if not lowered_list:
         return {}, []
+    tokens_json = json.dumps(lowered_list, ensure_ascii=False)
     direct_rows = session.exec(
         select(CmsTagRecord).where(
             CmsTagRecord.status == "active",
-            or_(
-                func.lower(CmsTagRecord.code).in_(lowered_list),
-                func.lower(CmsTagRecord.name_zh).in_(lowered_list),
-                func.lower(CmsTagRecord.name_en).in_(lowered_list),
-            ),
+            text(
+                """EXISTS (
+                    SELECT 1 FROM json_each(:resolve_active_tags_json) AS jtok
+                    WHERE jtok.value = lower(cms_tags.code)
+                       OR jtok.value = lower(cms_tags.name_zh)
+                       OR jtok.value = lower(cms_tags.name_en)
+                )"""
+            ).bindparams(bindparam("resolve_active_tags_json", tokens_json)),
         )
     ).all()
     alias_rows = session.exec(
@@ -2719,7 +2810,7 @@ def _resolve_active_tags_for_tokens(
         .join(CmsTagAliasRecord, CmsTagAliasRecord.tag_id == CmsTagRecord.id)
         .where(
             CmsTagRecord.status == "active",
-            func.lower(CmsTagAliasRecord.alias).in_(lowered_list),
+            _json_in_clause(func.lower(CmsTagAliasRecord.alias), lowered_list, "resolve_active_tag_aliases_json"),
         )
     ).all()
 
@@ -2774,6 +2865,7 @@ def _query_interest_matches_impl(
         allowed_set = set(allowed_sources)
 
         unmatched_tag_codes: list[str] = []
+        active_custom = []
         if tag_codes is None:
             followed_rows = session.exec(
                 select(CmsTagRecord)
@@ -2784,22 +2876,32 @@ def _query_interest_matches_impl(
                 )
             ).all()
             target_tags = {int(t.id): t for t in followed_rows if t.id is not None}
-            use_custom = bool(include_custom)
+            if include_custom:
+                active_custom = custom_interests.list_conditions(session, username, active_only=True)
         else:
             explicit_tokens = list(dict.fromkeys(t.strip() for t in tag_codes if isinstance(t, str) and t.strip()))
             if explicit_tokens:
                 target_tags, unmatched_tag_codes = _resolve_active_tags_for_tokens(session, explicit_tokens)
-                # 显式指定 tag_codes 时严格按指定规范标签筛选，不混入无关自定义兴趣。
-                use_custom = False
+                # 显式指定 tag_codes 时严格按指定规范标签筛选；若 include_custom=True 且某项精确匹配当前用户启用中的自定义兴趣名称，
+                # 自动将该自定义兴趣纳入筛选并从 unmatched_tag_codes 移除（不混入未指定的其余自定义兴趣）。
+                if include_custom:
+                    all_user_custom = custom_interests.list_conditions(session, username, active_only=True)
+                    lowered_explicit = {tok.casefold() for tok in explicit_tokens}
+                    active_custom = [
+                        c for c in all_user_custom
+                        if (c.name or "").strip().casefold() in lowered_explicit
+                    ]
+                    if active_custom:
+                        matched_custom_names = {(c.name or "").strip().casefold() for c in active_custom}
+                        unmatched_tag_codes = [
+                            tok for tok in unmatched_tag_codes
+                            if tok.casefold() not in matched_custom_names
+                        ]
             else:
                 target_tags = {}
-                use_custom = bool(include_custom)
+                if include_custom:
+                    active_custom = custom_interests.list_conditions(session, username, active_only=True)
 
-        active_custom = (
-            custom_interests.list_conditions(session, username, active_only=True)
-            if use_custom
-            else []
-        )
         if tag_codes is None and not target_tags and not active_custom:
             return {
                 "status": "empty_interests",
@@ -2812,7 +2914,7 @@ def _query_interest_matches_impl(
                 ),
             }
 
-        extra_meta = {"unmatched_tag_codes": unmatched_tag_codes} if unmatched_tag_codes else {}
+        extra_meta: dict[str, Any] = {"unmatched_tag_codes": unmatched_tag_codes} if unmatched_tag_codes else {}
         if not allowed_sources:
             return {"status": "success", "count": 0, "days": safe_days, "items": [], **extra_meta}
 
@@ -2830,12 +2932,29 @@ def _query_interest_matches_impl(
         utc_pub_col = func.dorami_utc_iso(ArticleRecord.publish_date)
 
         custom_by_article: dict[str, list[dict[str, Any]]] = {}
-        if use_custom and active_custom:
+        active_custom_ids = [int(c.id) for c in active_custom if c.id is not None]
+        if active_custom_ids:
             from models.custom_interests import (
                 InterestArticleMatchRecord,
+                InterestMatchJobRecord,
+                InterestSemanticScanRecord,
                 UserInterestConditionRecord,
             )
+            from services import accounts as accounts_svc, interest_governance_llm
+            from services.interest_evidence_windows import CONTRACT_VERSION
 
+            base_custom_where = [
+                InterestArticleMatchRecord.owner_username == username,
+                UserInterestConditionRecord.owner_username == username,
+                UserInterestConditionRecord.status == "active",
+                _json_in_clause(UserInterestConditionRecord.id, active_custom_ids, "interest_target_cids_json"),
+                InterestArticleMatchRecord.condition_revision == UserInterestConditionRecord.revision,
+                InterestArticleMatchRecord.matcher_version == custom_interests.MATCHER_VERSION,
+                _source_ids_filter_clause(allowed_sources, "interest_custom_cand_sources_json"),
+                utc_pub_col.is_not(None),
+                utc_pub_col >= cutoff_utc_iso,
+                utc_pub_col <= upper_utc_iso,
+            ]
             cand_q = (
                 select(ArticleRecord.id)
                 .distinct()
@@ -2846,16 +2965,8 @@ def _query_interest_matches_impl(
                 )
                 .join(ArticleRecord, ArticleRecord.id == InterestArticleMatchRecord.article_id)
                 .where(
-                    InterestArticleMatchRecord.owner_username == username,
-                    UserInterestConditionRecord.owner_username == username,
-                    UserInterestConditionRecord.status == "active",
-                    InterestArticleMatchRecord.condition_revision == UserInterestConditionRecord.revision,
-                    InterestArticleMatchRecord.matcher_version == custom_interests.MATCHER_VERSION,
+                    *base_custom_where,
                     InterestArticleMatchRecord.outcome == "core",
-                    _source_ids_filter_clause(allowed_sources, "interest_custom_cand_sources_json"),
-                    utc_pub_col.is_not(None),
-                    utc_pub_col >= cutoff_utc_iso,
-                    utc_pub_col <= upper_utc_iso,
                 )
             )
             if min_score is not None:
@@ -2866,17 +2977,22 @@ def _query_interest_matches_impl(
                     cand_score >= float(min_score),
                 )
             window_custom_aids = [str(aid) for aid in session.exec(cand_q).all() if aid]
+
+            verified_cond_ids_in_window: set[int] = set()
+            snap_cache: dict[Any, Any] = {}
             if window_custom_aids:
-                snap_cache: dict[Any, Any] = {}
                 for match, condition, article in custom_interests.current_matches(
                     session,
                     username,
+                    condition_ids=active_custom_ids,
                     article_ids=window_custom_aids,
                     limit=None,
                     snapshot_cache=snap_cache,
                 ):
                     if article.source_id not in allowed_set:
                         continue
+                    if condition.id is not None:
+                        verified_cond_ids_in_window.add(int(condition.id))
                     try:
                         raw_ev = json.loads(match.evidence_json)
                     except (TypeError, ValueError):
@@ -2895,6 +3011,207 @@ def _query_interest_matches_impl(
                         "method": method,
                         "evidence": sanitized_ev,
                     })
+
+            zero_hit_conds = [
+                c for c in active_custom
+                if c.id is not None and int(c.id) not in verified_cond_ids_in_window
+            ]
+            if zero_hit_conds:
+                user_rec = session.get(UserRecord, username)
+                semantic_ready = bool(
+                    user_rec
+                    and user_rec.is_active
+                    and user_rec.ai_beta_enabled
+                    and accounts_svc.ai_beta_global_enabled(session)
+                    and interest_governance_llm.current_verifier_policy(session) is not None
+                )
+                zero_ids = [int(c.id) for c in zero_hit_conds if c.id is not None]
+                job_pending_cids: set[int] = set()
+                scan_pending_cids: set[int] = set()
+                unknown_cids: set[int] = set()
+                if semantic_ready and zero_ids:
+                    job_rows = session.exec(
+                        select(InterestMatchJobRecord).where(
+                            _json_in_clause(InterestMatchJobRecord.condition_id, zero_ids, "interest_pending_jobs_json")
+                        )
+                    ).all()
+                    rev_by_cid = {int(c.id): int(c.revision) for c in zero_hit_conds if c.id is not None}
+                    for job in job_rows:
+                        cid = int(job.condition_id)
+                        expected_rev = rev_by_cid.get(cid)
+                        if expected_rev is None:
+                            continue
+                        next_utc = _to_utc_micro_iso(job.next_attempt_at) or ""
+                        upd_utc = _to_utc_micro_iso(job.updated_at) or ""
+                        # save_condition 初建/改版任务时 next_attempt_at == updated_at；
+                        # worker 完成一轮耗尽扫描且无待处理页时释放租约、清空 cursor/last_error 并将 next_attempt_at 推后 300s。
+                        if (
+                            int(job.condition_revision) != expected_rev
+                            or bool((job.lease_token or "").strip())
+                            or bool((job.cursor or "").strip())
+                            or bool((job.last_error or "").strip())
+                            or next_utc <= upd_utc
+                        ):
+                            job_pending_cids.add(cid)
+
+                    scan_rows = session.exec(
+                        select(InterestSemanticScanRecord.condition_id)
+                        .distinct()
+                        .select_from(InterestSemanticScanRecord)
+                        .join(
+                            UserInterestConditionRecord,
+                            UserInterestConditionRecord.id == InterestSemanticScanRecord.condition_id,
+                        )
+                        .join(ArticleRecord, ArticleRecord.id == InterestSemanticScanRecord.article_id)
+                        .where(
+                            InterestSemanticScanRecord.owner_username == username,
+                            UserInterestConditionRecord.owner_username == username,
+                            _json_in_clause(UserInterestConditionRecord.id, zero_ids, "interest_pending_scans_cids_json"),
+                            InterestSemanticScanRecord.condition_revision == UserInterestConditionRecord.revision,
+                            InterestSemanticScanRecord.contract_version == CONTRACT_VERSION,
+                            InterestSemanticScanRecord.status.in_(["deferred", "partial"]),
+                            _source_ids_filter_clause(allowed_sources, "interest_pending_scans_sources_json"),
+                            utc_pub_col.is_not(None),
+                            utc_pub_col >= cutoff_utc_iso,
+                            utc_pub_col <= upper_utc_iso,
+                        )
+                    ).all()
+                    scan_pending_cids = {int(cid) for cid in scan_rows if cid is not None}
+
+                    has_pub_transcript = exists(
+                        select(1)
+                        .select_from(PodcastTextPublicationRecord)
+                        .join(
+                            PodcastTextArtifactRecord,
+                            (PodcastTextArtifactRecord.id == PodcastTextPublicationRecord.artifact_id)
+                            & (PodcastTextArtifactRecord.episode_id == PodcastTextPublicationRecord.episode_id)
+                            & (PodcastTextArtifactRecord.kind == PodcastTextPublicationRecord.kind)
+                            & (PodcastTextArtifactRecord.authority_id == PodcastTextPublicationRecord.authority_id),
+                        )
+                        .where(
+                            PodcastTextPublicationRecord.episode_id == ArticleRecord.id,
+                            PodcastTextPublicationRecord.status == "published",
+                            PodcastTextPublicationRecord.published_at.is_not(None),
+                            PodcastTextPublicationRecord.kind.in_(
+                                ["publisher_transcript", "normalized_transcript"]
+                            ),
+                            func.trim(func.coalesce(PodcastTextArtifactRecord.inline_text, ""), _SQL_WS_CHARS) != "",
+                        )
+                    )
+                    scannable_text_pred = or_(
+                        and_(
+                            ArticleRecord.content_type == "podcast_episode",
+                            has_pub_transcript,
+                        ),
+                        and_(
+                            ArticleRecord.content_type != "podcast_episode",
+                            func.trim(func.coalesce(ArticleRecord.content, ""), _SQL_WS_CHARS) != "",
+                        ),
+                    )
+                    ev_method = func.json_extract(InterestArticleMatchRecord.evidence_json, "$.method")
+                    unk_rows = session.exec(
+                        select(InterestArticleMatchRecord.condition_id)
+                        .distinct()
+                        .select_from(InterestArticleMatchRecord)
+                        .join(
+                            UserInterestConditionRecord,
+                            UserInterestConditionRecord.id == InterestArticleMatchRecord.condition_id,
+                        )
+                        .join(ArticleRecord, ArticleRecord.id == InterestArticleMatchRecord.article_id)
+                        .where(
+                            InterestArticleMatchRecord.owner_username == username,
+                            UserInterestConditionRecord.owner_username == username,
+                            _json_in_clause(UserInterestConditionRecord.id, zero_ids, "interest_unknown_cids_json"),
+                            InterestArticleMatchRecord.condition_revision == UserInterestConditionRecord.revision,
+                            InterestArticleMatchRecord.matcher_version == custom_interests.MATCHER_VERSION,
+                            # 无已发布逐字稿的播客单集或空正文条目由 worker 记为 deterministic_title + unknown（无可扫全文），不视为语义待办。
+                            or_(
+                                and_(
+                                    InterestArticleMatchRecord.outcome == "unknown",
+                                    ev_method == "semantic",
+                                ),
+                                and_(
+                                    ev_method == "deterministic_title",
+                                    InterestArticleMatchRecord.outcome.in_(["unknown", "mention"]),
+                                    scannable_text_pred,
+                                ),
+                            ),
+                            _source_ids_filter_clause(allowed_sources, "interest_unknown_sources_json"),
+                            utc_pub_col.is_not(None),
+                            utc_pub_col >= cutoff_utc_iso,
+                            utc_pub_col <= upper_utc_iso,
+                        )
+                    ).all()
+                    unknown_cids = {int(cid) for cid in unk_rows if cid is not None}
+
+                candidate_pending = [
+                    c
+                    for c in zero_hit_conds
+                    if c.name
+                    and c.id is not None
+                    and (
+                        not semantic_ready
+                        or int(c.id) in job_pending_cids
+                        or int(c.id) in scan_pending_cids
+                        or int(c.id) in unknown_cids
+                    )
+                ]
+                if min_score is not None and semantic_ready and candidate_pending:
+                    # 仅对仍处于待扫/部分未决且因 min_score 未返回命中的条件逐篇惰性补验（排除首轮已核验过的 window_custom_aids），找到首篇有效 core 命中即停。
+                    already_checked_aids = set(window_custom_aids)
+                    still_pending = []
+                    for c in candidate_pending:
+                        cid = int(c.id)
+                        low_aids = [
+                            str(aid)
+                            for aid in session.exec(
+                                select(ArticleRecord.id)
+                                .select_from(InterestArticleMatchRecord)
+                                .join(
+                                    UserInterestConditionRecord,
+                                    UserInterestConditionRecord.id == InterestArticleMatchRecord.condition_id,
+                                )
+                                .join(ArticleRecord, ArticleRecord.id == InterestArticleMatchRecord.article_id)
+                                .where(
+                                    InterestArticleMatchRecord.owner_username == username,
+                                    UserInterestConditionRecord.owner_username == username,
+                                    UserInterestConditionRecord.id == cid,
+                                    InterestArticleMatchRecord.condition_revision == UserInterestConditionRecord.revision,
+                                    InterestArticleMatchRecord.matcher_version == custom_interests.MATCHER_VERSION,
+                                    InterestArticleMatchRecord.outcome == "core",
+                                    _source_ids_filter_clause(allowed_sources, "interest_low_score_sources_json"),
+                                    utc_pub_col.is_not(None),
+                                    utc_pub_col >= cutoff_utc_iso,
+                                    utc_pub_col <= upper_utc_iso,
+                                )
+                                .order_by(InterestArticleMatchRecord.updated_at.desc(), InterestArticleMatchRecord.id)
+                            ).all()
+                            if aid and str(aid) not in already_checked_aids
+                        ]
+                        has_verified_core = False
+                        for aid in low_aids:
+                            hits = custom_interests.current_matches(
+                                session,
+                                username,
+                                condition_ids=[cid],
+                                article_ids=[aid],
+                                limit=1,
+                                snapshot_cache=snap_cache,
+                            )
+                            if any(art.source_id in allowed_set for _, _, art in hits):
+                                has_verified_core = True
+                                break
+                        if not has_verified_core:
+                            still_pending.append(c)
+                    candidate_pending = still_pending
+
+                pending_names = list(dict.fromkeys(c.name for c in candidate_pending if c.name))
+                if pending_names:
+                    extra_meta["pending_custom_interests"] = pending_names
+                    extra_meta["custom_interest_hint"] = (
+                        f"自定义兴趣（{'、'.join(pending_names)}）尚在后台语义评估或当前节点未完成语义核验，"
+                        "暂未返回语义命中；可提取其关键词调用 search_articles(queries=[...]) 做全文检索兜底。"
+                    )
 
         match_preds = []
         if target_tags:
@@ -4007,11 +4324,17 @@ def _validate_favorites_params(
     shape: Optional[str],
     source_id: Optional[str],
     search: Optional[str],
+    queries: Optional[list[str]] = None,
     limit: int,
     skip: int,
 ) -> Optional[str]:
-    if _has_nul(shape, source_id, search):
+    if _has_nul(shape, source_id, search, queries):
         return "参数中不得包含空字符 (NUL)"
+    if search is not None and not isinstance(search, str):
+        return "search 必须为字符串"
+    if queries is not None:
+        if not isinstance(queries, (list, tuple)) or any(not isinstance(x, str) for x in queries):
+            return "queries 必须为字符串列表"
     if not _is_strict_int(limit) or not 1 <= int(limit) <= 100:
         return "limit 须在 1 到 100 之间"
     if not _is_strict_int(skip) or int(skip) < 0 or int(skip) > _MAX_SQLITE_INT:
@@ -4019,10 +4342,11 @@ def _validate_favorites_params(
     if shape is not None and str(shape).strip():
         if not source_catalog.normalize_shape(shape):
             return f"shape 取值无效: {shape}（可选值: article, social, podcast）"
-    if search is not None and str(search).strip():
+    query_list = list(queries) if queries is not None else None
+    if _collect_search_terms(search, query_list):
         err = _validate_search_params(
-            query=search,
-            queries=None,
+            query=search or "",
+            queries=query_list,
             source_id=source_id,
             content_type=None,
             kind=None,
@@ -4033,6 +4357,68 @@ def _validate_favorites_params(
     return None
 
 
+def _favorites_terms_match_clause(group_terms: list[str], alias_name: str = "fav_aa"):
+    """使用单 JSON 数组参数 ``json_each`` + 确定性 ``dorami_fav_searchable_cf`` 在收藏夹上做多词组并集匹配。
+
+    - 绑定变量恒为 1 个（即使传入 16 组 × 16 词亦严格兼容 ``SQLITE_LIMIT_VARIABLE_NUMBER = 32``）；
+    - ``instr`` 子串匹配基于完整 Python Unicode 归一化与 ``casefold``，天然免疫 ``%`` / ``_`` 通配符转义歧义；
+    - 完整覆盖标题、指纹校验通过的 ``title_zh`` / ``social_zh``、可交付正文（#41 受限论文仅检索公开摘要，零全文布尔探测）、
+      已落库 AI 摘要及启用中的规范标签/别名。
+    """
+    group_words: list[list[str]] = []
+    for term in group_terms:
+        words = [
+            w
+            for w in ((normalize_for_search(raw) or raw).strip().casefold() for raw in term.split())
+            if w
+        ]
+        deduped = list(dict.fromkeys(words))
+        if deduped:
+            group_words.append(deduped)
+
+    searchable_expr = f"""dorami_fav_searchable_cf(
+        articles.content_type,
+        articles.source_id,
+        articles.source_url,
+        articles.title,
+        articles.content,
+        articles.extensions_json,
+        {alias_name}.status,
+        {alias_name}.analyzed_at,
+        {alias_name}.summary,
+        articles.id
+    )"""
+
+    return text(
+        f"""EXISTS (
+            WITH fav_doc(doc_cf) AS MATERIALIZED (
+                SELECT {searchable_expr}
+            )
+            SELECT 1 FROM fav_doc, json_each(:fav_groups_json) AS grp
+            WHERE NOT EXISTS (
+                SELECT 1 FROM json_each(grp.value) AS sw
+                WHERE instr(fav_doc.doc_cf, sw.value) = 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM article_tag_assignments AS ata
+                      JOIN cms_tags AS ct ON ct.id = ata.tag_id
+                      WHERE ata.article_id = articles.id
+                        AND ct.status = 'active'
+                        AND (
+                            instr(dorami_norm_cf(ct.code), sw.value) > 0
+                            OR instr(dorami_norm_cf(ct.name_zh), sw.value) > 0
+                            OR instr(dorami_norm_cf(ct.name_en), sw.value) > 0
+                            OR EXISTS (
+                                SELECT 1 FROM cms_tag_aliases AS cta
+                                WHERE cta.tag_id = ct.id
+                                  AND instr(dorami_norm_cf(cta.alias), sw.value) > 0
+                            )
+                        )
+                  )
+            )
+        )"""
+    ).bindparams(bindparam("fav_groups_json", json.dumps(group_words, ensure_ascii=False)))
+
+
 def _list_favorites_impl(
     db_sink: DatabaseStorage,
     username: str,
@@ -4040,6 +4426,7 @@ def _list_favorites_impl(
     shape: Optional[str] = None,
     source_id: Optional[str] = None,
     search: Optional[str] = None,
+    queries: Optional[list[str]] = None,
     limit: int = 20,
     skip: int = 0,
 ) -> dict[str, Any]:
@@ -4047,6 +4434,7 @@ def _list_favorites_impl(
         shape=shape,
         source_id=source_id,
         search=search,
+        queries=queries,
         limit=limit,
         skip=skip,
     )
@@ -4057,7 +4445,7 @@ def _list_favorites_impl(
     safe_skip = int(skip)
     norm_shape = source_catalog.normalize_shape(shape) if (shape is not None and str(shape).strip()) else ""
     clean_sid = source_id.strip() if (source_id is not None and source_id.strip()) else None
-    clean_search = search.strip() if (search is not None and search.strip()) else None
+    terms = _collect_search_terms(search, list(queries) if queries is not None else None)
 
     with Session(db_sink.engine) as session:
         fav_sids = [
@@ -4085,6 +4473,7 @@ def _list_favorites_impl(
             return {
                 "status": "success",
                 "total": 0,
+                "total_unfiltered": 0,
                 "count": 0,
                 "skip": safe_skip,
                 "limit": safe_limit,
@@ -4092,65 +4481,97 @@ def _list_favorites_impl(
                 "items": [],
             }
 
-        def _exec_fav_query(*, allow_fts: bool):
-            filters = [
-                ReaderFavoriteRecord.owner_username == username,
-                _source_ids_filter_clause(allowed_fav_sids, "fav_allowed_sources_json"),
-            ]
+        if terms:
+            _ensure_sqlite_utc_fn(session)
+
+        scope_filters = [
+            ReaderFavoriteRecord.owner_username == username,
+            _source_ids_filter_clause(allowed_fav_sids, "fav_allowed_sources_json"),
+        ]
+
+        def _exec_fav_query(active_terms: list[str]):
+            fav_aa = aliased(ArticleAnalysisRecord, name="fav_aa")
+            filters = list(scope_filters)
             if clean_sid:
                 filters.append(ArticleRecord.source_id == clean_sid)
             if norm_shape:
                 filters.append(_mcp_content_shape_condition(norm_shape, session))
+            if active_terms:
+                filters.append(_favorites_terms_match_clause(active_terms, "fav_aa"))
+                matched_id_rows = list(
+                    session.exec(
+                        select(ArticleRecord.id, ReaderFavoriteRecord.created_at)
+                        .select_from(ReaderFavoriteRecord)
+                        .join(ArticleRecord, ReaderFavoriteRecord.article_id == ArticleRecord.id)
+                        .outerjoin(fav_aa, fav_aa.article_id == ArticleRecord.id)
+                        .where(*filters)
+                        .order_by(ReaderFavoriteRecord.created_at.desc(), ArticleRecord.id.desc())
+                    ).all()
+                )
+                total_val = len(matched_id_rows)
+                if total_val == 0 or safe_skip >= total_val:
+                    return total_val, []
+                page_slice = matched_id_rows[safe_skip : safe_skip + safe_limit]
+                records_by_id = {
+                    rec.id: rec
+                    for rec in session.exec(
+                        select(ArticleRecord).where(
+                            _article_ids_filter_clause([aid for aid, _ in page_slice], "fav_page_ids_json")
+                        )
+                    ).all()
+                }
+                page_rows = [
+                    (records_by_id[aid], fav_at)
+                    for aid, fav_at in page_slice
+                    if aid in records_by_id
+                ]
+                return total_val, page_rows
 
-            q_rows = (
-                select(ArticleRecord, ReaderFavoriteRecord.created_at)
-                .select_from(ReaderFavoriteRecord)
-                .join(ArticleRecord, ReaderFavoriteRecord.article_id == ArticleRecord.id)
-            )
             q_cnt = (
                 select(func.count())
                 .select_from(ReaderFavoriteRecord)
                 .join(ArticleRecord, ReaderFavoriteRecord.article_id == ArticleRecord.id)
+                .where(*filters)
             )
-            if clean_search:
-                words = [w for w in clean_search.split() if w]
-                fts_match, short_words = build_search_components(clean_search) if allow_fts else (None, words)
-                if fts_match is not None:
-                    fts_tbl = table(FTS_TABLE, column("rowid"))
-                    rowid_col = literal_column("articles.rowid")
-                    q_rows = q_rows.join(fts_tbl, literal_column(f"{FTS_TABLE}.rowid") == rowid_col)
-                    q_cnt = q_cnt.join(fts_tbl, literal_column(f"{FTS_TABLE}.rowid") == rowid_col)
-                    filters.append(
-                        text(f"{FTS_TABLE} MATCH :fav_fts_q").bindparams(
-                            bindparam("fav_fts_q", fts_match)
-                        )
-                    )
-                    if short_words:
-                        filters.append(_short_words_condition(short_words, "fav_fts"))
-                else:
-                    target_fav_words = short_words or words
-                    if target_fav_words:
-                        filters.append(_short_words_condition(target_fav_words, "fav_sw"))
-
-            total_val = int(session.exec(q_cnt.where(*filters)).one() or 0)
-            page_rows = list(
-                session.exec(
-                    q_rows.where(*filters)
-                    .order_by(ReaderFavoriteRecord.created_at.desc(), ArticleRecord.id.desc())
-                    .offset(safe_skip)
-                    .limit(safe_limit)
-                ).all()
+            total_val = int(session.exec(q_cnt).one() or 0)
+            if total_val == 0 or safe_skip >= total_val:
+                return total_val, []
+            q_rows = (
+                select(ArticleRecord, ReaderFavoriteRecord.created_at)
+                .select_from(ReaderFavoriteRecord)
+                .join(ArticleRecord, ReaderFavoriteRecord.article_id == ArticleRecord.id)
+                .where(*filters)
+                .order_by(ReaderFavoriteRecord.created_at.desc(), ArticleRecord.id.desc())
+                .offset(safe_skip)
+                .limit(safe_limit)
             )
-            return total_val, page_rows
+            return total_val, list(session.exec(q_rows).all())
 
-        use_fts = bool(clean_search and fts_available(session))
+        # 单次 SQL 已由 MATERIALIZED CTE 保证每篇至多调用一次 UDF；仅在单串多词可能触发 AND → OR 二次查询时启用请求级缓存避免保留大文本。
+        may_fallback_or = len(terms) == 1 and len(terms[0].split()) > 1
+        cache_token = _FAV_SEARCHABLE_CACHE.set({}) if may_fallback_or else None
         try:
-            total, rows = _exec_fav_query(allow_fts=use_fts)
-        except Exception as exc:  # noqa: BLE001
-            if not use_fts:
-                raise
-            logger.warning("MCP 收藏夹 FTS 查询失败，降级 LIKE：%s", exc)
-            total, rows = _exec_fav_query(allow_fts=False)
+            total, rows = _exec_fav_query(terms)
+            if total == 0 and len(terms) == 1 and len(terms[0].split()) > 1:
+                sub_words = [w for w in dict.fromkeys(terms[0].split()) if w]
+                if len(sub_words) > 1:
+                    total, rows = _exec_fav_query(sub_words)
+        finally:
+            if cache_token is not None:
+                _FAV_SEARCHABLE_CACHE.reset(cache_token)
+
+        if not clean_sid and not norm_shape and not terms:
+            total_unfiltered = total
+        else:
+            total_unfiltered = int(
+                session.exec(
+                    select(func.count())
+                    .select_from(ReaderFavoriteRecord)
+                    .join(ArticleRecord, ReaderFavoriteRecord.article_id == ArticleRecord.id)
+                    .where(*scope_filters)
+                ).one()
+                or 0
+            )
 
         records = [rec for rec, _ in rows]
         analyses, tags_by_id, source_kinds, source_names = _batch_load_intelligence(session, records)
@@ -4163,8 +4584,8 @@ def _list_favorites_impl(
             tags=tags_by_id.get(rec.id, []),
             source_kinds=source_kinds,
             source_names=source_names,
-            include_snippet=bool(clean_search),
-            search_terms=[clean_search] if clean_search else None,
+            include_snippet=bool(terms),
+            search_terms=terms or None,
         )
         summary_item["favorited_at"] = fav_at
         items.append(summary_item)
@@ -4172,6 +4593,7 @@ def _list_favorites_impl(
     return {
         "status": "success",
         "total": total,
+        "total_unfiltered": total_unfiltered,
         "count": len(items),
         "skip": safe_skip,
         "limit": safe_limit,
@@ -4554,9 +4976,11 @@ def build_mcp_app(
 
     @mcp.tool(annotations=_READONLY_ANNOTATIONS)
     async def get_my_preferences(subscription_token: Optional[str] = None) -> dict:
-        """读取当前令牌所属用户的阅读偏好画像：真实订阅来源清单、已关注的规范兴趣标签（Taxonomy）、
+        """读取当前令牌所属用户的阅读偏好画像：真实订阅来源清单、已设置的规范兴趣标签（Taxonomy）、
         自定义语义兴趣条件，以及今日个人早报的启用与就绪状态。
-        回答「有哪些我关心的 AI 内容」时建议先调用本工具了解用户关注方向。需携带 dfeed_ 个人聚合令牌。
+        - 调用边界：仅在问题涉及个人偏好（如「有哪些我关心的 AI 内容」「我的订阅/兴趣/早报状态」）时调用；
+          明确查询全站热点事件、官方精选日报/周榜或按已知关键词检索文章/播客时无需前置调用。
+        - 鉴权：需携带 dfeed_ 个人聚合令牌。
         """
         effective_token = subscription_token or _token_from_header()
 
@@ -4581,7 +5005,8 @@ def build_mcp_app(
         subscription_token: Optional[str] = None,
     ) -> dict:
         """纯只读获取指定日期（默认今日 YYYY-MM-DD）已编排落库的个人定制早报（含重大事件、各体裁新闻分区、深度阅读、播客精选）。
-        - report_date: 可选 YYYY-MM-DD；当日尚未生成时返回 status="not_started" 与 latest_available_date（绝不触发后台生成或模型调用）。
+        - report_date: 可选 YYYY-MM-DD；个人早报每日早晨定时自动编排，当日尚未生成时返回 status="not_started" 与 latest_available_date
+          （绝不触发后台生成或模型调用，也切勿据历史期次的内部时间戳推测今日出刊时刻）。
         - section: 可选按板块名（如 "重大事件"、"学术论文"、"深度阅读"、"播客精选"）或通道名（breaking, interest, quality, read, listen）过滤。
         - 鉴权：需携带 dfeed_ 个人聚合令牌。
         """
@@ -4621,7 +5046,8 @@ def build_mcp_app(
     ) -> dict:
         """跨全站公开可见源（不局限于用户已订阅来源）检索近期命中用户兴趣的高相关度内容，附命中标签/自定义兴趣依据。
         - tag_codes: 不传时默认查询当前用户已保存的规范兴趣标签（并按 include_custom 并入启用中的自定义兴趣）；
-          显式传入标签代码/中英文名/别名列表（如 ["topic.agent", "具身智能"]）时严格按指定规范标签检索。
+          显式传入列表时按指定规范标签代码/中英文名/别名（如 ["topic.ai-agents", "具身智能"]）或启用中的自定义兴趣名称筛选
+          （不要把零散自由检索词拆入 tag_codes；若自定义兴趣刚创建尚在后台语义评估，请按返回的 pending_custom_interests 提示改用 search_articles(queries=[...]) 兜底）。
         - days: 回溯天数（1–90，默认 7）；min_score: 主分下限；sort_by: recent（默认）或 score；limit: 1–100。
         - 鉴权：需携带 dfeed_ 个人聚合令牌。
         """
@@ -4748,13 +5174,15 @@ def build_mcp_app(
         shape: Optional[str] = None,
         source_id: Optional[str] = None,
         search: Optional[str] = None,
+        queries: Optional[list[str]] = None,
         limit: _McpInt = 20,
         skip: _McpInt = 0,
         subscription_token: Optional[str] = None,
     ) -> dict:
-        """浏览或搜索当前用户在哆啦美收藏的内容（按收藏时间倒序，含双评分、AI 摘要、中文译题与 favorited_at）。
-        - shape: 可选内容形态过滤（article, social, podcast）。
-        - source_id: 可选按特定来源过滤；search: 可选关键词全文搜索（支持 <3 字短词）。
+        """浏览或搜索当前用户在哆啦美收藏的内容（按收藏时间倒序，含双评分、AI 摘要、中文译题、favorited_at 与未过滤总收藏数 total_unfiltered）。
+        - 检索策略：按宽泛主题或跨中英文分类整理收藏时，优先不传 search/queries 先调用 list_favorites(limit=100) 拉取首批并在上下文中筛选；若返回 next_skip 非空（需覆盖全部 total_unfiltered 条收藏时），继续传 skip=next_skip 翻至末页避免漏项。
+          需按词检索时推荐传 queries 中英文同义词列表（如 ["MoE", "缓存", "Prefix Cache"]，并集匹配标题、可交付正文、AI 摘要与标签，支持 <3 字短词），切勿拆成多次单关键词调用。
+        - shape: 可选内容形态过滤（article, social, podcast）；source_id: 可选按特定来源过滤。
         - limit: 1–100（默认 20）；skip: 分页偏移（默认 0）。需携带 dfeed_ 个人聚合令牌。
         """
         effective_token = subscription_token or _token_from_header()
@@ -4768,6 +5196,7 @@ def build_mcp_app(
                 shape=shape,
                 source_id=source_id,
                 search=search,
+                queries=queries,
                 limit=limit,
                 skip=skip,
             )
@@ -4781,6 +5210,7 @@ def build_mcp_app(
                 shape=shape,
                 source_id=source_id,
                 search=search,
+                queries=queries,
                 limit=limit,
                 skip=skip,
             )

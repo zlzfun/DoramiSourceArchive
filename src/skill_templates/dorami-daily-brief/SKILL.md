@@ -21,10 +21,10 @@ When `dorami-archive` MCP tools are available in your environment:
 
 | Category | Tool | Scope & Purpose |
 |---|---|---|
-| **Personal Radar** (`dfeed_`) | `get_my_preferences()` | Inspect the user's subscribed sources, followed Taxonomy interest tags, custom semantic interests, and today's personal brief readiness |
-| **Personal Radar** (`dfeed_`) | `get_personal_brief(report_date, section)` | Fetch the user's pre-curated personal morning brief (`重大事件` / news sections / `深度阅读` / `播客精选`, read-only) |
+| **Personal Radar** (`dfeed_`) | `get_my_preferences()` | Inspect the user's subscribed sources, followed Taxonomy interest tags, custom semantic interests, and today's personal brief readiness (call only for personalized questions; skip on direct global hot-events, public curated-digest, or explicit keyword/podcast queries) |
+| **Personal Radar** (`dfeed_`) | `get_personal_brief(report_date, section)` | Fetch the user's pre-curated personal morning brief (`重大事件` / news sections / `深度阅读` / `播客精选`, read-only; auto-curated daily in the morning — never extrapolate today's release time from historical edition timestamps) |
 | **Personal Radar** (`dfeed_`) | `query_interest_matches(tag_codes, include_custom, days, min_score, sort_by, limit)` | Find recent high-relevance matches for the user's interests across **all public visible sources** (not limited to subscriptions) |
-| **Personal Radar** (`dfeed_`) | `list_favorites(shape, source_id, search, limit, skip)` | Browse or search the user's bookmarked articles, social posts, and podcast episodes |
+| **Personal Radar** (`dfeed_`) | `list_favorites(shape, source_id, search, queries, limit, skip)` | Browse or search the user's bookmarked articles, social posts, and podcast episodes (`total_unfiltered` included; prefer unfiltered `limit=100` first — paging via `skip=next_skip` until `next_skip` is `null` when organizing all bookmarks — or bilingual `queries=[...]`) |
 | **Global Radar** (`dfeed_`) | `get_hot_events(window_hours, limit, include_members)` | Fetch the platform-wide multi-source corroborated Hot Events board (e.g. `window_hours=48` for the last 2 days) |
 | **Global Radar** (`dfeed_`) | `get_event_detail(event_id, window_hours)` | Inspect all visible coverage, prior story arc, and follow-ups for one hot event |
 | **Global Radar** (`dfeed_`) | `get_curated_digest(flow, edition_key)` | Read platform-curated editions: `flow="daily_brief"` (公共日报) or `flow="trending_picks"` (GitHub 本周精选) |
@@ -61,8 +61,9 @@ Choose the lightest workflow matching what the user asked:
 ### Playbook A — "What do I care about?" (`有哪些我关心的 AI 内容` / `我的关注最近有什么新动态`)
 1. Call `get_my_preferences()` to see the user's followed Taxonomy tags, custom interests, and `personal_brief.today_status`.
 2. If `today_status` is `ready` or `degraded`, call `get_personal_brief()` for today's curated edition; for multi-day or real-time updates (or when `today_status` is `not_started` / `disabled`), call `query_interest_matches(days=7, sort_by="score", limit=20)` + `get_hot_events(window_hours=48, limit=5)`.
-3. If the user hasn't configured interests yet (`status="empty_interests"`), fall back to `get_hot_events(window_hours=48)` + `browse_articles(min_score=7.0, sort_by="score", limit=15)` and mention they can add interest tags in Dorami.
-4. Present findings grouped by the user's interest themes, citing source names, dates, scores, and links.
+3. If `query_interest_matches` reports `pending_custom_interests` (a newly saved custom semantic interest is still awaiting background semantic verification), extract its core bilingual keywords and run `search_articles(queries=[...], sort_by="score", top_k=10)` as a fallback — never pass loose free-text keywords into `tag_codes`.
+4. If the user hasn't configured interests yet (`status="empty_interests"`), fall back to `get_hot_events(window_hours=48)` + `browse_articles(min_score=7.0, sort_by="score", limit=15)` and mention they can add interest tags in Dorami.
+5. Present findings grouped by the user's interest themes, citing source names, dates, scores, and links.
 
 ### Playbook B — Daily Briefing / Curated Roundup (`今天有什么新内容` / `生成今天的日报` / `本周 GitHub 精选`)
 1. **Quick curated read**: If the user wants today's ready-made briefing or weekly GitHub picks, call `get_personal_brief(report_date=...)` and/or `get_curated_digest(flow="daily_brief" | "trending_picks", edition_key=...)`.
@@ -73,8 +74,8 @@ Choose the lightest workflow matching what the user asked:
    - Deduplicate same-event coverage, categorize, and format using **Section 3** below.
 
 ### Playbook C — Topic Deep Dive & Podcast / Bookmark Lookup (`调研具身智能` / `播客里怎么评价 RL` / `我收藏的 Agent 文章`)
-1. Expand the topic into bilingual synonyms `queries=["具身智能", "embodied AI", "VLA", "robotics"]` so Chinese and English sources recall together.
-2. Run `search_articles(queries=..., sort_by="score", top_k=15)` and `search_podcast_transcripts(queries=..., top_k=5)` (or `list_favorites(search=...)` when the user asks about saved items).
+1. Expand the topic into bilingual synonyms `queries=["具身智能", "embodied AI", "VLA", "robotics"]` so Chinese and English sources recall together. Skip `get_my_preferences()` on direct topic, podcast, or bookmark lookups unless the user also asks to tailor results to their profile.
+2. For archive/podcast research, run `search_articles(queries=..., sort_by="score", top_k=15)` and `search_podcast_transcripts(queries=..., top_k=5)`. For bookmark lookups (`list_favorites`), prefer calling `list_favorites(limit=100)` unfiltered first when categorizing across broad or bilingual topics (if `next_skip` is non-null and the user asked to organize all bookmarks, continue paging with `skip=next_skip` until `next_skip` is `null` so none of the `total_unfiltered` items are missed), or pass a single bilingual union `list_favorites(queries=[...], limit=100)` instead of issuing multiple single-word calls.
 3. Inspect key primary papers/blogs with `get_article(article_id)` and synthesize a grounded, source-linked analysis distinguishing article facts from spoken podcast viewpoints.
 
 ---
