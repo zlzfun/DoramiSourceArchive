@@ -50,3 +50,4 @@
   - **F4(P2 · 收藏多词检索逐词重复调用 `dorami_fav_searchable_cf` 且 `total=0` 仍执行取页查询)**:SQL 内用 `WITH fav_doc(doc_cf) AS MATERIALIZED` 保证单查询每篇至多求值一次、单轮先查匹配 `(id, created_at)` 再仅对当页主键取文章并在 `total=0` / `skip>=total` 时跳过取页,配合请求级 `ContextVar` 按 `article_id` 复用归一化文本(50 篇收藏 × 16 组未命中查询由 1,600 次调用降至 50 次);
   - **F5(P2 · `min_score` 过滤后仍全量核验低分 `core` 候选)**:恢复 `cand_q` 上的 `min_score` SQL 预筛,仅对仍处于待决态的零返回条件按需逐篇补验并在命中首篇有效 `core` 时立即短路停止;
   - **F6(P2 · `limit=50` 称为「一次拉全」致超页收藏整理漏项)**:工具 docstring 与 `SKILL.md` 改为推荐首批 `limit=100` 并在 `next_skip` 非空时沿 `skip=next_skip` 翻至末页。
+- **R2 复检(基准 `b79f6eae`)**:F2 / F3 / F6 通过;补齐 3 项细节收敛:① F1 可扫描文本判定改用全量 29 个 Unicode 空白码位 `func.trim(..., _SQL_WS_CHARS)` 与 worker `text.strip()` 完全对齐(覆盖仅含 `\n\t\r\u3000` 的空壳正文与空白逐字稿产物);② F5 `min_score` 惰性补验排除首轮已批量核验过的 `window_custom_aids`,消除高分过期指纹候选的二次逐篇重复查询;③ F4 请求级 `ContextVar` 缓存仅在单串多词可能触发 `AND → OR` 回退时启用,避免单词或多组查询无谓驻留长正文副本。

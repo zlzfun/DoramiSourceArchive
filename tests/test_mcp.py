@@ -5407,6 +5407,20 @@ def test_issue_368_favorites_multi_queries_custom_interest_name_and_pending_hint
             ))
 
         quote_kv = "TurboQuant-3bit compresses 32K KV Cache from 16.4 GB to 3.1 GB."
+        # F1 R2 回归：正文仅含换行/制表符/全角空格（无普通 ASCII 空格）的条目，worker 按 text.strip()=='' 记为 deterministic_title + unknown，
+        # MCP 必须采用全量 29 个 Unicode 空白码位 trim 口径，不得将其误判为待扫描正文而长报 pending！
+        session.add(ArticleRecord(
+            id="ws_only_art_368",
+            title="Whitespace Only Stub 368",
+            source_id="pub_blog_368",
+            content_type="rss_article",
+            source_url="https://example.test/wsonly368",
+            publish_date=recent_iso,
+            fetched_date=now_iso,
+            has_content=False,
+            content="\n\t\r\u3000\n\t",
+            extensions_json="{}",
+        ))
         art_kv = ArticleRecord(
             id="int_kv_core_368",
             title="TurboQuant-3bit Released",
@@ -5850,6 +5864,62 @@ def test_issue_368_favorites_multi_queries_custom_interest_name_and_pending_hint
     assert perf_int_res["items"] == []
     assert "pending_custom_interests" not in perf_int_res
     assert len(verified_articles) <= 1
+
+    # F5 R2 回归：30 篇分数已达 min_score 但因分析更新导致指纹失效的 core 候选在首轮已批量核验过，补验循环绝不二次重复逐篇查询！
+    with Session(perf_sink.engine) as session:
+        cond_stale_high = custom_interests.save_condition(
+            session,
+            "perf_u",
+            custom_interests.ConditionInput(
+                name="高分过期指纹条件",
+                condition=custom_interests.ConditionAST(all_of=[{"any_of": ["StaleHigh"]}]),
+            ),
+        )
+        session.flush()
+        for i in range(30):
+            aid = f"perf_art_{i:02d}"
+            aa_row = session.get(ArticleAnalysisRecord, aid)
+            aa_row.quality_score = 9.8
+            aa_row.content_value = 9.8
+            session.add(aa_row)
+            session.add(InterestArticleMatchRecord(
+                owner_username="perf_u",
+                condition_id=int(cond_stale_high.id),
+                condition_revision=int(cond_stale_high.revision),
+                article_id=aid,
+                fingerprint="stale_fp_0000",
+                matcher_version=custom_interests.MATCHER_VERSION,
+                outcome="core",
+                evidence_json=json.dumps({
+                    "method": "semantic",
+                    "scope": "main",
+                    "verifier_policy": policy_perf,
+                    "evidence_binding_version": 2,
+                    "evidence": [{"kind": "text", "quote": f"LowScoreCore benchmark note number {i} with detailed measurements."}],
+                }),
+                updated_at=now_iso,
+            ))
+        session.commit()
+
+    orig_current_matches = custom_interests.current_matches
+    cm_calls = 0
+
+    def _counted_cm(*args, **kwargs):
+        nonlocal cm_calls
+        cm_calls += 1
+        return orig_current_matches(*args, **kwargs)
+
+    monkeypatch.setattr(custom_interests, "current_matches", _counted_cm)
+    stale_high_res = mcp_mod._query_interest_matches_impl(
+        perf_sink,
+        "perf_u",
+        tag_codes=["高分过期指纹条件"],
+        min_score=9.5,
+        limit=5,
+    )
+    assert stale_high_res["items"] == []
+    assert stale_high_res["pending_custom_interests"] == ["高分过期指纹条件"]
+    assert cm_calls == 1
 
     # D. P2 / F6 提示词与分页说明边界检查
     pb_not_started = _tool_json(run(mcp.call_tool("get_personal_brief", {

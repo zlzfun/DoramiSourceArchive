@@ -3079,13 +3079,23 @@ def _query_interest_matches_impl(
                     scan_pending_cids = {int(cid) for cid in scan_rows if cid is not None}
 
                     has_pub_transcript = exists(
-                        select(1).where(
+                        select(1)
+                        .select_from(PodcastTextPublicationRecord)
+                        .join(
+                            PodcastTextArtifactRecord,
+                            (PodcastTextArtifactRecord.id == PodcastTextPublicationRecord.artifact_id)
+                            & (PodcastTextArtifactRecord.episode_id == PodcastTextPublicationRecord.episode_id)
+                            & (PodcastTextArtifactRecord.kind == PodcastTextPublicationRecord.kind)
+                            & (PodcastTextArtifactRecord.authority_id == PodcastTextPublicationRecord.authority_id),
+                        )
+                        .where(
                             PodcastTextPublicationRecord.episode_id == ArticleRecord.id,
                             PodcastTextPublicationRecord.status == "published",
                             PodcastTextPublicationRecord.published_at.is_not(None),
                             PodcastTextPublicationRecord.kind.in_(
                                 ["publisher_transcript", "normalized_transcript"]
                             ),
+                            func.trim(func.coalesce(PodcastTextArtifactRecord.inline_text, ""), _SQL_WS_CHARS) != "",
                         )
                     )
                     scannable_text_pred = or_(
@@ -3095,7 +3105,7 @@ def _query_interest_matches_impl(
                         ),
                         and_(
                             ArticleRecord.content_type != "podcast_episode",
-                            func.trim(func.coalesce(ArticleRecord.content, "")) != "",
+                            func.trim(func.coalesce(ArticleRecord.content, ""), _SQL_WS_CHARS) != "",
                         ),
                     )
                     ev_method = func.json_extract(InterestArticleMatchRecord.evidence_json, "$.method")
@@ -3147,7 +3157,8 @@ def _query_interest_matches_impl(
                     )
                 ]
                 if min_score is not None and semantic_ready and candidate_pending:
-                    # 仅对仍处于待扫/部分未决且因 min_score 未返回命中的条件逐篇惰性补验，找到首篇有效 core 命中即停。
+                    # 仅对仍处于待扫/部分未决且因 min_score 未返回命中的条件逐篇惰性补验（排除首轮已核验过的 window_custom_aids），找到首篇有效 core 命中即停。
+                    already_checked_aids = set(window_custom_aids)
                     still_pending = []
                     for c in candidate_pending:
                         cid = int(c.id)
@@ -3175,7 +3186,7 @@ def _query_interest_matches_impl(
                                 )
                                 .order_by(InterestArticleMatchRecord.updated_at.desc(), InterestArticleMatchRecord.id)
                             ).all()
-                            if aid
+                            if aid and str(aid) not in already_checked_aids
                         ]
                         has_verified_core = False
                         for aid in low_aids:
@@ -4536,7 +4547,9 @@ def _list_favorites_impl(
             )
             return total_val, list(session.exec(q_rows).all())
 
-        cache_token = _FAV_SEARCHABLE_CACHE.set({}) if terms else None
+        # 单次 SQL 已由 MATERIALIZED CTE 保证每篇至多调用一次 UDF；仅在单串多词可能触发 AND → OR 二次查询时启用请求级缓存避免保留大文本。
+        may_fallback_or = len(terms) == 1 and len(terms[0].split()) > 1
+        cache_token = _FAV_SEARCHABLE_CACHE.set({}) if may_fallback_or else None
         try:
             total, rows = _exec_fav_query(terms)
             if total == 0 and len(terms) == 1 and len(terms[0].split()) > 1:
