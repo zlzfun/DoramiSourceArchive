@@ -41,12 +41,15 @@ ITEM_KEYS = {
 LATEST_KEYS = {"article_id", "title", "title_zh", "source_id", "source_name", "published_at"}
 REPRESENTATIVE_KEYS = {"article_id", "title", "source_id", "source_name", "source_role", "url", "publish_date"}
 PUBLISHER_KEYS = {"key", "name", "count", "source_id"}
-STORY_KEYS = {"follows_event_id", "follows_title"}
+STORY_KEYS = {
+    "follows_event_id", "follows_title", "follows_first_report_at",
+    "origin_event_id", "origin_title", "origin_first_report_at",
+}
 MEMBER_KEYS = {
     "article_id", "title", "title_zh", "source_id", "source_name", "source_role", "content_shape",
     "url", "publish_date", "report_at", "published_at", "publisher_key", "is_representative", "summary",
 }
-FOLLOWUP_KEYS = {"event_id", "title", "first_seen_at"}
+FOLLOWUP_KEYS = {"event_id", "title", "first_seen_at", "first_report_at", "publishers", "members"}
 DETAIL_KEYS = ITEM_KEYS | {"members", "followups", "merged_into"}
 # 令牌化交付口(issue #310):读者面字段原样下发,外面包一层 feed 家族的 status / count。
 FEED_BOARD_KEYS = BOARD_KEYS | {"status", "count"}
@@ -194,17 +197,35 @@ def test_reader_board_and_detail_match_contract(monkeypatch, tmp_path):
         assert client.get(f"/api/reader/events/{ids['week']}?window_hours=0").status_code == 400
         assert len(body["members"]) == 3 and sum(member["is_representative"] for member in body["members"]) == 1
         followup_title = client.get(f"/api/reader/events/{ids['followup']}").json()["title"]
-        assert body["followups"] == [
-            {"event_id": ids["followup"], "title": followup_title, "first_seen_at": _iso(1)}
-        ]
         assert all(set(item) == FOLLOWUP_KEYS for item in body["followups"])
+        assert [
+            {k: v for k, v in item.items() if k not in {"publishers", "members"}}
+            for item in body["followups"]
+        ] == [
+            {
+                "event_id": ids["followup"],
+                "title": followup_title,
+                "first_seen_at": _iso(1),
+                "first_report_at": _iso(1),
+            }
+        ]
+        assert all(set(p) == PUBLISHER_KEYS for p in body["followups"][0]["publishers"])
+        assert [m["article_id"] for m in body["followups"][0]["members"]] == ["f1"]
+        assert all(set(m) == MEMBER_KEYS and m["is_representative"] is False for m in body["followups"][0]["members"])
 
         via_old = client.get(f"/api/reader/events/{ids['old']}")
         assert via_old.status_code == 200
         assert via_old.json()["event_id"] == ids["hot"] and via_old.json()["merged_into"] == ids["hot"]
 
         follow = client.get(f"/api/reader/events/{ids['followup']}").json()
-        assert follow["story"] == {"follows_event_id": ids["hot"], "follows_title": body["title"]}
+        assert follow["story"] == {
+            "follows_event_id": ids["hot"],
+            "follows_title": body["title"],
+            "follows_first_report_at": _iso(2),
+            "origin_event_id": ids["hot"],
+            "origin_title": body["title"],
+            "origin_first_report_at": _iso(2),
+        }
         assert follow["rank"] is None  # 单主体不上榜但可按 ID 查
 
         assert client.get("/api/reader/events/999999").status_code == 404
@@ -454,3 +475,51 @@ def test_public_feed_events_never_deliver_hidden_sources(monkeypatch, tmp_path):
         assert {member["article_id"] for member in detail["members"]} == {"h1", "h3"}
         week = client.get(f"/api/public/feed/events/{ids['week']}", headers=_bearer(token)).json()["event"]
         assert week["rank"] is None and {member["source_id"] for member in week["members"]} == {"media-a"}
+
+
+def test_event_detail_followups_carry_visible_members_for_unified_timeline(monkeypatch, tmp_path):
+    """issue #366:事件详情 followups 附带读者可见成员与非临时主体列表供前端合并时间线,临时源计篇数不计报道家数。"""
+    from models.db import SourceConfigRecord
+
+    app_module = _setup_app(monkeypatch, tmp_path)
+    ids = _seed(app_module.db_sink.engine)
+    with Session(app_module.db_sink.engine) as session:
+        session.add(SourceConfigRecord(
+            source_id="prov-push", name="临时源", source_type="rss",
+            admission_status="provisional", is_active=True,
+            config_json="{}", created_at=_iso(1), updated_at=_iso(1),
+        ))
+        prov_ev = EventRecord(
+            status="open", title="Provisional followup", title_source="representative",
+            representative_article_id="prov-a1", member_count=1, publisher_count=0,
+            follows_event_id=ids["hot"], story_id=ids["hot"],
+            first_seen_at=_iso(0.5), last_member_at=_iso(0.5),
+            assignment_version="event-assign-v2", created_at=_iso(0.5), updated_at=_iso(0.5),
+        )
+        session.add(prov_ev)
+        session.add(ArticleRecord(
+            id="prov-a1", title="Provisional report", content_type="rss_article",
+            source_id="prov-push", source_url="https://example.test/prov-a1",
+            publish_date=_iso(0.5), fetched_date=_iso(0.5), has_content=True, content="body",
+        ))
+        session.flush()
+        session.add(EventMemberRecord(
+            event_id=prov_ev.id, article_id="prov-a1", publisher_key="prov-push",
+            report_at=_iso(0.5), first_seen_at=_iso(0.5), assigned_by="llm",
+            is_representative=True, created_at=_iso(0.5),
+        ))
+        session.commit()
+    with TestClient(app_module.app) as client:
+        _login(client, "user", "user")
+        hot_detail = client.get(f"/api/reader/events/{ids['hot']}").json()
+        assert len(hot_detail["followups"]) == 2
+        fup, prov_fup = hot_detail["followups"]
+        assert set(fup) == FOLLOWUP_KEYS and set(prov_fup) == FOLLOWUP_KEYS
+        assert fup["event_id"] == ids["followup"]
+        assert [p["key"] for p in fup["publishers"]] == ["media-f"]
+        assert [m["article_id"] for m in fup["members"]] == ["f1"]
+        assert all(m["is_representative"] is False for m in fup["members"])
+        assert prov_fup["publishers"] == []
+        assert [m["article_id"] for m in prov_fup["members"]] == ["prov-a1"]
+
+

@@ -11,6 +11,7 @@ import {
   eventKicker,
   eventMetaParts,
   eventMovement,
+  eventStoryLinks,
   eventWindowHours,
   firstReportAt,
   latestUpdate,
@@ -216,4 +217,104 @@ test('行可悬停:点击由 <li> 接住、内容不再整片关指针;播客分
   assert.match(page, /title=\{scoreNote\}/);
   const css = read('../src/index.css');
   assert.ok(!/\.rk-side \{[^}]*pointer-events: none/.test(css), '.rk-side 不应再整片关指针(挡住 title)');
+});
+
+test('事件详情统一时间线与单跳前序回溯:后续事件成员自动合入时间线、不再单设后续进展分区', () => {
+  assert.deepEqual(eventStoryLinks(null), []);
+  assert.deepEqual(eventStoryLinks({ event_id: 10, story: {} }), []);
+  // 单跳与多跳均只保留单一「前序事件」直溯起初事件(origin 优先)
+  assert.deepEqual(
+    eventStoryLinks({
+      event_id: 30,
+      story: {
+        origin_event_id: 10,
+        origin_title: '起初发布',
+        origin_first_report_at: '2026-10-10T01:00:00Z',
+        follows_event_id: 20,
+        follows_title: '中期降价',
+        follows_first_report_at: '2026-10-20T01:00:00Z',
+      },
+    }, NOW),
+    [{ kind: 'origin', label: '前序事件', event_id: 10, title: '起初发布', date: '10月10日' }],
+  );
+  assert.deepEqual(eventStoryLinks({ event_id: 10, story: { origin_event_id: 10, origin_title: '自身' } }, NOW), []);
+
+  const withFollowups = {
+    ...DETAIL,
+    followups: [
+      {
+        event_id: 590,
+        title: '后续深度实测',
+        first_seen_at: '2026-11-02T01:00:00Z',
+        first_report_at: '2026-11-02T01:00:00Z',
+        publishers: [
+          { key: 'simon', name: 'Simon Willison', count: 1, source_id: 'simon' },
+          { key: 'google', name: 'Gemini 模型公告', count: 1, source_id: 'gemini' },
+        ],
+        members: [
+          {
+            article_id: 'f1',
+            title: 'Followup Review',
+            source_id: 'simon',
+            source_name: 'Simon Willison',
+            publisher_key: 'simon',
+            published_at: '2026-11-02T01:00:00Z',
+            report_at: '2026-11-02T01:00:00Z',
+            is_representative: true,
+          },
+          {
+            article_id: 'f2',
+            title: 'Google Official Note',
+            source_id: 'gemini',
+            source_name: 'Gemini 模型公告',
+            publisher_key: 'google',
+            published_at: '2026-11-02T00:30:00Z',
+            report_at: '2026-11-02T00:30:00Z',
+            is_representative: false,
+          },
+        ],
+      },
+      {
+        // R3-1:临时源(provisional)后续事件 publishers 为空数组,计入总篇数但不虚增独立报道家数
+        event_id: 591,
+        title: '临时源转述',
+        first_seen_at: '2026-11-02T02:00:00Z',
+        first_report_at: '2026-11-02T02:00:00Z',
+        publishers: [],
+        members: [
+          {
+            article_id: 'prov1',
+            title: 'Provisional Push Post',
+            source_id: 'prov-push',
+            source_name: '临时推送源',
+            publisher_key: 'prov-push',
+            published_at: '2026-11-02T02:00:00Z',
+            report_at: '2026-11-02T02:00:00Z',
+            is_representative: true,
+          },
+        ],
+      },
+    ],
+  };
+  const unified = membersByTime(withFollowups);
+  assert.equal(unified[0].article_id, 'prov1');
+  assert.equal(unified[0].is_representative, false);
+  assert.equal(unified[1].article_id, 'f1');
+  assert.equal(unified[1].is_representative, false);
+  assert.equal(unified.filter((m) => m.is_representative).length, 1);
+  // google 跨事件去重、prov-push 不计独立主体 -> 4 家报道(google/arena/ls/simon)· 7 篇
+  assert.deepEqual(eventMetaParts(withFollowups, NOW), ['4 家报道', '7 篇', '首报 10月29日 07:00']);
+
+  // R1-6 & R1-7:手机 Sheet 头部返回早报控件、早报往期/滚动上下文恢复护栏、无「后续进展」独立分区
+  const rankingsPage = read('../src/components/RankingsPage.jsx');
+  assert.ok(!rankingsPage.includes('后续进展'), '事件详情不应单独拆出后续进展分区');
+  assert.match(rankingsPage, /className="rk-shead-row"[\s\S]*?\{originBackLabel\}/);
+  assert.match(rankingsPage, /const \[fromOrigin, setFromOrigin\] = useState/);
+
+  const mobileReader = read('../src/components/mobile/MobileReader.jsx');
+  assert.match(mobileReader, /onReturnOrigin=\{eventOriginReturn \? returnFromEventOrigin : null\}/);
+  assert.match(mobileReader, /setBriefRestore\(\{\s*date: b\.date \|\| null,/);
+
+  const personalBrief = read('../src/components/PersonalBriefPage.jsx');
+  assert.match(personalBrief, /kind: 'brief',\s*date: selDate,\s*revision: edition\?\.revision \?\? null/);
 });

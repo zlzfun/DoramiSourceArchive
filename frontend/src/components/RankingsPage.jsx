@@ -10,6 +10,7 @@ import {
   eventRankNote,
   eventMetaParts,
   eventMovement,
+  eventStoryLinks,
   eventWindowHours,
   latestUpdate,
   logoStack,
@@ -228,10 +229,11 @@ function focusRow(root, row) {
 }
 
 // rankOnly:桌面事件页的眉头只写名次(「返回榜单」已说明这是热点事件,issue #279);手机底部层照旧写全
-function EventDetailHead({ detail, titleRef = null, rankOnly = false }) {
+function EventDetailHead({ detail, titleRef = null, rankOnly = false, onOpenRelatedEvent = null }) {
   const shown = detail.data || detail.item || {};
   const rank = detail.data ? detail.data.rank : detail.item?.rank;
   const meta = eventMetaParts(shown);
+  const storyLinks = eventStoryLinks(shown);
   return (
     <div className="rk-dh">
       {(rankOnly ? eventRankNote(detail.range, rank) : eventKicker(detail.range, rank)) && (
@@ -239,6 +241,23 @@ function EventDetailHead({ detail, titleRef = null, rankOnly = false }) {
       )}
       <h2 className="rk-dtitle" lang={latinLang(shown.title)} ref={titleRef} tabIndex={titleRef ? -1 : undefined}>{rankOnly ? <DisplayTitle text={shown.title} /> : shown.title}</h2>
       {meta.length > 0 && <p className="rk-dmeta">{meta.join(' · ')}</p>}
+      {storyLinks.length > 0 && onOpenRelatedEvent && (
+        <div className="rk-story" aria-label="事件脉络">
+          {storyLinks.map((link) => (
+            <button
+              key={`${link.kind}-${link.event_id}`}
+              type="button"
+              className="rk-story-btn"
+              onClick={() => onOpenRelatedEvent({ event_id: link.event_id, title: link.title })}
+            >
+              <span className="rk-story-tag">{link.label}</span>
+              {link.date && <span className="rk-story-date">{link.date}</span>}
+              <span className="rk-story-title" lang={latinLang(link.title)}>{link.title}</span>
+              <span className="rk-story-arr" aria-hidden="true">›</span>
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -334,7 +353,7 @@ function EventDetailBody({ detail, sourceMap, preferChinese, onOpenArticle, time
         <section className="rk-sec" aria-labelledby={timelineId}>
           {/* 桌面不显示这行标题(带时刻与竖线的列表就是时间线,篇数页头已有),但读屏仍按它定位分区 */}
           {timelineHead
-            ? <h3 id={timelineId} className="drawer-sec-title">时间线 · {Number(data.member_count) || members.length} 篇</h3>
+            ? <h3 id={timelineId} className="drawer-sec-title">时间线 · {members.length || Number(data.member_count)} 篇</h3>
             : <h3 id={timelineId} className="sr-only">时间线</h3>}
           <ol className="rk-tl">
             {days.map((day) => (
@@ -382,7 +401,8 @@ export default function RankingsPage({
   onRangeChange,
   sourceMap = {},
   onOpenArticle,
-  restore = null,   // 从阅读窗返回时外层交回的外出上下文(见文件头),只在挂载时读一次
+  onReturnOrigin = null,
+  restore = null,   // 从阅读窗 / 早报 / 日报跳转或返回时外层交回的上下文
   mobile = false,
 }) {
   const seg = normalizeRankingSegment(segment);
@@ -418,12 +438,33 @@ export default function RankingsPage({
   const status = list.key === key ? list.status : 'loading';
   const items = status === 'ok' && Array.isArray(list.data?.items) ? list.data.items : [];
 
-  // 事件详情:关的时候只收层、不清内容(底部层要带着内容播退场)。带 restore.event 挂载 = 从阅读窗返回,直接回到那件事
+  // 事件详情:关的时候只收层、不清内容(底部层要带着内容播退场)。带 restore.event 挂载或更新 = 直接打开那件事
   const [detailOpen, setDetailOpen] = useState(() => Boolean(restore?.event));
   const [detail, setDetail] = useState(() => (restore?.event ? {   // { seq, id, range, item, status, data, error }
     seq: 1, id: restore.event.event_id, range: normalizeEventRange(restore.range), item: restore.event, status: 'loading', data: null, error: '',
   } : null));
+  const [eventTrail, setEventTrail] = useState([]);
+  const [fromOrigin, setFromOrigin] = useState(() => Boolean(restore?.originBackLabel));
   const seqRef = useRef(restore?.event ? 1 : 0);
+  const seenRestoreRef = useRef(restore);
+  useEffect(() => {
+    if (restore === seenRestoreRef.current) return;
+    seenRestoreRef.current = restore;
+    if (!restore?.event?.event_id) return;
+    seqRef.current += 1;
+    setEventTrail([]);
+    setFromOrigin(Boolean(restore.originBackLabel));
+    setDetail({
+      seq: seqRef.current,
+      id: restore.event.event_id,
+      range: normalizeEventRange(restore.range || rng),
+      item: restore.event,
+      status: 'loading',
+      data: null,
+      error: '',
+    });
+    setDetailOpen(true);
+  }, [restore, rng]);
   // 桌面事件页:进页时记下列表滚到哪、点的是哪一行;返回时回到原位,焦点回到该行
   const mainRef = useRef(null);
   const titleRef = useRef(null);
@@ -444,6 +485,8 @@ export default function RankingsPage({
       seqRef.current += 1;
       listScrollRef.current = main?.scrollTop || 0;
       returnRowRef.current = item.event_id;
+      setEventTrail([]);
+      setFromOrigin(false);
       setDetail({ seq: seqRef.current, id: item.event_id, range: rng, item, status: 'loading', data: null, error: '' });
       setDetailOpen(true);
     };
@@ -479,7 +522,49 @@ export default function RankingsPage({
     });
     if (shared) { const settle = () => { if (grown) grown.style.minHeight = ''; }; shared.finished.then(settle, settle); }
   }, [rng, mobile]);
+  const jumpRelatedEvent = useCallback((target) => {
+    if (!target?.event_id) return;
+    setDetail((current) => {
+      if (current && Number(current.id) === Number(target.event_id)) return current;
+      if (current) {
+        setEventTrail((trail) => [...trail, { id: current.id, range: current.range, item: current.data || current.item }]);
+      }
+      seqRef.current += 1;
+      return {
+        seq: seqRef.current,
+        id: Number(target.event_id),
+        range: current?.range || rng,
+        item: { event_id: Number(target.event_id), title: target.title || '' },
+        status: 'loading',
+        data: null,
+        error: '',
+      };
+    });
+    const box = mobile ? sheetBodyRef.current : mainRef.current;
+    if (box) box.scrollTop = 0;
+  }, [rng, mobile]);
+  const popEventTrail = useCallback(() => {
+    setEventTrail((trail) => {
+      if (!trail.length) return trail;
+      const prev = trail[trail.length - 1];
+      seqRef.current += 1;
+      setDetail({
+        seq: seqRef.current,
+        id: prev.id,
+        range: prev.range,
+        item: prev.item,
+        status: 'loading',
+        data: null,
+        error: '',
+      });
+      const box = mobile ? sheetBodyRef.current : mainRef.current;
+      if (box) box.scrollTop = 0;
+      return trail.slice(0, -1);
+    });
+  }, [mobile]);
   const closeEvent = useCallback(() => {
+    setEventTrail([]);
+    setFromOrigin(false);
     const main = mainRef.current;
     const page = mobile ? null : main?.querySelector('.rk-event');
     const apply = () => setDetailOpen(false);
@@ -630,9 +715,16 @@ export default function RankingsPage({
   const range_ = seg === 'events' ? <RangeSwitch range={rng} onChange={onRangeChange} mobile={mobile} /> : null;
 
   const detailBody = detail ? (
-    <EventDetailBody detail={detail} sourceMap={sourceMap} preferChinese={preferChinese} onOpenArticle={openFromEvent} timelineHead={mobile} latestCard={mobile} />
+    <EventDetailBody
+      detail={detail}
+      sourceMap={sourceMap}
+      preferChinese={preferChinese}
+      onOpenArticle={openFromEvent}
+      timelineHead={mobile} latestCard={mobile}
+    />
   ) : null;
   const detailTitle = (detail?.data || detail?.item)?.title || '';
+  const originBackLabel = fromOrigin ? (restore?.originBackLabel || '') : '';
 
   return (
     <main ref={mainRef} className={`rankings-page rk-page ${mobile ? 'is-mobile' : ''}`.trim()} aria-label="榜单">
@@ -644,11 +736,21 @@ export default function RankingsPage({
       ) : pageOpen ? (
         <article className="reader-page-wrap rk-wrap rk-event" aria-label="热点事件详情">
           <div className="rk-backrow">
+            {eventTrail.length > 0 && (
+              <button type="button" className="rk-back" onClick={popEventTrail}>
+                <ChevronLeft aria-hidden="true" />上一事件
+              </button>
+            )}
+            {originBackLabel && onReturnOrigin && (
+              <button type="button" className="rk-back" onClick={onReturnOrigin}>
+                {eventTrail.length === 0 && <ChevronLeft aria-hidden="true" />}{originBackLabel}
+              </button>
+            )}
             <button type="button" className="rk-back" onClick={closeEvent}>
-              <ChevronLeft aria-hidden="true" />返回榜单
+              {(eventTrail.length === 0 && !(originBackLabel && onReturnOrigin)) && <ChevronLeft aria-hidden="true" />}返回榜单
             </button>
           </div>
-          <EventDetailHead detail={detail} titleRef={titleRef} rankOnly />
+          <EventDetailHead detail={detail} titleRef={titleRef} rankOnly onOpenRelatedEvent={jumpRelatedEvent} />
           <div className="rk-ebody">{detailBody}</div>
         </article>
       ) : (
@@ -685,7 +787,25 @@ export default function RankingsPage({
           label="热点事件详情"
           grabLabel={`关闭「${detailTitle}」的详情`}
           className="rk-sheet"
-          head={<div className="rk-shead-row"><EventDetailHead detail={detail} /></div>}
+          head={(
+            <div className="rk-shead-row">
+              {(eventTrail.length > 0 || (originBackLabel && onReturnOrigin)) && (
+                <div className="rk-backrow">
+                  {eventTrail.length > 0 && (
+                    <button type="button" className="rk-back rk-sheet-back" onClick={popEventTrail}>
+                      <ChevronLeft aria-hidden="true" />上一事件
+                    </button>
+                  )}
+                  {originBackLabel && onReturnOrigin && (
+                    <button type="button" className="rk-back rk-sheet-back" onClick={onReturnOrigin}>
+                      {eventTrail.length === 0 && <ChevronLeft aria-hidden="true" />}{originBackLabel}
+                    </button>
+                  )}
+                </div>
+              )}
+              <EventDetailHead detail={detail} onOpenRelatedEvent={jumpRelatedEvent} />
+            </div>
+          )}
         >
           <div className="rk-sbody" ref={sheetBodyRef}>{detailBody}</div>
         </Sheet>

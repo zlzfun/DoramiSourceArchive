@@ -5,6 +5,10 @@
 > `docs/frontend/conventions.md` / `docs/sources/curation_policy.md` 等活跃文档。
 > 按「故事」分组索引;文内常含 ☐/☑ 进度符,均为当时状态。
 
+## 双窗口事件归并与事件链回溯(2026-12,issue #366,拆出 #370)
+
+- [issue-366-event-story-window.md](./issue-366-event-story-window.md) — GPT-6.3 Astra 发布周期暴露的四项缺口取证(§1)、零迁移双窗口事件归并与故事线根指针设计(窗口 1 首见 48h + 发布双时钟弹性 72h 区分反应汇编与一手深度评测,窗口 2 六十天历史锚点窗单次调用三态裁决迟到复述吸收 vs 新标题后续建事;§2–§3.1)、事件读取侧 `story.origin_*` 与 `followups[].{publishers,members}` 契约扩展及管理员合并无环维护(§3.2)、公共日报近 60 天已报事件跨日确定性抑制与个人早报历史 `closed` 复述拦截 + `origin_event` 可见性复核(§3.3–§3.4)、用户沙箱目检收敛后的事件详情统一时间线与早报回溯设计(回撤日报前序锚点与阅读窗「事件脉络」并单独立 #370;§4)、Archive Sync `events` 流跨页补链与混版本部署顺序(§5),以及 Codex(`gpt-6-astra`)三轮交叉检视闭环记录(§6)。
+
 ## MCP Server 2.0 与 Agent 技能包智能升级(2026-12,issue #362 / #368,关联 #223)
 
 - [issue-368-mcp-eval-polish.md](./issue-368-mcp-eval-polish.md) — 基于本地 `deepseek-flash` × Streamable HTTP `/mcp` 8 场景双模端到端实测的四项交互调优:`list_favorites` 新增 `queries` 多词中英并集(单参数 `json_each` + 确定性 `dorami_fav_searchable_cf` 覆盖经指纹核验的 `title_zh`/`social_zh` 与 AI 摘要、阻断 `#41` 全文布尔探测)及剔除隐藏/凭据源后的 `total_unfiltered` 基数回显;`query_interest_matches` 支持 `tag_codes` 精确匹配用户启用中的自定义兴趣名称(按 `condition_ids` 隔离)并在待语义核验时返回 `pending_custom_interests` 兜底提示;收敛 `get_my_preferences` / `get_personal_brief` 与 `dorami-daily-brief/SKILL.md` 指引并同步 `mcpTools.js` 对账清单。

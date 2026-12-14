@@ -1486,3 +1486,137 @@ def test_events_stream_migration_widens_the_check_and_installs_triggers(tmp_path
             )).scalar() == 0
     finally:
         engine.dispose()
+
+
+# ── 跨页故事线补链与混版本重放自愈(issue #366 R1-2) ──────────────────────────
+
+
+def test_cross_page_story_links_are_replayed_when_root_arrives_later_and_forwarded(tmp_path):
+    """issue #366 R1-2:窗口 2 迟到复述并入旧根事件后,根事件导出修订大于后续跟进事件,分页导出时
+    后续跟进事件落在第 1 页、根事件落在第 2 页 → 接收端在第 2 页根事件到达时自动从节点本地 KV 待补账
+    补齐 story_id / follows_event_id,并推进导出修订使下游链式节点增量同步拿到修复后的关系。"""
+    from models.db import AppSettingRecord
+
+    producer = _sink(tmp_path, "producer-cross-page-story.db")
+    hub = _sink(tmp_path, "hub-cross-page-story.db")
+    leaf = _sink(tmp_path, "leaf-cross-page-story.db")
+
+    with Session(producer.engine) as session:
+        session.add(_source())
+        for aid in ("a-1", "a-2", "a-3", "a-late-rehash"):
+            session.add(_article(aid))
+        session.flush()
+        root = _event(title="Root Release", status="closed", member_count=2, publisher_count=2, hours_ago=240)
+        session.add(root)
+        session.flush()
+        session.add_all([
+            _member(root.id, "a-1", is_representative=True, hours_ago=240),
+            _member(root.id, "a-2", publisher_key="google", hours_ago=239),
+        ])
+        session.commit()
+        root_id = root.id
+
+    with Session(producer.engine) as session:
+        follow = _event(
+            title="Follow-up Benchmark",
+            status="open",
+            member_count=1,
+            publisher_count=1,
+            story_id=root_id,
+            follows_event_id=root_id,
+            hours_ago=12,
+        )
+        session.add(follow)
+        session.flush()
+        session.add(_member(follow.id, "a-3", is_representative=True, hours_ago=12))
+        session.commit()
+        follow_id = follow.id
+
+    # 窗口 2 迟到复述落入旧根事件 → 推进 root 的 local_revision 越过 follow,使分页导出先出 follow 再出 root
+    with Session(producer.engine) as session:
+        session.add(_member(root_id, "a-late-rehash", publisher_key="meta", hours_ago=1))
+        root = session.get(EventRecord, root_id)
+        root.member_count = 3
+        root.publisher_count = 3
+        root.last_member_at = _iso(1)
+        session.add(root)
+        session.commit()
+
+    for stream in ("sources", "articles"):
+        _copy(producer, hub, stream)
+        _copy(hub, leaf, stream)
+
+    page1_raw = archive_sync_v2.export_page(producer.engine, "events", limit=1)
+    manifest1, rows1 = archive_sync_v2.parse_page(page1_raw, expected_stream="events")
+    assert [row["identity"] for row in rows1] == [str(follow_id)]
+
+    page2_raw = archive_sync_v2.export_page(
+        producer.engine, "events", snapshot=manifest1["snapshot"], after=manifest1["next_cursor"], limit=1,
+    )
+    _manifest2, rows2 = archive_sync_v2.parse_page(page2_raw, expected_stream="events")
+    assert [row["identity"] for row in rows2] == [str(root_id)]
+
+    authority = archive_sync_v2.producer_authority_id(producer.engine)
+    pending_key = f"archive_sync_v2:pending_event_links:{authority}"
+
+    # 第 1 页先到 hub,且 leaf 在此时向 hub 拉取过一次:此刻 root 尚未到,follow 的链接暂置 None 并记入 KV 待补账
+    archive_sync_v2.import_page(hub.engine, page1_raw, expected_stream="events")
+    with Session(hub.engine) as session:
+        hub_follow = session.get(EventRecord, follow_id)
+        assert hub_follow.story_id is None and hub_follow.follows_event_id is None
+        assert session.get(AppSettingRecord, pending_key) is not None
+    hub_follow_rev_before = _state(hub.engine, follow_id).local_revision
+
+    leaf_first_raw, _ = _copy(hub, leaf, "events")
+    leaf_since = archive_sync_v2.parse_page(leaf_first_raw, expected_stream="events")[0]["snapshot"]
+    with Session(leaf.engine) as session:
+        leaf_follow = session.get(EventRecord, follow_id)
+        assert leaf_follow.story_id is None and leaf_follow.follows_event_id is None
+
+    # 第 2 页(root)到达 hub → 自动回填 follow 的 story_id / follows_event_id、清空待补键并推进导出修订
+    archive_sync_v2.import_page(hub.engine, page2_raw, expected_stream="events")
+    with Session(hub.engine) as session:
+        hub_follow = session.get(EventRecord, follow_id)
+        assert hub_follow.story_id == root_id and hub_follow.follows_event_id == root_id
+        assert session.get(AppSettingRecord, pending_key) is None
+    assert _state(hub.engine, follow_id).local_revision > hub_follow_rev_before
+
+    # 下游 leaf 增量拉取 hub:同时收到 root 与补好链的 follow
+    inc_raw = archive_sync_v2.export_page(hub.engine, "events", since=leaf_since)
+    archive_sync_v2.import_page(leaf.engine, inc_raw, expected_stream="events")
+    with Session(leaf.engine) as session:
+        leaf_follow = session.get(EventRecord, follow_id)
+        assert leaf_follow.story_id == root_id and leaf_follow.follows_event_id == root_id
+
+
+def test_same_revision_replay_repairs_previously_dropped_story_links(tmp_path):
+    """issue #366 R1-2:旧内网先收到过跨页事件(已记最新 revision 但丢了 story_id / follows_event_id),
+    升级后无需外网 bump 事件修订,重置 events 流 checkpoint 重放同 revision 页即可自愈补链。"""
+    producer = _sink(tmp_path, "producer-replay-story.db")
+    consumer = _sink(tmp_path, "consumer-replay-story.db")
+    root_id, follow_id = _seed_producer(producer)
+    with Session(producer.engine) as session:
+        follow = session.get(EventRecord, follow_id)
+        follow.story_id = root_id
+        follow.follows_event_id = root_id
+        session.add(follow)
+        session.commit()
+
+    for stream in ("sources", "articles", "events"):
+        full_raw, _ = _copy(producer, consumer, stream)
+
+    # 模拟旧版接收端跨页漏链残留状态:revision 已是最新,但 story_id / follows_event_id 为 None
+    with Session(consumer.engine) as session:
+        synced_follow = session.get(EventRecord, follow_id)
+        assert synced_follow.story_id == root_id
+        synced_follow.story_id = None
+        synced_follow.follows_event_id = None
+        session.add(synced_follow)
+        session.commit()
+
+    replayed = archive_sync_v2.import_page(consumer.engine, full_raw, expected_stream="events")
+    assert replayed["updated"] == 1
+    with Session(consumer.engine) as session:
+        repaired = session.get(EventRecord, follow_id)
+        assert repaired.story_id == root_id and repaired.follows_event_id == root_id
+
