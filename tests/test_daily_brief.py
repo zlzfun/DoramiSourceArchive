@@ -2107,3 +2107,103 @@ def test_deleting_older_brief_with_same_watermark_does_not_rewind(tmp_path, monk
         session.add(old); session.commit(); session.refresh(old)
         app_module._maybe_rewind_daily_brief_cursor(old)
         assert db.read_cursor(session) == '2026-06-04'
+
+
+# ---------------- issue #366:事件层跨天去重(公共日报不输出前序事件锚点,交 #370 统一设计) ----------------
+
+def test_event_layer_cross_day_suppression_keeps_followup_under_new_title(tmp_path, monkeypatch):
+    """历史日报已报道事件的迟到媒体稿(含近线补位与无正文附录)在选优前机械抑制,官方一手确认保留并标跟进;
+    衍生跟进新事件以自身新标题正常入选,正文不附加前序事件锚点且 extensions.items 保持原契约形状。"""
+    import datetime as dt
+
+    from models.db import ArticleRecord, EventMemberRecord, EventRecord
+
+    _patch_llm(monkeypatch, _fake_chat_completion)
+    sink = _make_sink(tmp_path, "story_brief.db")
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    today_date = now.astimezone(dt.timezone(dt.timedelta(hours=8))).date()
+    past_date = today_date - dt.timedelta(days=10)
+    today_str = today_date.isoformat()
+    past_str = past_date.isoformat()
+    past_iso = (now - dt.timedelta(days=10)).isoformat()
+    today_iso = (now - dt.timedelta(hours=2)).isoformat()
+
+    # 10 天前的起初发布事件(超过 LLM 3 日对照窗,仍在 60 天事件查重窗内)
+    _seed(sink.engine, "orig_art", "src_orig", past_iso, publish_date=past_iso)
+    _seed_persisted_analysis(sink.engine, "orig_art", score=9.2, genre="model_release")
+    with Session(sink.engine) as session:
+        e_root = EventRecord(
+            status="closed", title="OpenAI 发布 GPT-6.3 Astra", title_source="llm",
+            representative_article_id="orig_art", member_count=2, publisher_count=2,
+            first_seen_at=past_iso, last_member_at=past_iso, created_at=past_iso, updated_at=past_iso,
+        )
+        session.add(e_root)
+        session.flush()
+        e_root_id = int(e_root.id)
+        session.add(EventMemberRecord(
+            event_id=e_root_id, article_id="orig_art", publisher_key="src_orig",
+            report_at=past_iso, first_seen_at=past_iso, is_representative=True, created_at=past_iso,
+        ))
+        # 10 天前已发布的日报(历史快照无 event_id 键也能通过文章 ID 回查当前事件归属)
+        session.add(ArticleRecord(
+            id=f"daily_brief_{past_str}", title=f"日报{past_str}", content_type="daily_brief",
+            source_id=db.DAILY_BRIEF_SOURCE_ID, source_url="", publish_date=past_str,
+            fetched_date=past_iso, has_content=True, content="### 旧条目",
+            extensions_json=json.dumps({"items": [{"id": "orig_art", "title_cn": "OpenAI 发布 GPT-6.3 Astra"}]}),
+        ))
+        session.commit()
+
+    # 今日候选:
+    # 1) 归入 e_root 的迟到媒体高分稿、近线稿、无正文稿 → 均应被机械抑制
+    # 2) 归入 e_root 的官方一手稿(rss_openai_news) → 保留并注「官方一手确认」
+    # 3) 衍生跟进新事件 e_follow → 以新标题入选,不注 #dorami-event 锚点
+    _seed(sink.engine, "media_rehash", "web_qbitai", today_iso, publish_date=today_iso)
+    _seed_persisted_analysis(sink.engine, "media_rehash", score=8.8, genre="model_release")
+    _seed(sink.engine, "near_rehash", "src_near", today_iso, publish_date=today_iso)
+    _seed_persisted_analysis(sink.engine, "near_rehash", score=5.5, genre="industry_news")
+    _seed(sink.engine, "bodyless_rehash", "src_bodyless", today_iso, publish_date=today_iso, has_content=False)
+    _seed_persisted_analysis(sink.engine, "bodyless_rehash", score=8.0, genre="industry_news")
+    _seed(sink.engine, "official_confirm", "rss_openai_news", today_iso, publish_date=today_iso)
+    _seed_persisted_analysis(sink.engine, "official_confirm", score=8.2, genre="model_release")
+    _seed(sink.engine, "deep_followup", "rss_simonwillison", today_iso, publish_date=today_iso)
+    _seed_persisted_analysis(sink.engine, "deep_followup", score=8.6, genre="industry_news")
+
+    with Session(sink.engine) as session:
+        for aid in ("media_rehash", "near_rehash", "bodyless_rehash", "official_confirm"):
+            session.add(EventMemberRecord(
+                event_id=e_root_id, article_id=aid, publisher_key=aid,
+                report_at=today_iso, first_seen_at=today_iso, created_at=today_iso,
+            ))
+        e_follow = EventRecord(
+            status="open", title="GPT-6.3 Astra 3D 建模实测", title_source="representative",
+            representative_article_id="deep_followup", member_count=1, publisher_count=1,
+            follows_event_id=e_root_id, story_id=e_root_id,
+            first_seen_at=today_iso, last_member_at=today_iso, created_at=today_iso, updated_at=today_iso,
+        )
+        session.add(e_follow)
+        session.flush()
+        e_follow_id = int(e_follow.id)
+        session.add(EventMemberRecord(
+            event_id=e_follow_id, article_id="deep_followup", publisher_key="rss_simon",
+            report_at=today_iso, first_seen_at=today_iso, is_representative=True, created_at=today_iso,
+        ))
+        db.set_setting(session, db.KEY_CURSOR, (now - dt.timedelta(days=1)).isoformat())
+        session.commit()
+
+    result = asyncio.run(generate_daily_brief(storage=sink, llm_config=CONFIGURED, report_date=today_str))
+    assert result["status"] == "success"
+    record = asyncio.run(sink.get(f"daily_brief_{today_str}"))
+    ext = json.loads(record.extensions_json)
+    items_by_id = {entry["id"]: entry for entry in ext["items"]}
+
+    assert set(items_by_id) == {"deep_followup", "official_confirm"}
+    assert {"media_rehash", "near_rehash", "bodyless_rehash"}.isdisjoint(set(ext["included_article_ids"]))
+    assert items_by_id["official_confirm"]["followup_note"] == "官方一手确认"
+    assert "origin_event" not in items_by_id["deep_followup"]
+    assert "#dorami-event-" not in record.content
+    assert "前序事件：" not in record.content
+
+    with Session(sink.engine) as session:
+        last_run = db.get_json_setting(session, db.KEY_LAST_RUN)
+    assert last_run["suppressed_reported_event"] == 3
+

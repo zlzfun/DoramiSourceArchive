@@ -105,6 +105,8 @@
 
 ## archive/ —— 已完结方案与执行记录(⊘ 归档;索引 [archive/README.md](./archive/README.md))
 
+- ⊘ [archive/issue-366-event-story-window.md](./archive/issue-366-event-story-window.md) — **双窗口事件归并与事件链回溯(issue #366,拆出 #370,开发版 3.72.0-alpha)**:零迁移激活 `events.follows_event_id` 与根指针 `events.story_id`,落地窗口 1(48h 基准 + 发布双时钟弹性 72h,细化反应汇编 vs 一手深度实测边界)与窗口 2(60 天历史锚点窗三态裁决:迟到复述吸收进 `closed` 事件不重开、实质后续以新标题建事回链起初事件),公共日报近 60 天已报事件跨日抑制、个人早报历史 `closed` 复述拦截与 `origin_event` 跳转、Archive Sync `events` 流跨页补链自愈,以及榜单事件详情统一时间线(合并 `followups[].members` 与非临时 `publishers`,页头单一「前序事件」胶囊)。
+
 - ⊘ [archive/issue-362-mcp-skills-v2.md](./archive/issue-362-mcp-skills-v2.md) — **MCP Server 2.0 与 Agent 技能包智能升级(issue #362,关联 #223,PR #363 / #364 / Wave 3,开发版 3.72.0-alpha)**:修复 `browse_articles` 来源过滤与 `list_sources` 目录失真,升级 `bm25`/多词并集/短词补召回与双评分/AI 摘要/规范标签富化,全 13 工具声明 `readOnlyHint=True` 并分三批落地热点事件、个人偏好与纯只读早报、跨公开源兴趣命中、公共精编、播客已发布原稿受限片段检索、收藏夹、4 个 MCP Prompts、公开技能下载端点与桌面/编码 Agent 零摩擦接入 UI + `mcpTools` 源码对账守卫。
 
 - ⊘ [archive/issue-358-cross-border-acceleration.md](./archive/issue-358-cross-border-acceleration.md) — **外网跨境与小带宽接入加速(issue #358,v3.70.6 / v3.70.7 / 3.71.0-alpha)**:1Mbps 出口带宽瓶颈分段实测、三波落地(P0 构建期 `.gz` 预压缩 + 动态 JSON 压缩 + `/assets/` 1 年缓存 + 流式/同步流透传;P1 中文字体表跨字重交错重排、撤除 +5s 盲拉 Markdown、请求去重与双壳按需分包,首屏核心资产并发冷下载由 `7.945s` 压至 `0.922s` 提速 `8.62×`;P2 `/api/runtime` 能力协商的 `variant=reader-v1` 有界 WebP 阅读衍生图与详情/列表 SQLite 查询瘦身)及 Codex 逐波检视记录。

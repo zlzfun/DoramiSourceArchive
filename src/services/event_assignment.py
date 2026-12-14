@@ -72,9 +72,16 @@ from storage.fts import FTS_TABLE, MIN_TRIGRAM_CHARS, normalize_for_search
 
 logger = logging.getLogger(__name__)
 
-# ── 版本与参数(方案 §2 / §3)──
-ASSIGNMENT_VERSION = "event-assign-v1"          # 提示词或召回改动时 +1;只影响新文章,不自动重跑存量
-OPEN_WINDOW_HOURS = 48                           # 事件按首篇首见关窗
+# ── 版本与参数(方案 §2 / §3;issue #366 双窗口升级)──
+ASSIGNMENT_VERSION = "event-assign-v2"          # 提示词或召回改动时 +1;只影响新文章,不自动重跑存量
+OPEN_WINDOW_HOURS = 48                           # 窗口 1 基准归并窗(按首篇首见)
+HARD_OPEN_WINDOW_HOURS = 72                      # 窗口 1 弹性硬关窗上限(吸收日更源晚抓的发布期报道)
+PUBLISH_ELASTIC_WINDOW_HOURS = 48                # 首见 48h–72h 弹性带内,要求文章 report_at 距事件锚点 ≤ 48h
+STORY_WINDOW_DAYS = 60                           # 窗口 2 历史锚点事件回溯窗(60 天)
+STORY_CANDIDATE_LIMIT = 12                       # 单篇文章最多附带的历史锚点候选数
+STORY_ANCHOR_MIN_PUBLISHERS = 2                  # 历史锚点资格 ①:至少 2 家发布主体
+STORY_ANCHOR_MIN_SCORE = 8.0                     # 历史锚点资格 ②:或代表稿新闻分 ≥ 8.0(官方代表稿无条件入锚点)
+FOLLOW_MIN_CONFIDENCE = 0.75                     # 建立 follows 事件演进链的最低模型置信度
 INTAKE_WINDOW_DAYS = 7                           # 入池只看最近 7 天入库的文章
 PENDING_MAX_AGE_HOURS = 72                       # pending 超时 → 机械单例 + skipped
 REPORT_AT_BACKDATE_HOURS = 72                    # report_at 最多比首见早 72h
@@ -529,6 +536,7 @@ class _OpenEvent:
     representative_title: str = ""
     representative_summary: str = ""
     first_day: str = ""
+    anchor_at: Optional[dt.datetime] = None
 
     @property
     def event_id(self) -> int:
@@ -544,12 +552,15 @@ class _OpenContext:
     by_entity: dict[str, set[int]] = field(default_factory=dict)
     rowid_to_event: dict[int, int] = field(default_factory=dict)
 
-    def register(self, event_id: int, member: _MemberInfo, entity_codes: Iterable[str]) -> None:
+    def register(self, event_id: int, member: _MemberInfo, entity_codes: Iterable[str],
+                 *, report_at: Optional[dt.datetime] = None) -> None:
         """把一个成员登记进索引(建上下文与本批内新落的分配都走这里,后续文章能直连 / 召回到它)。"""
         open_event = self.events.get(event_id)
         if open_event is None:
             return
         open_event.members.append(member)
+        if report_at is not None and (open_event.anchor_at is None or report_at < open_event.anchor_at):
+            open_event.anchor_at = report_at
         if member.canonical and member.canonical not in self.by_canonical:
             self.by_canonical[member.canonical] = event_id
         key = _title_direct_key(member.title)
@@ -562,11 +573,13 @@ class _OpenContext:
 
     def add_event(self, event: EventRecord, *, representative_title: str = "",
                   representative_summary: str = "") -> _OpenEvent:
+        first_seen = _parse_iso(event.first_seen_at)
         open_event = _OpenEvent(
             event=event,
             representative_title=representative_title,
             representative_summary=representative_summary,
             first_day=_shanghai_day(event.first_seen_at, self.now),
+            anchor_at=first_seen,
         )
         self.events[int(event.id)] = open_event
         return open_event
@@ -614,9 +627,9 @@ def _member_info(article: ArticleRecord, rowid: int, now: dt.datetime) -> _Membe
 
 
 def close_stale_events(session: Session, *, now: Optional[dt.datetime] = None) -> int:
-    """懒更新事件状态:本机产生的 ``open`` 事件距首篇首见 > 48h → ``closed``(同步来的事件由 authority 下发状态)。"""
+    """懒更新事件状态:本机产生的 ``open`` 事件距首篇首见 > 72h(HARD_OPEN_WINDOW_HOURS)→ ``closed``。"""
     now = _as_utc(now)
-    window_start = now - dt.timedelta(hours=OPEN_WINDOW_HOURS)
+    window_start = now - dt.timedelta(hours=HARD_OPEN_WINDOW_HOURS)
     closed = 0
     for event in session.exec(
         select(EventRecord).where(EventRecord.status == "open", EventRecord.authority_id == "")
@@ -632,17 +645,8 @@ def close_stale_events(session: Session, *, now: Optional[dt.datetime] = None) -
     return closed
 
 
-def _build_open_context(session: Session, now: dt.datetime) -> _OpenContext:
-    context = _OpenContext(now=now)
-    window_start = now - dt.timedelta(hours=OPEN_WINDOW_HOURS)
-    # 只取本地可写事件(authority_id 为空):同步来的 authority 事件只接受同 authority 的文章做成员,
-    # 进候选池会让直连 / 模型归并撞上围栏(R1 #7)。
-    events = [
-        event for event in session.exec(
-            select(EventRecord).where(EventRecord.status == "open", EventRecord.authority_id == "")
-        ).all()
-        if (_parse_iso(event.first_seen_at) or now) >= window_start
-    ]
+def _populate_context_events(session: Session, context: _OpenContext, events: Sequence[EventRecord],
+                             now: dt.datetime) -> _OpenContext:
     if not events:
         return context
     for event in events:
@@ -673,15 +677,77 @@ def _build_open_context(session: Session, now: dt.datetime) -> _OpenContext:
         open_event = context.events.get(int(member.event_id))
         if open_event is None:
             continue
+        member_report_at = _parse_iso(member.report_at) or _parse_iso(article.publish_date)
         context.register(
             int(member.event_id),
             _member_info(article, rowids.get(article.id, -1), now),
             entity_codes.get(article.id, ()),
+            report_at=member_report_at,
         )
         if article.id == open_event.event.representative_article_id or not open_event.representative_title:
             open_event.representative_title = article.title or ""
             open_event.representative_summary = summaries.get(article.id, "")
     return context
+
+
+def _build_open_context(session: Session, now: dt.datetime) -> _OpenContext:
+    context = _OpenContext(now=now)
+    window_start = now - dt.timedelta(hours=HARD_OPEN_WINDOW_HOURS)
+    # 只取本地可写事件(authority_id 为空):同步来的 authority 事件只接受同 authority 的文章做成员,
+    # 进候选池会让直连 / 模型归并撞上围栏(R1 #7)。
+    events = [
+        event for event in session.exec(
+            select(EventRecord).where(EventRecord.status == "open", EventRecord.authority_id == "")
+        ).all()
+        if (_parse_iso(event.first_seen_at) or now) >= window_start
+    ]
+    return _populate_context_events(session, context, events, now)
+
+
+def _build_story_context(session: Session, now: dt.datetime) -> _OpenContext:
+    """窗口 2 历史锚点上下文(issue #366):首见在 STORY_WINDOW_DAYS 内的本机重要事件。
+
+    锚点门槛:多发布主体(≥ 2)∨ 官方代表稿 ∨ 代表稿新闻分 ≥ 8.0——过滤普通零散单篇旧闻,
+    只保留值得建立后续演进链或吸收迟到旧闻复述的锚点事件。
+    """
+    context = _OpenContext(now=now)
+    window_start = now - dt.timedelta(days=STORY_WINDOW_DAYS)
+    coarse_prefix = _iso(window_start - dt.timedelta(days=1))
+    candidates = [
+        event for event in session.exec(
+            select(EventRecord).where(
+                EventRecord.status.in_(("open", "closed")),
+                EventRecord.authority_id == "",
+                EventRecord.first_seen_at >= coarse_prefix,
+            )
+        ).all()
+        if (_parse_iso(event.first_seen_at) or now) >= window_start
+    ]
+    if not candidates:
+        return context
+    rep_ids = sorted({event.representative_article_id for event in candidates if event.representative_article_id})
+    rep_articles: dict[str, ArticleRecord] = {}
+    rep_scores: dict[str, float] = {}
+    for chunk in _chunks(rep_ids):
+        for article in session.exec(select(ArticleRecord).where(ArticleRecord.id.in_(list(chunk)))).all():
+            rep_articles[article.id] = article
+        for article_id, score in session.exec(
+            select(ArticleAnalysisRecord.article_id, ArticleAnalysisRecord.quality_score)
+            .where(ArticleAnalysisRecord.article_id.in_(list(chunk)), ArticleAnalysisRecord.status == "succeeded")
+        ).all():
+            rep_scores[str(article_id)] = float(score or 0.0)
+    rep_meta = load_source_meta(session, {article.source_id for article in rep_articles.values()})
+    anchors: list[EventRecord] = []
+    for event in candidates:
+        if int(event.publisher_count or 0) >= STORY_ANCHOR_MIN_PUBLISHERS:
+            anchors.append(event)
+            continue
+        rep_id = event.representative_article_id or ""
+        rep_article = rep_articles.get(rep_id)
+        role = (rep_meta.get(rep_article.source_id).role if rep_article and rep_article.source_id in rep_meta else "")
+        if role == "official" or rep_scores.get(rep_id, 0.0) >= STORY_ANCHOR_MIN_SCORE:
+            anchors.append(event)
+    return _populate_context_events(session, context, anchors, now)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -704,6 +770,7 @@ class PendingItem:
     report_at: dt.datetime
     blocked: frozenset[int] = frozenset()
     candidates: list["EventCandidate"] = field(default_factory=list)
+    story_candidates: list["EventCandidate"] = field(default_factory=list)
     batch_similar: bool = False
 
     @property
@@ -721,6 +788,7 @@ class EventCandidate:
     first_day: str
     last_member_at: str
     channels: frozenset[str] = frozenset()
+    tier: str = "open"
 
 
 def _blocked_ids(ledger: Optional[EventAssignmentLedgerRecord]) -> frozenset[int]:
@@ -778,8 +846,25 @@ def _structurally_excluded(item: PendingItem, open_event: _OpenEvent) -> bool:
 
 
 
+def _in_merge_window(item: PendingItem, open_event: _OpenEvent, now: dt.datetime) -> bool:
+    """窗口 1 双时钟判据(issue #366):首见 ≤ 48h 直接可并;首见在 (48h, 72h] 弹性带内时,
+    仅当文章发布归组时刻 report_at 距事件最早锚点时刻 ≤ 48h(吸收日更源晚抓的发布期同事件稿)才进归并窗。"""
+    first_seen = _parse_iso(open_event.event.first_seen_at)
+    if first_seen is None:
+        return False
+    age = now - first_seen
+    if age <= dt.timedelta(hours=OPEN_WINDOW_HOURS):
+        return True
+    if age > dt.timedelta(hours=HARD_OPEN_WINDOW_HOURS):
+        return False
+    anchor = open_event.anchor_at or first_seen
+    return item.report_at - anchor <= dt.timedelta(hours=PUBLISH_ELASTIC_WINDOW_HOURS)
+
+
 def _recall_for_item(session: Session, item: PendingItem, context: _OpenContext,
-                     *, limit: int = CANDIDATE_LIMIT) -> list[EventCandidate]:
+                     *, limit: int = CANDIDATE_LIMIT, merge_window_only: bool = True,
+                     tier: str = "open", exclude_ids: Iterable[int] = ()) -> list[EventCandidate]:
+    excluded = {int(v) for v in exclude_ids}
     hits: dict[int, set[str]] = {}
     for code in item.entity_codes:
         for event_id in context.by_entity.get(code, ()):
@@ -800,8 +885,12 @@ def _recall_for_item(session: Session, item: PendingItem, context: _OpenContext,
                     hits.setdefault(event_id, set()).add(channel)
     candidates: list[EventCandidate] = []
     for event_id, channels in hits.items():
+        if event_id in excluded:
+            continue
         open_event = context.events.get(event_id)
         if open_event is None or event_id in item.blocked or _structurally_excluded(item, open_event):
+            continue
+        if merge_window_only and not _in_merge_window(item, open_event, context.now):
             continue
         candidates.append(EventCandidate(
             event_id=event_id,
@@ -812,6 +901,7 @@ def _recall_for_item(session: Session, item: PendingItem, context: _OpenContext,
             first_day=open_event.first_day,
             last_member_at=open_event.event.last_member_at,
             channels=frozenset(channels),
+            tier=tier,
         ))
     candidates.sort(key=lambda c: (c.last_member_at, c.event_id), reverse=True)
     return candidates[:limit]
@@ -821,7 +911,7 @@ def recall_candidates(session: Session, article: ArticleRecord, *,
                       analysis: Optional[ArticleAnalysisRecord] = None,
                       now: Optional[dt.datetime] = None,
                       limit: int = CANDIDATE_LIMIT) -> list[EventCandidate]:
-    """对一篇文章做三通道召回(实体码 ∪ FTS 标题 / 摘要 / 译中标题),只看开放事件,结构规则剔除后按
+    """对一篇文章做窗口 1 三通道召回(实体码 ∪ FTS 标题 / 摘要 / 译中标题),只看归并窗内开放事件,结构规则剔除后按
     ``last_member_at`` 倒序截 ``limit``。独立可调用(回放 / 排障);批处理内部走同一实现但复用上下文。"""
     now = _as_utc(now)
     context = _build_open_context(session, now)
@@ -834,7 +924,31 @@ def recall_candidates(session: Session, article: ArticleRecord, *,
         rowids=_rowids_by_article(session, [article.id]),
         entity_codes=entity_codes_by_article(session, [article.id]),
     )
-    return _recall_for_item(session, item, context, limit=limit)
+    return _recall_for_item(session, item, context, limit=limit, merge_window_only=True, tier="open")
+
+
+def recall_story_candidates(session: Session, article: ArticleRecord, *,
+                            analysis: Optional[ArticleAnalysisRecord] = None,
+                            now: Optional[dt.datetime] = None,
+                            limit: int = STORY_CANDIDATE_LIMIT) -> list[EventCandidate]:
+    """对一篇文章做窗口 2 历史锚点三通道召回(issue #366),自动排除已在窗口 1 归并候选里的事件。"""
+    now = _as_utc(now)
+    open_context = _build_open_context(session, now)
+    story_context = _build_story_context(session, now)
+    if analysis is None:
+        analysis = session.get(ArticleAnalysisRecord, article.id)
+    ledger = session.get(EventAssignmentLedgerRecord, article.id)
+    item = _pending_item(
+        session, article, analysis, ledger, now=now,
+        meta=load_source_meta(session, [article.source_id]),
+        rowids=_rowids_by_article(session, [article.id]),
+        entity_codes=entity_codes_by_article(session, [article.id]),
+    )
+    open_hits = _recall_for_item(session, item, open_context, limit=CANDIDATE_LIMIT, merge_window_only=True)
+    return _recall_for_item(
+        session, item, story_context, limit=limit, merge_window_only=False, tier="story",
+        exclude_ids={c.event_id for c in open_hits},
+    )
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -847,6 +961,7 @@ class ParsedAssignment:
     target: str                      # event / new / single
     event_id: Optional[int] = None
     new_key: Optional[str] = None
+    follows_event_id: Optional[int] = None
     confidence: Optional[float] = None
     fact: str = ""
 
@@ -899,6 +1014,8 @@ def _extract_json(raw: str) -> dict[str, Any]:
 
 
 def _coerce_confidence(value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
     try:
         number = float(value)
     except (TypeError, ValueError):
@@ -910,11 +1027,14 @@ def _coerce_confidence(value: Any) -> Optional[float]:
 
 def parse_event_assign_response(raw: str, *, titles: Sequence[str],
                                 candidates: Sequence[Mapping[int, str]],
-                                report_ats: Sequence[dt.datetime]) -> ParsedResponse:
-    """解析模型输出并机械兜底(方案 §3.3):eid 不在**该篇自己的**候选集合(含 blocked 剔除后)→ single(R1 #6 ①);
+                                report_ats: Sequence[dt.datetime],
+                                story_candidates: Optional[Sequence[Mapping[int, str]]] = None) -> ParsedResponse:
+    """解析模型输出并机械兜底(方案 §3.3;issue #366 双窗口与 follows 回链):
+    eid 不在**该篇自己的**候选集合(窗口 1 ∪ 窗口 2,含 blocked 剔除后)→ single(R1 #6 ①);
     未声明的 new 键 → single;echo 与标题前缀不符 → single 并计数;并入既有事件且事件首篇早于本文 report_at 24h 以上且
-    confidence < 0.8 → single;``new:k`` 组无共同事实 → 各自 single;漏掉的 idx → single。
-    ``candidates[idx]`` 为该篇的 eid → first_seen_at(ISO)。输出 JSON 非法时抛 ``ValueError``(调用方按模型失败退避)。"""
+    confidence < 0.8 → single;``follows`` 仅在 single / new 时可用且须命中该篇候选、confidence >= 0.75;
+    ``new:k`` 组无共同事实 → 各自 single(仍保留单篇合法的 follows);漏掉的 idx → single。
+    ``candidates[idx]`` / ``story_candidates[idx]`` 为该篇的 eid → first_seen_at(ISO)。输出 JSON 非法时抛 ``ValueError``。"""
     data = _extract_json(raw)
     parsed = ParsedResponse()
     raw_new = data.get("new_events")
@@ -944,10 +1064,12 @@ def parse_event_assign_response(raw: str, *, titles: Sequence[str],
             })
             parsed.assignments[idx] = assignment
             continue
+        own_open = candidates[idx] if idx < len(candidates) else {}
+        own_story = story_candidates[idx] if (story_candidates is not None and idx < len(story_candidates)) else {}
+        own = {**own_story, **own_open}
         target = str(entry.get("event") or "single").strip()
         if target.startswith("e") and target[1:].isdigit():
             event_id = int(target[1:])
-            own = candidates[idx] if idx < len(candidates) else {}
             if event_id not in own:
                 parsed.illegal_target += 1
             else:
@@ -967,6 +1089,20 @@ def parse_event_assign_response(raw: str, *, titles: Sequence[str],
                 parsed.illegal_target += 1
         elif target != "single":
             parsed.illegal_target += 1
+        raw_follows = entry.get("follows")
+        if assignment.target in ("single", "new") and raw_follows is not None:
+            follows_text = str(raw_follows).strip()
+            if follows_text and follows_text.casefold() not in ("null", "none"):
+                if follows_text.startswith("e") and follows_text[1:].isdigit():
+                    fid = int(follows_text[1:])
+                    if fid not in own:
+                        parsed.illegal_target += 1
+                    elif confidence is None or confidence < FOLLOW_MIN_CONFIDENCE:
+                        parsed.low_confidence += 1
+                    else:
+                        assignment.follows_event_id = fid
+                else:
+                    parsed.illegal_target += 1
         parsed.assignments[idx] = assignment
     # 批内并组:≥ 2 篇的组须有一句共同事实,否则各自单例;单篇的 new 组就是单例。
     groups: dict[str, list[ParsedAssignment]] = {}
@@ -982,6 +1118,20 @@ def parse_event_assign_response(raw: str, *, titles: Sequence[str],
             parsed.empty_fact += len(members)
             for member in members:
                 member.target, member.new_key = "single", None
+            continue
+        # 同组多成员若给出 follows,统一收敛到组内票数 / 置信度最高的前序事件,保证建事件时落同一链
+        follow_votes: dict[int, tuple[int, float]] = {}
+        for member in members:
+            if member.follows_event_id is not None:
+                prev_count, prev_conf = follow_votes.get(member.follows_event_id, (0, 0.0))
+                follow_votes[member.follows_event_id] = (
+                    prev_count + 1,
+                    max(prev_conf, float(member.confidence or 0.0)),
+                )
+        if follow_votes:
+            chosen_follows = max(follow_votes.items(), key=lambda pair: (pair[1][0], pair[1][1], -pair[0]))[0]
+            for member in members:
+                member.follows_event_id = chosen_follows
     for idx in range(len(titles)):
         parsed.assignments.setdefault(idx, ParsedAssignment(idx=idx, target="single"))
     return parsed
@@ -1008,11 +1158,13 @@ def _call_llm(llm_config: LLMConfig, user_prompt: str) -> str:
 
 @dataclass
 class AssignmentDecision:
-    """一篇文章的归属决定:``event_id`` 入既有事件;``new_key`` 同键的文章共建一个新事件;两者皆空 = 单例。"""
+    """一篇文章的归属决定:``event_id`` 入既有事件;``new_key`` 同键的文章共建一个新事件;两者皆空 = 单例。
+    ``follows_event_id`` 在新建事件(单例或 ``new_key``)时建立对前序事件的演进链接并继承根 ``story_id``。"""
     article_id: str
     assigned_by: str
     event_id: Optional[int] = None
     new_key: Optional[str] = None
+    follows_event_id: Optional[int] = None
     confidence: Optional[float] = None
     ledger_status: str = LEDGER_ASSIGNED
     ledger_note: str = ""
@@ -1092,7 +1244,17 @@ def _recompute_events(session: Session, event_ids: Iterable[int], *, now: dt.dat
         for member, _article in ordered:
             member.is_representative = False
             session.add(member)
-        if ordered:
+        # 窗口 2 迟到纯复述吸收进已关闭(closed)事件时:保持原代表稿与已定事件标题不变(不让十天后的洗稿篡改历史事件主标题),
+        # 只推进成员数 / 发布主体数 / updated_at(管理员手工合并走 event_board._recompute_event,不受此限)。
+        pinned_rep = (
+            next((pair for pair in ordered if pair[1].id == event.representative_article_id), None)
+            if event.status == "closed" and event.representative_article_id
+            else None
+        )
+        if pinned_rep is not None:
+            pinned_rep[0].is_representative = True
+            session.add(pinned_rep[0])
+        elif ordered:
             ordered[0][0].is_representative = True
             session.add(ordered[0][0])
             event.representative_article_id = ordered[0][1].id
@@ -1100,9 +1262,10 @@ def _recompute_events(session: Session, event_ids: Iterable[int], *, now: dt.dat
             event.representative_article_id = None
         event.member_count = len(ordered)
         event.publisher_count = len({member.publisher_key for member, _article in ordered})
-        event.title, event.title_source = _choose_title(
-            ordered, llm_title=llm_titles.get(event_id, ""), current=event,
-        )
+        if not (event.status == "closed" and (event.title or "").strip()):
+            event.title, event.title_source = _choose_title(
+                ordered, llm_title=llm_titles.get(event_id, ""), current=event,
+            )
         event.updated_at = stamp
         session.add(event)
 
@@ -1188,6 +1351,7 @@ def _validate_decisions(session: Session, decisions: Sequence[AssignmentDecision
             continue
         adjusted = AssignmentDecision(**vars(decision))
         shape = _shape_of(article, now)
+        reusing_batch_group = False
         if adjusted.event_id is None and adjusted.new_key and key_events and adjusted.new_key in key_events:
             cached = int(key_events[adjusted.new_key])
             blocked = _blocked_ids(session.get(EventAssignmentLedgerRecord, article.id))
@@ -1200,6 +1364,7 @@ def _validate_decisions(session: Session, decisions: Sequence[AssignmentDecision
                 if int(event.id) != cached:
                     counts["retargeted"] += 1
                 adjusted.event_id, adjusted.new_key = int(event.id), None   # 转成「并入已有事件」,下面按事件成员复核
+                reusing_batch_group = True
         if adjusted.event_id is not None:
             blocked = _blocked_ids(session.get(EventAssignmentLedgerRecord, article.id))
             event, reason = _resolve_target_event(session, adjusted.event_id, blocked=blocked)
@@ -1207,6 +1372,7 @@ def _validate_decisions(session: Session, decisions: Sequence[AssignmentDecision
                 counts["invalid_target"] += 1
                 logger.info("事件目标 %s 不可用(%s),文章 %s 改为单例", adjusted.event_id, reason, article.id)
                 adjusted.event_id, adjusted.assigned_by, adjusted.confidence = None, ASSIGNED_BY_SINGLETON, None
+                reusing_batch_group = False
             else:
                 if int(event.id) != int(adjusted.event_id):
                     counts["retargeted"] += 1
@@ -1215,6 +1381,7 @@ def _validate_decisions(session: Session, decisions: Sequence[AssignmentDecision
                 if _serial_conflict(shape, shapes):
                     counts["serial_split"] += 1
                     adjusted.event_id, adjusted.assigned_by, adjusted.confidence = None, ASSIGNED_BY_SINGLETON, None
+                    reusing_batch_group = False
                 else:
                     shapes.append(shape)
         if adjusted.event_id is None and adjusted.new_key:
@@ -1224,6 +1391,18 @@ def _validate_decisions(session: Session, decisions: Sequence[AssignmentDecision
                 adjusted.new_key, adjusted.assigned_by, adjusted.confidence = None, ASSIGNED_BY_SINGLETON, None
             else:
                 shapes.append(shape)
+        if adjusted.event_id is not None and not reusing_batch_group:
+            adjusted.follows_event_id = None
+        elif adjusted.follows_event_id is not None:
+            blocked = _blocked_ids(session.get(EventAssignmentLedgerRecord, article.id))
+            follows_target, reason = _resolve_target_event(session, adjusted.follows_event_id, blocked=blocked)
+            if follows_target is None or (adjusted.event_id is not None and int(follows_target.id) == int(adjusted.event_id)):
+                counts["invalid_target"] += 1
+                logger.info("前序事件目标 %s 不可用(%s),文章 %s 仅建独立事件", adjusted.follows_event_id, reason, article.id)
+                adjusted.follows_event_id = None
+            elif int(follows_target.id) != int(adjusted.follows_event_id):
+                counts["retargeted"] += 1
+                adjusted.follows_event_id = int(follows_target.id)
         validated.append(adjusted)
     return validated, counts
 
@@ -1260,6 +1439,24 @@ def _event_write_gate_blocks(session: Session) -> bool:
         "UPDATE archive_sync_clock SET revision = revision WHERE id = 1"
     )
     return local_assignment_blocked(session)
+
+
+def _resolve_story_chain(session: Session, follows_event_id: Optional[int], *,
+                         exclude_id: Optional[int] = None) -> tuple[Optional[int], Optional[int]]:
+    """由前序事件解析 ``(follows_event_id, root_story_id)``:多跳演进 ``e1 → e2 → e3`` 始终令 ``e3.story_id = e1``。"""
+    if follows_event_id is None:
+        return None, None
+    parent, _reason = _resolve_target_event(session, int(follows_event_id), blocked=frozenset())
+    if parent is None or (exclude_id is not None and int(parent.id) == int(exclude_id)):
+        return None, None
+    follows_id = int(parent.id)
+    raw_root = int(parent.story_id) if parent.story_id is not None else follows_id
+    root_event, _root_reason = _resolve_target_event(session, raw_root, blocked=frozenset())
+    if root_event is not None and (exclude_id is None or int(root_event.id) != int(exclude_id)):
+        story_id = int(root_event.id)
+    else:
+        story_id = follows_id
+    return follows_id, story_id
 
 
 def _apply_batch(session: Session, decisions: Sequence[AssignmentDecision], *, now: dt.datetime,
@@ -1299,9 +1496,11 @@ def _apply_batch(session: Session, decisions: Sequence[AssignmentDecision], *, n
                     else:
                         key_events[key] = event_id
                 if event_id is None:
+                    follows_id, story_id = _resolve_story_chain(session, decision.follows_event_id)
                     event = EventRecord(
                         status="open", title="", title_source="", member_count=0, publisher_count=0,
                         first_seen_at=stamp, last_member_at=stamp,
+                        follows_event_id=follows_id, story_id=story_id,
                         assignment_version=ASSIGNMENT_VERSION, authority_id="",
                         created_at=stamp, updated_at=stamp,
                     )
@@ -1311,6 +1510,27 @@ def _apply_batch(session: Session, decisions: Sequence[AssignmentDecision], *, n
                     key_events[key] = event_id
                     if decision.new_key and llm_titles.get(decision.new_key):
                         key_titles[event_id] = llm_titles[decision.new_key]
+                elif decision.follows_event_id is not None:
+                    reused = session.get(EventRecord, event_id)
+                    if reused is not None and reused.follows_event_id is None:
+                        follows_id, story_id = _resolve_story_chain(
+                            session, decision.follows_event_id, exclude_id=event_id
+                        )
+                        if follows_id is not None:
+                            reused.follows_event_id = follows_id
+                            reused.story_id = story_id
+                            session.add(reused)
+            elif decision.follows_event_id is not None and event_id in set(key_events.values()):
+                # issue #366 R1-8:逐篇隔离重放时同组后续成员被转为已有 event_id,若本批新建组事件首篇因 blocked 未带上 follows,允许同组后续合法成员补链
+                reused = session.get(EventRecord, event_id)
+                if reused is not None and reused.follows_event_id is None:
+                    follows_id, story_id = _resolve_story_chain(
+                        session, decision.follows_event_id, exclude_id=event_id
+                    )
+                    if follows_id is not None:
+                        reused.follows_event_id = follows_id
+                        reused.story_id = story_id
+                        session.add(reused)
             session.add(EventMemberRecord(
                 event_id=event_id,
                 article_id=article.id,
@@ -1455,13 +1675,14 @@ def apply_assignments(session: Session, decisions: Sequence[AssignmentDecision],
 
 def _new_stats() -> dict[str, Any]:
     return {
-        "scanned": 0, "direct": 0, "singleton": 0, "llm_assigned": 0, "new_events": 0,
+        "scanned": 0, "direct": 0, "singleton": 0, "llm_assigned": 0, "story_linked": 0, "new_events": 0,
         "failed": 0, "echo_mismatch": 0, "skipped": 0, "closed": 0, "batches": 0,
         "llm_calls": 0, "llm_items": 0, "illegal_target": 0, "low_confidence": 0, "empty_fact": 0,
         "llm_unconfigured": False, "busy": False, "blocked": False, "echo_samples": [],
         "invalid_target": 0, "retargeted": 0, "serial_split": 0, "isolated_failures": 0,
         "recall": {
-            "articles": 0, "with_candidates": 0, "candidates_total": 0, "batch_similar": 0,
+            "articles": 0, "with_candidates": 0, "candidates_total": 0,
+            "with_story_candidates": 0, "story_candidates_total": 0, "batch_similar": 0,
             "entity": 0, "fts_title": 0, "fts_summary": 0, "fts_zh": 0,
         },
     }
@@ -1529,6 +1750,7 @@ def _direct_connect(item: PendingItem, context: _OpenContext) -> Optional[tuple[
         return (
             open_event is not None
             and event_id not in item.blocked
+            and _in_merge_window(item, open_event, context.now)
             and not _structurally_excluded(item, open_event)
         )
 
@@ -1641,7 +1863,7 @@ def _process_batch(session: Session, rows: Sequence[tuple[EventAssignmentLedgerR
     decisions: list[AssignmentDecision] = []
     undecided: list[PendingItem] = []
 
-    # 1. 机械直连(URL / 同题),命中即登记进上下文,后续同批文章可继续直连 / 召回到它。
+    # 1. 机械直连(URL / 同题,仅在窗口 1 开放归并窗内触发),命中即登记进上下文,后续同批文章可继续直连 / 召回到它。
     for item in items:
         hit = _direct_connect(item, context)
         if hit is None:
@@ -1649,28 +1871,41 @@ def _process_batch(session: Session, rows: Sequence[tuple[EventAssignmentLedgerR
             continue
         event_id, assigned_by = hit
         decisions.append(AssignmentDecision(article_id=item.article.id, assigned_by=assigned_by, event_id=event_id))
-        context.register(event_id, _member_info(item.article, item.rowid, now), item.entity_codes)
+        context.register(event_id, _member_info(item.article, item.rowid, now), item.entity_codes,
+                         report_at=item.report_at)
         stats["direct"] += 1
 
-    # 2. 召回 + 批内相似判定。
+    # 2. 召回(窗口 1 开放事件 + 窗口 2 历史锚点事件)+ 批内相似判定。
+    story_context = _build_story_context(session, now) if (undecided and llm_config.configured) else None
     recall_stats = stats["recall"]
     for item in undecided:
-        item.candidates = _recall_for_item(session, item, context)
+        item.candidates = _recall_for_item(session, item, context, merge_window_only=True, tier="open")
+        if story_context is not None:
+            item.story_candidates = _recall_for_item(
+                session, item, story_context, limit=STORY_CANDIDATE_LIMIT,
+                merge_window_only=False, tier="story",
+                exclude_ids={c.event_id for c in item.candidates},
+            )
         recall_stats["articles"] += 1
         if item.candidates:
             recall_stats["with_candidates"] += 1
             recall_stats["candidates_total"] += len(item.candidates)
             for channel in {c for cand in item.candidates for c in cand.channels}:
                 recall_stats[channel] = recall_stats.get(channel, 0) + 1
+        if item.story_candidates:
+            recall_stats["with_story_candidates"] += 1
+            recall_stats["story_candidates_total"] += len(item.story_candidates)
     _batch_similarity(session, undecided)
-    to_judge = [item for item in undecided if item.candidates or item.batch_similar]
-    recall_stats["batch_similar"] += sum(1 for item in undecided if not item.candidates and item.batch_similar)
+    to_judge = [item for item in undecided if item.candidates or item.story_candidates or item.batch_similar]
+    recall_stats["batch_similar"] += sum(
+        1 for item in undecided if not item.candidates and not item.story_candidates and item.batch_similar
+    )
     for item in undecided:
         if item not in to_judge:
             decisions.append(AssignmentDecision(article_id=item.article.id, assigned_by=ASSIGNED_BY_SINGLETON))
             stats["singleton"] += 1
 
-    # 3. 一次辅助模型调用判整批。
+    # 3. 一次辅助模型调用判整批(同事件归并 + 历史锚点迟到吸收 / follows 回链)。
     llm_titles: dict[str, str] = {}
     failed = False
     if to_judge:
@@ -1683,11 +1918,14 @@ def _process_batch(session: Session, rows: Sequence[tuple[EventAssignmentLedgerR
             candidate_map: dict[int, EventCandidate] = {}
             for item in to_judge:
                 for candidate in item.candidates:
+                    candidate_map[candidate.event_id] = candidate  # 任一篇命中窗口 1 即按近期开放展示
+                for candidate in item.story_candidates:
                     candidate_map.setdefault(candidate.event_id, candidate)
             new_items = [
                 {
                     "idx": idx, "title": item.article.title or "", "role": item.role, "day": item.day,
                     "candidates": [c.event_id for c in item.candidates],
+                    "story_candidates": [c.event_id for c in item.story_candidates],
                 }
                 for idx, item in enumerate(to_judge)
             ]
@@ -1695,8 +1933,9 @@ def _process_batch(session: Session, rows: Sequence[tuple[EventAssignmentLedgerR
                 {
                     "eid": candidate.event_id, "title": candidate.title, "summary": candidate.summary,
                     "member_count": candidate.member_count, "first_day": candidate.first_day,
+                    "tier": candidate.tier,
                 }
-                for candidate in sorted(candidate_map.values(), key=lambda c: c.event_id)
+                for candidate in sorted(candidate_map.values(), key=lambda c: (c.tier == "story", c.event_id))
             ]
             user_prompt = build_event_assign_user_prompt(new_items, candidate_events)
             stats["llm_calls"] += 1
@@ -1707,6 +1946,9 @@ def _process_batch(session: Session, rows: Sequence[tuple[EventAssignmentLedgerR
                     raw,
                     titles=[item.article.title or "" for item in to_judge],
                     candidates=[{c.event_id: c.first_seen_at for c in item.candidates} for item in to_judge],
+                    story_candidates=[
+                        {c.event_id: c.first_seen_at for c in item.story_candidates} for item in to_judge
+                    ],
                     report_ats=[item.report_at for item in to_judge],
                 )
             except Exception as exc:  # noqa: BLE001 - 模型失败 / 输出非法:退避重试,不抛到调用方
@@ -1741,9 +1983,19 @@ def _process_batch(session: Session, rows: Sequence[tuple[EventAssignmentLedgerR
                     elif verdict.target == "new":
                         decisions.append(AssignmentDecision(
                             article_id=item.article.id, assigned_by=ASSIGNED_BY_LLM,
-                            new_key=verdict.new_key, confidence=verdict.confidence,
+                            new_key=verdict.new_key, follows_event_id=verdict.follows_event_id,
+                            confidence=verdict.confidence,
                         ))
                         stats["llm_assigned"] += 1
+                        if verdict.follows_event_id is not None:
+                            stats["story_linked"] += 1
+                    elif verdict.follows_event_id is not None:
+                        decisions.append(AssignmentDecision(
+                            article_id=item.article.id, assigned_by=ASSIGNED_BY_LLM,
+                            follows_event_id=verdict.follows_event_id, confidence=verdict.confidence,
+                        ))
+                        stats["llm_assigned"] += 1
+                        stats["story_linked"] += 1
                     else:
                         decisions.append(AssignmentDecision(
                             article_id=item.article.id, assigned_by=ASSIGNED_BY_SINGLETON,
@@ -1761,6 +2013,7 @@ def _process_batch(session: Session, rows: Sequence[tuple[EventAssignmentLedgerR
         decisions.append(AssignmentDecision(
             article_id=follower_id, assigned_by=how,
             event_id=head_decision.event_id, new_key=head_decision.new_key,
+            follows_event_id=head_decision.follows_event_id,
         ))
         stats["direct"] += 1
 
@@ -1846,6 +2099,7 @@ __all__ = [
     "parse_event_assign_response",
     "publisher_key",
     "recall_candidates",
+    "recall_story_candidates",
     "recall_fts",
     "recall_tokens",
     "report_at_for",

@@ -256,7 +256,10 @@ List response — the reader board payload plus the feed family's `status` / `co
         "source_role": "official", "url": "https://…", "publish_date": "…"
       },
       "publishers": [{"key": "…", "name": "…", "count": 2, "source_id": "…"}],
-      "story": {"follows_event_id": null, "follows_title": null}
+      "story": {
+        "follows_event_id": null, "follows_title": null, "follows_first_report_at": null,
+        "origin_event_id": null, "origin_title": null, "origin_first_report_at": null
+      }
     }
   ]
 }
@@ -277,7 +280,7 @@ List response — the reader board payload plus the feed family's `status` / `co
 | `is_new` / `is_recent` | Event first seen within 6 hours / 48 hours. |
 | `representative` | The report shown for the event (official > non-social > score > earlier). `source_role` is `official`, `media`, `personal` or `leaderboard`. |
 | `publishers[]` | One entry per publisher: `key`, display `name`, report `count`, a representative `source_id`. |
-| `story` | The earlier event this one follows, when that event has visible members; otherwise both fields are `null`. |
+| `story` | Predecessor (`follows_event_id`, `follows_title`, `follows_first_report_at`) and root initial event (`origin_event_id`, `origin_title`, `origin_first_report_at`) in this story line when those events have visible members; when an ancestor has no visible members its fields are `null` (`origin_*` falls back to the visible predecessor rather than leaking a hidden root). |
 
 With `include_members=true`, and always in the detail response, `members` lists the visible
 reports ordered by `report_at` descending, ties broken by `article_id` ascending:
@@ -313,7 +316,7 @@ Detail response:
 ```
 
 `event` carries every list item field plus `members`, `followups`
-(`[{event_id, title, first_seen_at}]`, later events that follow this one) and `merged_into`.
+(`[{event_id, title, first_seen_at, first_report_at, publishers, members}]`, later events in the same story line or directly following this one, where `publishers` lists independent non-provisional publishers in the same publisher shape and `members` lists each follow-up event's visible reports in the same member shape with `is_representative: false` for unified timeline rendering) and `merged_into`.
 `rank` refers to the `window_hours` board and is `null` for an event not currently on it — a
 single-publisher event can be fetched by id but never ranks. `previous_rank` is looked up
 separately in the same window's snapshot, so an event that ranked on that snapshot and has

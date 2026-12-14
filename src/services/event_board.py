@@ -18,9 +18,9 @@ import datetime as dt
 import json
 import logging
 from dataclasses import dataclass
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Mapping, Optional
 
-from sqlalchemy import delete, update
+from sqlalchemy import delete, or_, update
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, select
 
@@ -603,13 +603,123 @@ def _representative_payload(view: _MemberView) -> dict[str, Any]:
     }
 
 
+def _resolve_redirect_map(session: Session, raw_ids: Iterable[int | None]) -> dict[int, int]:
+    resolved: dict[int, int] = {}
+    for raw_id in raw_ids:
+        if raw_id is None:
+            continue
+        eid = int(raw_id)
+        if eid not in resolved:
+            resolved[eid] = resolve_redirect(session, eid)[0]
+    return resolved
+
+
+def _story_redirects_and_views(
+    session: Session,
+    events: Iterable[EventRecord],
+) -> tuple[dict[int, int], dict[int, _EventView]]:
+    raw_ids: set[int] = set()
+    for event in events:
+        if event is None:
+            continue
+        if event.follows_event_id is not None:
+            raw_ids.add(int(event.follows_event_id))
+        if event.story_id is not None:
+            raw_ids.add(int(event.story_id))
+    redirects = _resolve_redirect_map(session, raw_ids)
+    views = _related_views(session, redirects.values())
+    return redirects, views
+
+
+def _story_payload(
+    event: EventRecord,
+    redirects: Mapping[int, int],
+    related: Mapping[int, _EventView],
+) -> dict[str, Any]:
+    self_id = int(event.id or 0)
+    follows_id = redirects.get(int(event.follows_event_id)) if event.follows_event_id is not None else None
+    follows_view = related.get(follows_id) if (follows_id is not None and follows_id != self_id) else None
+    raw_origin = event.story_id if event.story_id is not None else event.follows_event_id
+    origin_id = redirects.get(int(raw_origin)) if raw_origin is not None else None
+    origin_view = related.get(origin_id) if (origin_id is not None and origin_id != self_id) else None
+    # 起初事件若全为隐藏源(对当前读者无可见成员),回落到可见的上一事件;两者皆不可见则全部置空,绝不泄露隐藏事件 ID。
+    if origin_view is None and follows_view is not None:
+        origin_view = follows_view
+    return {
+        "follows_event_id": int(follows_view.event.id or 0) if follows_view is not None else None,
+        "follows_title": (follows_view.title or None) if follows_view is not None else None,
+        "follows_first_report_at": (follows_view.first_report.published_at or None) if follows_view is not None else None,
+        "origin_event_id": int(origin_view.event.id or 0) if origin_view is not None else None,
+        "origin_title": (origin_view.title or None) if origin_view is not None else None,
+        "origin_first_report_at": (origin_view.first_report.published_at or None) if origin_view is not None else None,
+    }
+
+
+def visible_event_summaries(
+    session: Session,
+    event_ids: Iterable[int | None],
+) -> dict[int, dict[str, Any]]:
+    """event_id → 读者可见事件自身摘要 ``{event_id, title, first_report_at}``(issue #366 R1-1)。"""
+
+    requested = sorted({int(value) for value in event_ids if value is not None})
+    if not requested:
+        return {}
+    resolved_by_input = {eid: resolve_redirect(session, eid)[0] for eid in requested}
+    events = _events_by_id(session, resolved_by_input.values())
+    views = _visible_views(
+        session,
+        [ev for ev in events.values() if ev.status in ("open", "closed")],
+    )
+    result: dict[int, dict[str, Any]] = {}
+    for eid, resolved_id in resolved_by_input.items():
+        view = views.get(resolved_id)
+        if view is not None and view.title:
+            result[eid] = {
+                "event_id": int(view.event.id or 0),
+                "title": str(view.title),
+                "first_report_at": view.first_report.published_at or None,
+            }
+    return result
+
+
+def visible_origin_events(
+    session: Session,
+    event_ids: Iterable[int | None],
+) -> dict[int, dict[str, Any]]:
+    """event_id → 读者可见的起初事件 ``{event_id, title, first_report_at}``(issue #366)。
+
+    供公共日报与个人早报回溯前序事件共用;无前序关系或前序事件对读者不可见时不在返回映射中。
+    """
+
+    requested = sorted({int(value) for value in event_ids if value is not None})
+    if not requested:
+        return {}
+    resolved_by_input = {eid: resolve_redirect(session, eid)[0] for eid in requested}
+    events = _events_by_id(session, resolved_by_input.values())
+    redirects, related = _story_redirects_and_views(session, events.values())
+    result: dict[int, dict[str, Any]] = {}
+    for eid, resolved_id in resolved_by_input.items():
+        event = events.get(resolved_id)
+        if event is None or event.status not in ("open", "closed"):
+            continue
+        story = _story_payload(event, redirects, related)
+        if story["origin_event_id"] is not None and story["origin_title"]:
+            result[eid] = {
+                "event_id": int(story["origin_event_id"]),
+                "title": str(story["origin_title"]),
+                "first_report_at": story["origin_first_report_at"],
+            }
+    return result
+
+
 def _item_payload(
     view: _EventView,
     *,
     rank: int | None,
     previous_rank: int | None,
     now: dt.datetime,
-    follows: dict[int, _EventView],
+    redirects: Mapping[int, int],
+    follows: Mapping[int, _EventView],
 ) -> dict[str, Any]:
     # 这里的键(连同 ``_member_payload`` / ``_latest_payload`` / ``_representative_payload``)同时是对外交付契约:
     # ``/api/public/feed/events`` 原样下发(issue #310)。只加不改不删;动之前对照
@@ -619,8 +729,6 @@ def _item_payload(
     age = now.timestamp() - first_seen_ts
     is_new = bool(first_seen_ts) and age <= NEW_HOURS * 3600
     is_recent = bool(first_seen_ts) and age <= RECENT_HOURS * 3600
-    # 前报对当前读者没有可见成员时整个 story 置空(连 ID 都不给,避免暴露隐藏事件的存在)。
-    follows_view = follows.get(int(event.follows_event_id)) if event.follows_event_id is not None else None
     return {
         "event_id": int(event.id or 0),
         "rank": rank,
@@ -641,10 +749,7 @@ def _item_payload(
             {"key": publisher.key, "name": publisher.name, "count": publisher.count, "source_id": publisher.source_id}
             for publisher in view.publishers
         ],
-        "story": {
-            "follows_event_id": int(follows_view.event.id or 0) if follows_view is not None else None,
-            "follows_title": (follows_view.title or None) if follows_view is not None else None,
-        },
+        "story": _story_payload(event, redirects, follows),
     }
 
 
@@ -668,7 +773,7 @@ def read_board(
     current = _utcnow(now)
     views = _board_entries(session, window_hours=window_hours, limit=limit, now=current)
     snapshot_date, previous_ranks = _previous_snapshot(session, window_hours=window_hours, now=current)
-    follows = _related_views(session, (view.event.follows_event_id for view in views))
+    redirects, follows = _story_redirects_and_views(session, (view.event for view in views))
     items = []
     for rank, view in enumerate(views, start=1):
         item = _item_payload(
@@ -676,6 +781,7 @@ def read_board(
             rank=rank,
             previous_rank=previous_ranks.get(int(view.event.id or 0)),
             now=current,
+            redirects=redirects,
             follows=follows,
         )
         if include_members:
@@ -758,23 +864,48 @@ def read_event(
     board = _board_entries(session, window_hours=window_hours, limit=BOARD_LIMIT, now=current)
     rank = next((index for index, entry in enumerate(board, start=1) if int(entry.event.id or 0) == resolved_id), None)
     _snapshot_date, previous_ranks = _previous_snapshot(session, window_hours=window_hours, now=current)
-    follows = _related_views(session, [event.follows_event_id])
+    redirects, follows = _story_redirects_and_views(session, [event])
     payload = _item_payload(
         view,
         rank=rank,
         previous_rank=previous_ranks.get(resolved_id),
         now=current,
+        redirects=redirects,
         follows=follows,
     )
     payload["members"] = _members_payload(view)
-    followups = _visible_views(session, session.exec(
+    root_story_id = int(event.story_id) if event.story_id is not None else resolved_id
+    candidate_followups = session.exec(
         select(EventRecord).where(
-            EventRecord.follows_event_id == resolved_id,
+            or_(
+                EventRecord.follows_event_id == resolved_id,
+                EventRecord.story_id.in_([resolved_id, root_story_id]),
+            ),
+            EventRecord.id != resolved_id,
             EventRecord.status.in_(("open", "closed")),
         )
-    ).all())
+    ).all()
+    if resolved_id != root_story_id:
+        candidate_followups = [
+            row for row in candidate_followups
+            if resolved_id in _follows_chain(session, int(row.id or 0))
+        ]
+    followups = _visible_views(session, candidate_followups)
     payload["followups"] = [
-        {"event_id": int(item.event.id or 0), "title": item.title, "first_seen_at": item.event.first_seen_at}
+        {
+            "event_id": int(item.event.id or 0),
+            "title": item.title,
+            "first_seen_at": item.event.first_seen_at,
+            "first_report_at": item.first_report.published_at or None,
+            "publishers": [
+                {"key": publisher.key, "name": publisher.name, "count": publisher.count, "source_id": publisher.source_id}
+                for publisher in item.publishers
+            ],
+            "members": [
+                _member_payload(member, representative_id="")
+                for member in sorted(item.members, key=lambda m: (-m.report_ts, m.article.id))
+            ],
+        }
         for item in sorted(
             followups.values(),
             key=lambda item: (_ts(item.event.first_seen_at), int(item.event.id or 0)),
@@ -940,6 +1071,28 @@ def _recompute_event(session: Session, event: EventRecord, *, stamp: str) -> Non
     session.add(event)
 
 
+def _follows_chain(session: Session, start_id: int) -> list[int]:
+    """沿 ``follows_event_id``(经 redirect 解析)向上追踪严格前驱链,有环保护(issue #366 R1-3)。"""
+
+    chain: list[int] = []
+    seen = {int(start_id)}
+    current_id = int(start_id)
+    for _ in range(64):
+        ev = session.get(EventRecord, current_id)
+        if ev is None or ev.follows_event_id is None:
+            break
+        nxt, _ = resolve_redirect(session, int(ev.follows_event_id))
+        if nxt in seen:
+            break
+        nxt_ev = session.get(EventRecord, nxt)
+        if nxt_ev is None or nxt_ev.status == "merged":
+            break
+        seen.add(nxt)
+        chain.append(nxt)
+        current_id = nxt
+    return chain
+
+
 def merge_events(
     session: Session,
     source_event_id: int,
@@ -972,6 +1125,12 @@ def merge_events(
     source_id = int(source.id or 0)
     target_id = int(target.id or 0)
 
+    target_ancestors = _follows_chain(session, target_id)
+    source_ancestors = _follows_chain(session, source_id)
+    source_follows = source_ancestors[0] if source_ancestors else None
+    source_is_ancestor_of_target = source_id in target_ancestors
+    target_is_ancestor_of_source = target_id in source_ancestors
+
     session.exec(
         update(EventMemberRecord)
         .where(EventMemberRecord.event_id == source_id)
@@ -987,11 +1146,6 @@ def merge_events(
         .where(EventRecord.follows_event_id == source_id, EventRecord.id != target_id)
         .values(follows_event_id=target_id, updated_at=stamp)
     )
-    session.exec(
-        update(EventRecord)
-        .where(EventRecord.story_id == source_id, EventRecord.id != target_id)
-        .values(story_id=target_id, updated_at=stamp)
-    )
     session.expire_all()
     source = session.get(EventRecord, source_id)
     target = session.get(EventRecord, target_id)
@@ -1006,12 +1160,48 @@ def merge_events(
     source.member_count = 0
     source.publisher_count = 0
     source.representative_article_id = None
-    if target.follows_event_id == source_id:
-        target.follows_event_id = None
-    if target.story_id == source_id:
-        target.story_id = None
-    source.updated_at = stamp
+    source.follows_event_id = None
+    source.story_id = None
+
+    if source_is_ancestor_of_target:
+        # 祖先并入后代(如 P → A → B → C 合并 A → C):B 已改指 C,C 必须脱离指向后代分支的旧前驱并继承 A 的前驱 P,防成环。
+        target.follows_event_id = source_follows if source_follows != target_id else None
+    else:
+        if target.follows_event_id == source_id:
+            target.follows_event_id = None
+        if (
+            not target_is_ancestor_of_source
+            and target.follows_event_id is None
+            and source_follows is not None
+            and source_follows != target_id
+        ):
+            target.follows_event_id = source_follows
     session.add(source)
+    session.add(target)
+    session.flush()
+
+    post_ancestors = _follows_chain(session, target_id)
+    if post_ancestors:
+        true_root = post_ancestors[-1]
+        target.story_id = true_root
+    else:
+        true_root = target_id
+        target.story_id = None
+    session.add(target)
+    session.flush()
+
+    session.exec(
+        update(EventRecord)
+        .where(
+            or_(
+                EventRecord.story_id.in_([source_id, target_id]),
+                EventRecord.follows_event_id == target_id,
+            ),
+            EventRecord.id != target_id,
+            EventRecord.status != "merged",
+        )
+        .values(story_id=true_root, updated_at=stamp)
+    )
     _recompute_event(session, target, stamp=stamp)
     session.commit()
     session.refresh(target)
@@ -1102,6 +1292,7 @@ __all__ = [
     "ADMIN_STATUSES", "BOARD_LIMIT", "EMPTY_REASON_NO_EVENTS", "EventBoardError", "MAX_WINDOW_HOURS",
     "MIN_PUBLISHERS", "NEW_HOURS", "READER_WINDOW_HOURS", "RECENT_HOURS", "SNAPSHOT_CRON", "SNAPSHOT_JOB_ID",
     "SNAPSHOT_WINDOWS", "WINDOW_HOURS",
-    "board_event_ids", "build_rank_snapshot", "detach_member", "list_events", "merge_events", "read_board",
-    "read_event", "reader_source_infos", "resolve_redirect", "shanghai_date", "visible_member_links",
+    "board_event_ids", "build_rank_snapshot", "detach_member", "list_events",
+    "merge_events", "read_board", "read_event", "reader_source_infos", "resolve_redirect", "shanghai_date",
+    "visible_event_summaries", "visible_member_links", "visible_origin_events",
 ]

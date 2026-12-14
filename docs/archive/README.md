@@ -5,6 +5,10 @@
 > `docs/frontend/conventions.md` / `docs/sources/curation_policy.md` 等活跃文档。
 > 按「故事」分组索引;文内常含 ☐/☑ 进度符,均为当时状态。
 
+## 双窗口事件归并与事件链回溯(2026-12,issue #366,拆出 #370)
+
+- [issue-366-event-story-window.md](./issue-366-event-story-window.md) — GPT-6.3 Astra 发布周期暴露的四项缺口取证(§1)、零迁移双窗口事件归并与故事线根指针设计(窗口 1 首见 48h + 发布双时钟弹性 72h 区分反应汇编与一手深度评测,窗口 2 六十天历史锚点窗单次调用三态裁决迟到复述吸收 vs 新标题后续建事;§2–§3.1)、事件读取侧 `story.origin_*` 与 `followups[].{publishers,members}` 契约扩展及管理员合并无环维护(§3.2)、公共日报近 60 天已报事件跨日确定性抑制与个人早报历史 `closed` 复述拦截 + `origin_event` 可见性复核(§3.3–§3.4)、用户沙箱目检收敛后的事件详情统一时间线与早报回溯设计(回撤日报前序锚点与阅读窗「事件脉络」并单独立 #370;§4)、Archive Sync `events` 流跨页补链与混版本部署顺序(§5),以及 Codex(`gpt-6-astra`)三轮交叉检视闭环记录(§6)。
+
 ## MCP Server 2.0 与 Agent 技能包智能升级(2026-12,issue #362,关联 #223)
 
 - [issue-362-mcp-skills-v2.md](./issue-362-mcp-skills-v2.md) — 对外 MCP Server 与可下载技能包面向桌面/编码 Agent(Claude Code / Claude Desktop / Cursor / Codex)的三批闭环升级:背景与旧版 5 工具断代诊断(§1)、拍板红线(100% 纯只读与零付费副作用、订阅域与早报/兴趣透镜双层权限边界、播客已发布原稿 ≤3×800 字片段粒度;§2)、混版本零同步流影响分析(§3)、三批落地(Wave 1 PR #363 基础修缮 + `bm25`/多词并集/短词补召回 + 双评分/摘要/标签投影 + `readOnlyHint` + 热点事件工具;Wave 2 PR #364 个人偏好/纯只读早报/跨公开源兴趣命中/公共精编/播客原稿片段/收藏夹/4 个 MCP Prompts/免 Cookie 公开技能包下载与 v2 模板;Wave 3 设置柜父组件会话代次校验的明文令牌自动填充、`Claude CLI` 与六档桌面/编码 Agent 配置、13 工具按范围分组 + 源码与运行时双重对账守卫与多客户端技能安装命令;§4),以及三批 Codex(`gpt-6.2-astra` `xhigh`)协商式交叉检视记录(§5)。
