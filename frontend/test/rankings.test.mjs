@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
+import { withFreshAnalysis } from '../src/utils/analysisProjection.js';
 import {
   RANKING_SEGMENTS,
   beijingDayLabel,
@@ -285,7 +286,17 @@ test('事件脉络与 #dorami-event 锚点:一跳/两跳回溯、自环过滤、
   const mobileReader = read('../src/components/mobile/MobileReader.jsx');
   assert.match(mobileReader, /onReturnOrigin=\{eventOriginReturn \? returnFromEventOrigin : null\}/);
   assert.match(mobileReader, /setBriefRestore\(\{\s*date: b\.date \|\| null,/);
+  assert.match(mobileReader, /querySelector\('\.m-read-scroll'\)\?\.scrollTop/);
+  assert.match(mobileReader, /pendingReadScrollRef/);
 
   const personalBrief = read('../src/components/PersonalBriefPage.jsx');
   assert.match(personalBrief, /kind: 'brief',\s*date: selDate,\s*revision: edition\?\.revision \?\? null/);
+
+  // 详情回读合并保留 event_context,分析轮询不含该键时不冲掉已有脉络
+  const mergedDetail = withFreshAnalysis({ id: 'a1' }, { id: 'a1', event_context: { event_id: 3, member_count: 2 } });
+  assert.deepEqual(mergedDetail.event_context, { event_id: 3, member_count: 2 });
+  const afterPoll = withFreshAnalysis(mergedDetail, { id: 'a1', quality_score: 8.8 });
+  assert.deepEqual(afterPoll.event_context, { event_id: 3, member_count: 2 });
+  const clearedDetail = withFreshAnalysis(afterPoll, { id: 'a1', event_context: null });
+  assert.equal(clearedDetail.event_context, null);
 });

@@ -765,9 +765,9 @@ export default function RankingsPage({
                 <ChevronLeft aria-hidden="true" />上一事件
               </button>
             )}
-            {originBackLabel && onReturnOrigin && eventTrail.length === 0 && (
+            {originBackLabel && onReturnOrigin && (
               <button type="button" className="rk-back" onClick={onReturnOrigin}>
-                <ChevronLeft aria-hidden="true" />{originBackLabel}
+                {eventTrail.length === 0 && <ChevronLeft aria-hidden="true" />}{originBackLabel}
               </button>
             )}
             <button type="button" className="rk-back" onClick={closeEvent}>
@@ -813,15 +813,20 @@ export default function RankingsPage({
           className="rk-sheet"
           head={(
             <div className="rk-shead-row">
-              {eventTrail.length > 0 ? (
-                <button type="button" className="rk-back rk-sheet-back" onClick={popEventTrail}>
-                  <ChevronLeft aria-hidden="true" />上一事件
-                </button>
-              ) : (originBackLabel && onReturnOrigin) ? (
-                <button type="button" className="rk-back rk-sheet-back" onClick={onReturnOrigin}>
-                  <ChevronLeft aria-hidden="true" />{originBackLabel}
-                </button>
-              ) : null}
+              {(eventTrail.length > 0 || (originBackLabel && onReturnOrigin)) && (
+                <div className="rk-backrow">
+                  {eventTrail.length > 0 && (
+                    <button type="button" className="rk-back rk-sheet-back" onClick={popEventTrail}>
+                      <ChevronLeft aria-hidden="true" />上一事件
+                    </button>
+                  )}
+                  {originBackLabel && onReturnOrigin && (
+                    <button type="button" className="rk-back rk-sheet-back" onClick={onReturnOrigin}>
+                      {eventTrail.length === 0 && <ChevronLeft aria-hidden="true" />}{originBackLabel}
+                    </button>
+                  )}
+                </div>
+              )}
               <EventDetailHead detail={detail} onOpenRelatedEvent={jumpRelatedEvent} />
             </div>
           )}

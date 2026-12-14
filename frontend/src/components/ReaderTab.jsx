@@ -309,6 +309,7 @@ export default function ReaderTab({
     setRankingRestore(null); // 点入口是新开,不落回旧位
     setRankingsOpen(true);
   }, [closeDiscover, goView, leaveBriefTrail, setBriefOpen, setRankingRestore, setRankingsOpen, socialView, supersedePendingOpen]);
+  const pendingReadScrollRef = useRef(null);
   const openEventDetail = useCallback((target, originCtx = 'article') => {
     if (!target?.event_id) return;
     supersedePendingOpen();
@@ -316,7 +317,14 @@ export default function ReaderTab({
     if (socialView) goView('article');
     const origin = typeof originCtx === 'string' ? { kind: originCtx } : (originCtx || { kind: 'article' });
     const fromBrief = origin.kind === 'brief';
-    setEventOriginReturn(origin);
+    const readScrollTop = !fromBrief
+      ? (document.querySelector('.reader-pane')?.scrollTop || 0)
+      : 0;
+    setEventOriginReturn({
+      ...origin,
+      articleId: !fromBrief ? (activeArticle?.id || null) : null,
+      readScrollTop,
+    });
     setBriefOpen(false);
     setRankingSegment('events');
     setRankingRange('week');
@@ -326,7 +334,7 @@ export default function ReaderTab({
       originBackLabel: fromBrief ? '返回早报' : '返回阅读',
     });
     setRankingsOpen(true);
-  }, [closeDiscover, goView, setBriefOpen, setRankingRange, setRankingRestore, setRankingSegment, setRankingsOpen, socialView, supersedePendingOpen]);
+  }, [activeArticle?.id, closeDiscover, goView, setBriefOpen, setRankingRange, setRankingRestore, setRankingSegment, setRankingsOpen, socialView, supersedePendingOpen]);
   const returnFromEventOrigin = useCallback(() => {
     const origin = eventOriginReturn;
     setEventOriginReturn(null);
@@ -342,8 +350,40 @@ export default function ReaderTab({
         });
       }
       setBriefOpen(true);
+    } else if (origin?.articleId && origin.readScrollTop > 0) {
+      pendingReadScrollRef.current = { articleId: origin.articleId, top: origin.readScrollTop };
     }
   }, [eventOriginReturn, setBriefOpen, setBriefRestore, setRankingRestore, setRankingsOpen]);
+  useLayoutEffect(() => {
+    const pending = pendingReadScrollRef.current;
+    if (!pending || rankingsOpen || briefOpen || !activeArticle?.id) return undefined;
+    if (activeArticle.id !== pending.articleId) {
+      pendingReadScrollRef.current = null;
+      return undefined;
+    }
+    if (activeBodyLoading) return undefined;
+    const el = document.querySelector('.reader-pane');
+    if (!el) return undefined;
+    const apply = () => {
+      if (el.scrollHeight > el.clientHeight) {
+        el.scrollTop = pending.top;
+      }
+    };
+    apply();
+    const frame = requestAnimationFrame(apply);
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(apply) : null;
+    if (observer && el.firstElementChild) observer.observe(el.firstElementChild);
+    const settle = window.setTimeout(() => {
+      apply();
+      observer?.disconnect();
+      pendingReadScrollRef.current = null;
+    }, 320);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.clearTimeout(settle);
+      observer?.disconnect();
+    };
+  }, [rankingsOpen, briefOpen, activeArticle?.id, activeBodyLoading, activeBody]);
   const openMatchedInterest = (ref, article = null) => {
     if (!rs.goInterest(ref, article)) return;
     setBriefOpen(false); setRankingsOpen(false); leaveBriefTrail(); closeDiscover();

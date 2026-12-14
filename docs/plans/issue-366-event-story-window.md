@@ -132,8 +132,11 @@
   6. **R1-6 [P2] 手机端从正文 / 早报跳入事件 `Sheet` 的「返回原处」闭环**:`MobileReader.jsx` 保存跳入前上下文并向移动 `RankingsPage` 传入 `onReturnOrigin`,手机 `Sheet` 头部渲染 `返回阅读` / `返回早报`。
   7. **R1-7 [P2] 个人早报跳入事件再返回的往期日期与滚动位置恢复**:`PersonalBriefPage.jsx` 携带 `{ date: selDate, revision, scrollTop, itemId }`,`ReaderTab.jsx` 与 `MobileReader.jsx` 返回时写入 `briefRestore`。
   8. **R1-8 [P2] 逐篇隔离重放复用本批新建 `new:<k>` 事件时补写 `follows_event_id`**:`_validate_decisions` 与 `_apply_batch` 在首篇因 `blocked` 清掉前序、同组后续成员携带合法 `follows` 时补齐前序与 `story_id`。
-- [x] 后端单测与回归:`tests/test_event_assignment.py`、`tests/test_event_board.py`、`tests/test_events_api.py`、`tests/test_archive_sync_events.py`、`tests/test_daily_brief.py`、`tests/test_daily_brief_endpoints.py`、`tests/test_personal_digest.py`、`tests/test_docs_index.py`、`tests/test_migrations.py`
-- [x] 前端守卫与构建:`npm run lint`、`npm test`(`typography` / `explanatorySlots` / `hoverGuard` / `chunkSplit` + 事件脉络与 `#dorami-event` 单测)、`npm run build`
+- **Codex R2 限定复检结论与收尾**(恢复同一会话 `01a2737e-3d87-7920-9b44-21c2762df11d`):
+  - R1-1、R1-2、R1-3、R1-4、R1-5、R1-7、R1-8 代码与定向测试全部核实闭环,未引入任何新 P1;
+  - R1-6 残余 1 项 P2(从长文滚动中部跳入事件再点「返回阅读」时,正文容器重挂载回到顶部):已在 `MobileReader.jsx`(`.m-read-scroll`)与 `ReaderTab.jsx`(`.reader-pane`)同步记录跳出前的 `readScrollTop` 并在返回重挂载后恢复原滚动高度,经 Playwright 实测断言闭环。
+- [x] 后端单测与回归:`tests/test_event_assignment.py`、`tests/test_event_board.py`、`tests/test_events_api.py`、`tests/test_archive_sync_events.py`、`tests/test_daily_brief.py`、`tests/test_daily_brief_endpoints.py`、`tests/test_personal_digest.py`、`tests/test_docs_index.py`、`tests/test_migrations.py`(358 项通过)
+- [x] 前端守卫与构建:`npm run lint`、`npm test`(`typography` / `explanatorySlots` / `hoverGuard` / `chunkSplit` + 事件脉络与 `#dorami-event` 单测,617 项通过)、`npm run build`
 - [x] 文档同波与 `python3 scripts/check_docs.py`(`0 个问题`)
-- [ ] Codex(`gpt-6-astra`)R2 限定复检通过
-- [ ] 隔离沙箱播种端到端视觉验收(桌面亮暗色 + 手机端)与用户目检放行
+- [x] Codex(`gpt-6-astra`)R1 + R2 本地协商式交叉检视收口
+- [ ] 隔离沙箱播种端到端视觉验收(桌面亮暗色 + 手机端,Playwright 自查完成,待用户目检放行)
