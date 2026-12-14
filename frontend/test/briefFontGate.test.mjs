@@ -1,6 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import React, { StrictMode, act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { createServer } from 'vite';
 import {
   areBriefFontsReady,
   collectBriefFontRequests,
@@ -506,8 +511,8 @@ test('样式与组件接线护栏(F2 / F3 / F7):is-font-fallback、显式字体�
   const page = read('../src/components/PersonalBriefPage.jsx');
   assert.doesNotMatch(page, /stageEditionFonts/, '旧暂存表 staged 已退役,杜绝后台预热或取消请求残留 fallback');
   assert.match(page, /if \(!selShowsToday \|\| willHold \|\| sameAsCurrent\) \{\s*\n\s*[^\n]*\n\s*warmBriefFonts\(reqs\);/);
-  assert.match(page, /if \(currentKey === timedOutLockKey\) setPreSettledKey\(timedOutLockKey\);/);
-  assert.match(page, /if \(preSettledKey && preSettledKey !== targetLockKey\) \{\s*\n\s*setPreSettledKey\(''\);/);
+  assert.match(page, /const nextToday = data \? \{ \.\.\.data, timedOutFontKey: validTimedOutKey \} : data;/);
+  assert.match(page, /timedOutFontKey: validTimedOutKey/);
   assert.match(page, /if \(isRawSkeleton\) \{\s*\n\s*if \(gate\.key !== ''\)/, '离开版期进入详情骨架屏时立即结束旧阅读锁');
   assert.match(page, /gate\.fallback\s*\n\s*\? rawEdition\s*\n\s*: projectReadyBriefEdition\(gate\.edition, rawEdition/, '切语言等待期间以最新 rawEdition 条目集为底,不复活已删条目');
   assert.match(page, /const latestReady = areBriefFontsReady\(latest\.reqs\);/, '预算结束时必须核验最新请求集而非仅凭旧请求 mode===ready 短路');
@@ -517,4 +522,427 @@ test('样式与组件接线护栏(F2 / F3 / F7):is-font-fallback、显式字体�
   assert.match(page, /<Headline[\s\S]*?preferChinese=\{shownPreferChinese\}/);
   assert.match(page, /<MobileHeadline[\s\S]*?preferChinese=\{shownPreferChinese\}/);
   assert.match(page, /<BriefItem[\s\S]*?preferChinese=\{shownPreferChinese\}/);
+});
+
+// 轻量内存 DOM 桩:供 React 19 createRoot + StrictMode 在 Node 单测中挂载真实 PersonalBriefPage 验证异步时序(Codex R3 F2)
+function createMiniDom() {
+  class MiniEvent {
+    constructor(type) { this.type = type; }
+    preventDefault() {}
+    stopPropagation() {}
+  }
+  class MiniNode {
+    constructor(nodeType, tagName = '') {
+      this.nodeType = nodeType;
+      this.nodeName = tagName.toUpperCase();
+      this.tagName = tagName.toUpperCase();
+      this.namespaceURI = 'http://www.w3.org/1999/xhtml';
+      this.childNodes = [];
+      this.parentNode = null;
+      this.ownerDocument = null;
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.style = {
+        setProperty(k, v) { this[k] = v; },
+        removeProperty(k) { delete this[k]; },
+        getPropertyValue(k) { return this[k] || ''; },
+      };
+      this.dataset = {};
+      this.scrollTop = 0;
+      this.scrollHeight = 800;
+      this.clientHeight = 600;
+      this.clientWidth = 960;
+      this.offsetWidth = 960;
+      this._text = '';
+      const self = this;
+      this.classList = {
+        _set() {
+          const cur = (self.attributes.get('class') || '').split(/\s+/).filter(Boolean);
+          return new Set(cur);
+        },
+        _save(s) { self.attributes.set('class', [...s].join(' ')); },
+        contains(c) { return this._set().has(c); },
+        add(...cs) { const s = this._set(); cs.forEach((c) => s.add(c)); this._save(s); },
+        remove(...cs) { const s = this._set(); cs.forEach((c) => s.delete(c)); this._save(s); },
+        replace(oldC, newC) {
+          const s = this._set();
+          if (s.has(oldC)) { s.delete(oldC); s.add(newC); this._save(s); return true; }
+          return false;
+        },
+      };
+    }
+    get parentElement() { return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null; }
+    get firstChild() { return this.childNodes[0] || null; }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return i >= 0 ? (this.parentNode.childNodes[i + 1] || null) : null;
+    }
+    get className() { return this.attributes.get('class') || ''; }
+    set className(v) { this.attributes.set('class', String(v || '')); }
+    get textContent() {
+      if (this.nodeType === 3) return this._text;
+      return this.childNodes.map((c) => c.textContent).join('');
+    }
+    set textContent(v) {
+      if (this.nodeType === 3) { this._text = String(v ?? ''); return; }
+      this.childNodes.forEach((c) => { c.parentNode = null; });
+      this.childNodes = [];
+      if (v !== '' && v != null) this.appendChild(this.ownerDocument.createTextNode(String(v)));
+    }
+    get nodeValue() { return this.nodeType === 3 || this.nodeType === 8 ? this._text : null; }
+    set nodeValue(v) { this._text = String(v ?? ''); }
+    setAttribute(k, v) {
+      const val = String(v);
+      this.attributes.set(k, val);
+      if (k.startsWith('data-')) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        this.dataset[camel] = val;
+      }
+    }
+    getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    hasAttribute(k) { return this.attributes.has(k); }
+    appendChild(child) {
+      if (child.nodeType === 11) {
+        [...child.childNodes].forEach((c) => this.appendChild(c));
+        return child;
+      }
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    insertBefore(child, ref) {
+      if (!ref) return this.appendChild(child);
+      if (child.nodeType === 11) {
+        [...child.childNodes].forEach((c) => this.insertBefore(c, ref));
+        return child;
+      }
+      if (child.parentNode) child.parentNode.removeChild(child);
+      const idx = this.childNodes.indexOf(ref);
+      child.parentNode = this;
+      if (idx < 0) this.childNodes.push(child);
+      else this.childNodes.splice(idx, 0, child);
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx >= 0) {
+        this.childNodes.splice(idx, 1);
+        child.parentNode = null;
+      }
+      return child;
+    }
+    remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+    cloneNode(deep = false) {
+      const copy = new MiniNode(this.nodeType, this.tagName);
+      copy.ownerDocument = this.ownerDocument;
+      copy._text = this._text;
+      for (const [k, v] of this.attributes) copy.attributes.set(k, v);
+      if (deep) this.childNodes.forEach((c) => copy.appendChild(c.cloneNode(true)));
+      return copy;
+    }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) || [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    removeEventListener(type, fn) {
+      const list = this.listeners.get(type) || [];
+      this.listeners.set(type, list.filter((f) => f !== fn));
+    }
+    dispatchEvent(ev) {
+      (this.listeners.get(ev.type) || []).slice().forEach((fn) => fn(ev));
+      return true;
+    }
+    getBoundingClientRect() { return { top: 0, bottom: 100, left: 0, right: 960, width: 960, height: 100 }; }
+    animate(_keyframes, options = {}) {
+      const duration = typeof options === 'number' ? options : (options.duration || 0);
+      return { duration, cancel() {}, finished: Promise.resolve() };
+    }
+    matches(sel) {
+      if (sel.startsWith('.')) {
+        const classes = sel.split('.').filter(Boolean);
+        return classes.every((c) => this.classList.contains(c));
+      }
+      return this.tagName === sel.toUpperCase();
+    }
+    closest(sel) {
+      let cur = this;
+      while (cur && cur.nodeType === 1) {
+        if (cur.matches(sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelectorAll(sel) {
+      const clean = sel.replace(/^:scope\s*>\s*/, '');
+      const directOnly = sel.startsWith(':scope >') || sel.startsWith(':scope>');
+      const out = [];
+      const visit = (node, depth) => {
+        for (const child of node.childNodes) {
+          if (child.nodeType !== 1) continue;
+          if (child.matches(clean)) out.push(child);
+          if (!directOnly || depth === 0) {
+            if (!directOnly) visit(child, depth + 1);
+          }
+        }
+      };
+      visit(this, 0);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  }
+
+  const doc = new MiniNode(9, '#document');
+  doc.ownerDocument = doc;
+  doc.documentElement = new MiniNode(1, 'html');
+  doc.documentElement.ownerDocument = doc;
+  doc.body = new MiniNode(1, 'body');
+  doc.body.ownerDocument = doc;
+  doc.documentElement.appendChild(doc.body);
+  doc.activeElement = doc.body;
+  doc.visibilityState = 'visible';
+  doc.createElement = (tag) => { const n = new MiniNode(1, tag); n.ownerDocument = doc; return n; };
+  doc.createElementNS = (_ns, tag) => doc.createElement(tag);
+  doc.createTextNode = (txt) => { const n = new MiniNode(3, '#text'); n.ownerDocument = doc; n._text = String(txt ?? ''); return n; };
+  doc.createComment = (txt) => { const n = new MiniNode(8, '#comment'); n.ownerDocument = doc; n._text = String(txt ?? ''); return n; };
+  doc.createDocumentFragment = () => { const n = new MiniNode(11, '#fragment'); n.ownerDocument = doc; return n; };
+
+  class MiniIFrame extends MiniNode {}
+  const win = {
+    document: doc,
+    Event: MiniEvent,
+    HTMLElement: MiniNode,
+    HTMLIFrameElement: MiniIFrame,
+    Element: MiniNode,
+    Node: MiniNode,
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() { return true; },
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    requestAnimationFrame: (fn) => setTimeout(() => fn(Date.now()), 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    getComputedStyle: () => ({
+      display: 'block',
+      paddingLeft: '0px',
+      paddingRight: '0px',
+      fontWeight: '600',
+      fontSize: '24px',
+      fontFamily: '"Dorami Serif", serif',
+      textWrap: 'balance',
+    }),
+    localStorage: {
+      getItem: () => null,
+      setItem: () => {},
+      removeItem: () => {},
+    },
+  };
+  doc.defaultView = win;
+  return { doc, win };
+}
+
+test('Codex R3 F2(React 19 StrictMode 组件时序):自动换版淡出落地与恢复往期等今日结束时,已消耗的 300ms 预算首帧直出回退态不二次等 300ms', async () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const rootDir = path.resolve(here, '..');
+  const prevGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLIFrameElement: globalThis.HTMLIFrameElement,
+    Element: globalThis.Element,
+    Node: globalThis.Node,
+    localStorage: globalThis.localStorage,
+    getComputedStyle: globalThis.getComputedStyle,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+  };
+
+  const { doc, win } = createMiniDom();
+  globalThis.window = win;
+  globalThis.document = doc;
+  globalThis.HTMLElement = win.HTMLElement;
+  globalThis.HTMLIFrameElement = win.HTMLIFrameElement;
+  globalThis.Element = win.Element;
+  globalThis.Node = win.Node;
+  globalThis.localStorage = win.localStorage;
+  globalThis.getComputedStyle = win.getComputedStyle;
+  globalThis.requestAnimationFrame = win.requestAnimationFrame;
+  globalThis.cancelAnimationFrame = win.cancelAnimationFrame;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const pendingFontResolvers = [];
+  let coldGlyphChar = '冷';
+  const fontFaces = [{ family: `"${SERIF_FAMILY}"` }, { family: `"${LATIN_SERIF_FAMILY}"` }];
+  doc.fonts = {
+    status: 'loaded',
+    ready: Promise.resolve(),
+    addEventListener() {},
+    removeEventListener() {},
+    [Symbol.iterator]() { return fontFaces[Symbol.iterator](); },
+    check(_desc, text) { return !String(text).includes(coldGlyphChar); },
+    load(_desc, text) {
+      if (String(text).includes(coldGlyphChar)) {
+        return new Promise((res) => { pendingFontResolvers.push(res); });
+      }
+      return Promise.resolve(fontFaces);
+    },
+  };
+
+  let fetchHandler = null;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (url, opts) => fetchHandler(String(url), opts);
+
+  const server = await createServer({
+    root: rootDir,
+    configFile: false,
+    server: { middlewareMode: true, hmr: false, watch: null },
+    appType: 'custom',
+    logLevel: 'silent',
+  });
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  try {
+    const { fmtDayKey } = await server.ssrLoadModule('/src/utils/readerTime.js');
+    const { default: PersonalBriefPage } = await server.ssrLoadModule('/src/components/PersonalBriefPage.jsx');
+    const now = new Date();
+    const todayDate = fmtDayKey(now);
+    const yest = new Date(now);
+    yest.setDate(yest.getDate() - 1);
+    const pastDate = fmtDayKey(yest);
+
+    // ── 路径 1:今日自动换版(rev 1 → rev 2),rev 2 含冷分片超时 300ms,旧版淡出 150ms 落地当帧即以回退态显示 rev 2(零骨架、零二次 300ms) ──
+    const rev1 = {
+      status: 'ready',
+      refresh_pending: null,
+      edition: {
+        id: 1,
+        report_date: todayDate,
+        revision: 1,
+        status: 'ready',
+        items: [{ id: 11, section: '重大事件', selection_lane: 'breaking', quality_score: 9.0, snapshot: { title: 'Warm rev1', title_zh: '热版头条一' } }],
+      },
+    };
+    const rev2Cold = {
+      status: 'ready',
+      refresh_pending: null,
+      edition: {
+        id: 2,
+        report_date: todayDate,
+        revision: 2,
+        status: 'ready',
+        items: [{ id: 22, section: '重大事件', selection_lane: 'breaking', quality_score: 9.4, snapshot: { title: 'Cold rev2', title_zh: '冷缓存新版头条' } }],
+      },
+    };
+    let currentTodayPayload = rev1;
+    fetchHandler = async (url) => {
+      if (url.includes('/briefs/today/ensure') || url.includes('/briefs/today')) {
+        return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => currentTodayPayload };
+      }
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ items: [rev1.edition] }) };
+    };
+
+    const mount1 = doc.createElement('div');
+    doc.body.appendChild(mount1);
+    const root1 = createRoot(mount1);
+    await act(async () => {
+      root1.render(React.createElement(StrictMode, null, React.createElement(PersonalBriefPage, {})));
+      await sleep(30);
+    });
+    assert.match(mount1.textContent, /热版头条一/);
+    assert.equal(mount1.querySelector('.bp-sheet').classList.contains('is-font-fallback'), false);
+
+    // 触发切回可见态(visibilitychange)发起 quiet 自动换版取回 rev2Cold:300ms 字体超时 + 150ms 淡出 = ~450ms(若二次等 300ms 则在 510ms 时仍停在骨架屏!)
+    currentTodayPayload = rev2Cold;
+    await act(async () => {
+      doc.dispatchEvent(new win.Event('visibilitychange'));
+      await sleep(510);
+    });
+    assert.equal(Boolean(mount1.querySelector('.bp-skel')), false, '淡出落地当帧即上屏,不得再落回骨架屏二次等待 300ms');
+    assert.match(mount1.textContent, /冷缓存新版头条/);
+    assert.equal(mount1.querySelector('.bp-sheet').classList.contains('is-font-fallback'), true);
+    await act(async () => { root1.unmount(); });
+    mount1.remove();
+
+    // ── 路径 2:从正文恢复往期(restore=pastDate),往期详情先取回并耗尽 300ms 字体预算,随后全局今日请求结束当帧直出往期回退态(零二次 300ms) ──
+    // 注意:StrictMode 会双挂初始 effect 发起两次 today/ensure,须用数组收集并一并放行所有挂起请求
+    const slowTodayResolvers = [];
+    const pastColdEdition = {
+      id: 39,
+      report_date: pastDate,
+      revision: 1,
+      status: 'ready',
+      items: [{ id: 391, section: '模型发布', selection_lane: 'breaking', quality_score: 8.9, snapshot: { title: 'Past cold', title_zh: '冷缓存往期头条' } }],
+    };
+    fetchHandler = (url) => {
+      if (url.includes('/briefs/today/ensure')) {
+        return new Promise((res) => {
+          slowTodayResolvers.push(() => res({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => rev1,
+          }));
+        });
+      }
+      if (url.includes(`/briefs/${pastDate}`)) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => pastColdEdition,
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({ items: [rev1.edition, pastColdEdition] }),
+      });
+    };
+
+    const mount2 = doc.createElement('div');
+    doc.body.appendChild(mount2);
+    const root2 = createRoot(mount2);
+    await act(async () => {
+      root2.render(
+        React.createElement(
+          StrictMode,
+          null,
+          React.createElement(PersonalBriefPage, { restore: { date: pastDate, revision: 1, scrollTop: 0 } }),
+        ),
+      );
+    });
+    // 挂载提交后被动 effect 已发出往期详情与今日请求;等往期详情先耗尽它的 300ms 字体预算(此时今日 ensure 仍在途,loading===true)
+    await act(async () => {
+      await sleep(340);
+    });
+    assert.equal(Boolean(mount2.querySelector('.bp-skel')), true, '今日请求未完成前仍处于全局初始骨架态');
+
+    // 今日请求返回:只给 30ms 微任务收敛窗口(远小于 300ms),往期必须首帧直接以回退字体上屏!
+    await act(async () => {
+      slowTodayResolvers.splice(0).forEach((fn) => fn());
+      await sleep(30);
+    });
+    assert.equal(Boolean(mount2.querySelector('.bp-skel')), false, '今日请求结束当帧往期直接以回退态上屏,不再多停 300ms 骨架');
+    assert.match(mount2.textContent, /冷缓存往期头条/);
+    assert.equal(mount2.querySelector('.bp-sheet').classList.contains('is-font-fallback'), true);
+
+    await act(async () => { root2.unmount(); });
+    mount2.remove();
+  } finally {
+    pendingFontResolvers.splice(0).forEach((res) => res(fontFaces));
+    coldGlyphChar = '__none__';
+    globalThis.fetch = origFetch;
+    await server.close();
+    for (const [k, v] of Object.entries(prevGlobals)) {
+      if (v === undefined) delete globalThis[k];
+      else globalThis[k] = v;
+    }
+  }
 });

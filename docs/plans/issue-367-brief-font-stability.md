@@ -70,4 +70,4 @@
   12. `F12`[P3,接受已修]:移动规范字重、时序描述、`index.html` gzip 体积注释与回滚双向边界同步更新。
 - **R2 复检结论与逐条收口**:
   - R2 对照清单复检 `9c98b2f6..1f47a3e7`:`F4`、`F6`、`F7`、`F8`、`F9`、`F10`、`F11`、`F12` 8 项通过,未发现 P0/P1,复现 4 项 P2 边界(`F1` 切偏好等待期间同版补译短路与手机删头条后新头条首次露出斜体原题、`F2` 等待期间切偏好残留旧键 `preSettledKey`、`F3` 回退态删项后切偏好短暂显示旧条目及切入往期骨架未清空旧锁、`F5` 恢复今日旧版次时在途 `detailLoading` 遮盖今日错误态);
-  - 已针对性修齐:`resolveBriefPosterState` 统一骨架与静态文案优先级;`preSettledKey` 严格绑定当前目标锁键并在键变化时即时作废;进入骨架屏立即清空 `gate.key`;`holdPreviousEdition` 恒以最新 `rawEdition` 条目集为底并在回退态同步更新 `gate.edition`;`fontSettling` 结算严格核验 `latest.reqs` 并对在途补译保留初始已就绪基线;`projectReadyBriefEdition` 纳入移动端新头条首次露出斜体原题判定(`hideOrig`)。
+  - 已针对性修齐:`resolveBriefPosterState` 统一骨架与静态文案优先级;`timedOutFontKey` 直接随已采纳的 `today`(在 `putToday` 落地那一拍写入)与 `detail` 状态保存,目标实际上屏时先复核 `areBriefFontsReady` 再单次消费,偏好变化或用户切日期/版次即作废(消除自动换版淡出与恢复往期等今日完成时的二次 `300ms` 等待,已配 React 19 `StrictMode` 组件时序测试);进入骨架屏立即清空 `gate.key`;`holdPreviousEdition` 恒以最新 `rawEdition` 条目集为底并在回退态同步更新 `gate.edition`;`fontSettling` 结算严格核验 `latest.reqs` 并对在途补译保留初始已就绪基线;`projectReadyBriefEdition` 纳入移动端新头条首次露出斜体原题判定(`hideOrig`)。
