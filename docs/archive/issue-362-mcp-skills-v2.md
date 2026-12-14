@@ -1,6 +1,6 @@
 # MCP Server 2.0 与 Agent 技能包智能升级方案(issue #362)
 
-> 状态:进行中
+> 状态:归档(2026-12-10:Wave 1 PR #363、Wave 2 PR #364 已合入 main;Wave 3 前端接入与对账守卫实现完成待用户沙箱目检放行,开发版 3.72.0-alpha)
 > 关联 Issue:[#362](https://github.com/zlzfun/DoramiSourceArchive/issues/362) · [#223](https://github.com/zlzfun/DoramiSourceArchive/issues/223)(事件层 wave 3 MCP 查询)
 > 实现方:Antigravity Gemini 4 Carbon High;检视方:Codex(`gpt-6.2-astra` `xhigh`)
 
@@ -54,7 +54,7 @@
 - **全面声明 `ToolAnnotations(readOnlyHint=True, ...)`** 并将 `MCP_TOOLS_MANIFEST` 收敛至 `src/mcp_server.py` 单点导出,补齐与 `FastMCP.list_tools()` 的对账单测;
 - **热点事件上云(推进 #223)**:新增 `get_hot_events` 与 `get_event_detail`(仅认 `dfeed_` 个人聚合令牌,复用 `services/event_board.read_board` / `read_event` 并接入 `token_delivery_usage` 计量)。
 
-### Wave 2:「我关心的内容」智能层工具、播客原稿片段检索、MCP Prompts 与技能包 v2(第二批,实现完成待检视)
+### Wave 2:「我关心的内容」智能层工具、播客原稿片段检索、MCP Prompts 与技能包 v2(第二批,PR #364 已合入 `main` `17821bbf`)
 
 - 修复 `services/article_time.py` 小写 `'z'` RFC 3339 时间戳归一化(Wave 1 R4 观察项收口);
 - 新增 6 个纯只读智能工具(MCP 工具总数扩至 13 个,全部 `async` + `run_in_threadpool` + `_READONLY_ANNOTATIONS` + 前置参数/NUL 校验 + 含凭证私有源 `external_ai_allowed_source_ids` 统一剥离 + `token_delivery_usage` 计量):
@@ -67,11 +67,12 @@
 - 注册 4 个 `@mcp.prompt()` 快捷交互提示词(`what_i_care_about`、`today_brief`、`hot_events`、`topic_deep_dive`)并导出 `MCP_PROMPTS_MANIFEST`;
 - 重构技能包 `src/skill_templates/dorami-daily-brief/SKILL.md` 为涵盖 13 个 MCP 2.0 工具的渐进式取数情报技能(明确禁止在 MCP 已由 Header 鉴权时盲目向用户索要明文令牌),并新增免 Cookie 公开下载端点 `GET /api/public/skill/daily-brief`(纳入 `READER_API_PREFIXES`,在 `role=collector` 下返回 403)。
 
-### Wave 3:「设置 → 接入集成」桌面/编码 Agent 零摩擦接入与对账守卫(第三批,待开工)
+### Wave 3:「设置 → 接入集成」桌面/编码 Agent 零摩擦接入与对账守卫(第三批,本批完成)
 
-- 前端工具清单单一事实来源 + `frontend/test/mcpTools.test.mjs`(待建)自动对账守卫;
-- 刚签发令牌会话态下的内联配置填充与 Claude Code / Codex / Cursor 一键 CLI 配置格式;
-- 技能包多客户端目录与直装命令;隔离沙箱 Playwright 验证并交付用户目检。
+- 新增前端单一事实来源 `frontend/src/utils/mcpTools.js` + 源码对账测试 `frontend/test/mcpTools.test.mjs`(配 4 项反向突变自检)与 `LIGHT_TESTS` 运行时对账测试 `tests/test_docs_index.py`(对照真实 `FastMCP` / `TestClient` 核验 13 个工具、4 个 Prompt、必填/可选参数顺序、只读注解、单一鉴权解析器、双路径计量、`GROUP_MCP` 归组、匿名 GET 公开技能包路由与读者面禁用架构词守卫);
+- `SettingsModal.jsx` 单点维护带会话代次(`epoch`)、签发版本(`issueSeq`)与账号归属的 `sessionToken` 状态机,并通过 `projectVisibleSessionToken` 在渲染期同步按当前 `open` 与 `username` 屏蔽旧明文(消除 `useEffect` 执行前的单帧串号窗口);
+- `McpAccessSection.jsx` 提供 `Claude CLI`(`claude mcp add --scope user`)、`.mcp.json`(主框恒写 `Bearer ${DORAMI_TOKEN}` 防入库泄密 + 次框 `export`)、`Cursor`、`Codex`(纯无令牌 TOML 主框 + `export` 次框)、`OpenCode`、`URL`(Claude Desktop 自定义连接器 + 请求头)六档切换,区分状态读取失败与服务已停止且仅在确认有效端点后开放复制,按取数范围分组渲染全部 13 个工具与 4 个快捷提示词(首列 `196px` 防长名断词,精确说明管理员 `dfeed_` 文章直取与凭据过滤工具的边界);
+- `SkillSection.jsx` 按钮与子 Shell `mktemp + EXIT trap` 安装命令统一按 `API_BASE_URL` 构造公开端点 `${apiRoot}/public/skill/daily-brief`(兼容同源 `/api`、跨源 API 与自定义网关前缀 `/gateway`),支持 `Claude Code`(`~/.claude/skills/`)、`Codex`(`~/.codex/skills/`)、`Cursor`(`~/.cursor/skills/`)三档切换;同步更新 `docs-site/features/integrations.md` 与 `set-skill.png` 截图。
 
 ## 5. 检视记录
 
@@ -139,3 +140,38 @@
 ### Wave 2 · R4 / R5(`codex exec` `gpt-6.2-astra` `xhigh`,终审结论:**同意合入**)
 
 - **F7(P2,路径内嵌中文括号/引号的 feed URL 平衡定界扫描)**:R4 确认 `F6`、`F9`、`F10`(单条 SQL 绑定参数峰值降至 14)全部关闭,并将 `_sanitize_embedded_urls_in_label` 升级为配对定界平衡扫描器(跟踪 `「」`/`『』`/`（）`/`【】`/`《》`/`〈〉` 嵌套深度与外层 `()` 未闭合层数),同时在 `_get_personal_brief_impl` 先按快照原始 URL 源名做精确替换;提交 `f70f2750` 后 R5 实测确认两层 `selection_reason` 逐字收敛为 `来自订阅源「feed.example」的更新`,同意合入。
+
+### Wave 3 · R1(`codex exec` `gpt-6.2-astra` `xhigh`,基线 `17821bbf` → `dfb5819a`,0 P0 / 3 P1 / 8 P2 / 4 P3)
+
+15 条意见逐条核实后全部接受并批量修复:
+
+- **F1 + F4 + F5(P1/P2,设置柜明文令牌单点状态机、迟到回写拦截与跨页隐藏/失败保护)**:移除 `FeedTokenSection` 本地明文与显示副本,改由 `SettingsModal` 唯一持有带会话代次(`epoch`)与 `username` 的 `sessionToken` 状态机(`createEmptySessionTokenState` / `resetSessionTokenState` / `applyIssuedSessionToken` / `setSessionTokenRevealed` / `reconcileSessionTokenWithServer`),弹窗关闭或切换账号即递增 `epoch` 丢弃在途签发响应(F1);跨分区共享 `revealed` 态,隐藏时 `McpAccessSection` 屏上仅渲染脱敏预览而复制按钮复制完整可用配置(F4);状态重读失败(`loadFailed`)无条件进入 `unknown` 重试态禁止跳过确认直接轮换,且服务端 `token_preview` 因他处轮换变化时同步清空缓存旧明文(F5)。
+- **F2 + F12(P1/P3,带凭据自定源交付边界与管理员范围文案统一)**:`McpAccessSection` 折叠说明改按真实账号角色 `adminScope` 分支(管理员切阅读器界面时与范围签一致),并连同 `docs-site/features/integrations.md` 如实区分「本人订阅文章接口返回本人已订阅的全部可见源(含本人订阅的自定源)」与「个人偏好/早报/兴趣/收藏、播客原稿及全站热点/精选自动剔除隐藏源与带私有凭据源」;`reader-distribution.md` 明确拆列 1 个可选令牌目录工具、5 个订阅域工具与 7 个 `dfeed_` 专属工具。
+- **F3 + F7 + F8(P1/P2,客户端配置规范与入库泄密防护)**:`MCP_CLIENT_FORMATS` 拆分为 6 档精确格式——`Claude CLI` 显式加 `--scope user` 写入本机用户级配置;`项目 .mcp.json`(`claude_project`)主框恒定输出 `Bearer ${DORAMI_TOKEN}` 绝不写入个人真令牌(防入库提交泄密,环境变量命令由次框独立复制,F3);`Cursor` 单独成档(移除不兼容该 JSON 的 `Cline` / `Windsurf` / `Claude Desktop` 标签,`Claude Desktop` 自定义连接器归入带 Bearer 凭据次框的 `URL` 档,F7);`Codex` 主框仅输出不含明文注释的纯 TOML(并校验 URL 不含换行或控制字符),`export DORAMI_TOKEN=...` 拆至独立可复制次框(F8)。
+- **F6 + F9 + F10(P2,可靠端点推导、`API_BASE_URL` 跨源技能下载与 `mktemp` 防串包)**:新增 `resolveApiRoot` 与 `resolveMcpEndpointUrl`,在 `/api/mcp/status` 尚未返回前禁用配置复制且回退地址由 `API_BASE_URL` + 当前站点 origin 推导(不再盲退到 `127.0.0.1:8088`,F6);`SkillSection` 按钮下载与终端命令统一走 `buildSkillDownloadUrl(API_BASE_URL, origin)` 兼容同源代理与跨源 API 部署(F10),终端安装命令改用子 Shell `mktemp -t dorami-skill.XXXXXX` + `EXIT` trap 清理避免并发 `/tmp` 串包(F9)。
+- **F11(P2,前后端双端实质契约对账守卫)**:`frontend/test/mcpTools.test.mjs` 新增对 `_READONLY_ANNOTATIONS` 四项布尔真值、每工具唯一鉴权解析器、`ok=False`/`True` 双路径计量、`token_usage.channel_group` 的 `GROUP_MCP("mcp")` 返回分支、`@router.get("/api/public/skill/daily-brief")` HTTP 方法及 JSX 全文禁词的解析与反向突变自检;同时在 `LIGHT_TESTS` 包含的 `tests/test_docs_index.py` 新增 `test_frontend_mcp_tools_manifest_matches_live_fastmcp_and_metering` 对照真实运行的 `FastMCP.list_tools()` / `list_prompts()` schema 与匿名 HTTP `GET`(及 `POST -> 405`)核验。
+- **F13 + F14 + F15(P3,工具说明精确化、无障碍 `aria-pressed` 与手册截图同步)**:`get_article` 写明「可交付正文(受限论文返回摘要)」,`today_brief` 区分今日早报与历史定界日报(F13);移除 `SkillSection` 目录行重复的客户端胶囊并为两处 `.mini-seg-btn` 补齐 `aria-pressed`(F14);在隔离沙箱实测后同步更新 `docs-site/features/images/set-skill.png` 截图与归档记录(F15)。
+
+### Wave 3 · R2(`codex exec` `gpt-6.2-astra` `xhigh`,复检 `dfb5819a..1d320260`,8/15 关闭、收口余下 7 项边界与文档对齐)
+
+- **F1(P1,渲染期同步账号/开关屏蔽消除单帧串号窗口)**:新增 `projectVisibleSessionToken(sessionToken, { isOpen, currentUsername })`,在 `SettingsModal` 渲染期同步校验 `open` 与 `username` 归属——同一打开弹窗从 Alice 切到 Bob 或关闭弹窗的第一帧 React 提交即对子组件返回空令牌态,不再等待被动 `useEffect` 下一轮提交才擦除,并在 `mcpTools.test.mjs` 补齐真实 `SettingsModal` React 提交序列测试。
+- **F2(P1,管理员 `dfeed_` 文章直取与凭据过滤工具的范围区分)**:将管理员「订阅检索与播客」范围签改为「全站可见平台来源」,并在 `McpAccessSection.jsx` 折叠说明、`docs-site/features/integrations.md` 及 `docs/architecture/reader-distribution.md` 中如实说明:管理员 `dfeed_` 在文章浏览/搜索/单篇/上下文接口对应 `resolve_all_visible_source_ids`(全站未隐藏平台来源、排除 `user_rss_*`,不按凭据属性二次过滤),而 `search_podcast_transcripts` 与跨源智能/精编/热点/收藏夹工具则额外剔除带私有凭据的来源。
+- **F5(P2,连续轮换时旧状态 GET 迟到防护)**:`sessionToken` 增加单调递增的 `issueSeq`,并在 `FeedTokenSection` 为状态查询维护 `statusReqSeqRef` 请求序号——轮换发起与成功时立即作废早先在途的 `fetchFeedToken()`,且 `reconcileSessionTokenWithServer` 严格核对 `{ reqEpoch, reqIssueSeq, currentUsername }`,杜绝第一次轮换的迟到状态响应清掉第二次轮换刚签发的有效明文。
+- **F6(P2,区分 MCP 状态读取失败与服务已停止)**:`McpAccessSection` 独立维护 `statusLoadFailed`(配「读取失败 + 重试」),请求失败不再伪装成 `{ enabled: false, url: null }` 的「已停止」态;新增 `isConfirmedMcpEndpoint(status?.url)`,仅在后端返回有效端点后才启用配置与端点复制按钮。
+- **F10(P2,自定义非 `/api` 结尾网关前缀下载路径对齐)**:`buildSkillDownloadUrl` 对齐 `api.js` 与 `feedEndpoints.js` 约定,直接在 `resolveApiRoot` 后拼接 `/public/skill/daily-brief`,消除 `API_BASE_URL=/gateway` 时多拼一层 `/api` 的问题。
+- **F12 + F15(P3,手册单订阅 `dsub_` 适用工具说明与归档记录校准)**:`docs-site/features/integrations.md` 补齐 7 个 `dfeed_` 专属工具、1 个可选令牌目录工具与 5 个兼容 `dsub_` 的「订阅检索与播客」工具分类说明(F12);修正本文 §4 六档客户端配置与 §5 `tests/test_docs_index.py` 测试落点描述(F15)。
+
+### Wave 3 · R3(`codex exec` `gpt-6.2-astra` `xhigh`,复检 `1d320260..60859124`,5/7 关闭、收口余下 2 项状态与 URL 校验边界)
+
+- **F5(P2,轮换期间切分区不丢新令牌 & 换号后旧轮换响应不打断新账号状态加载)**:`FeedTokenSection.handleRotate` 在 `onSuccess` 中先将签发结果上交父组件 `onTokenIssued`(由 `SettingsModal` 按 `openRef`/`usernameRef`/`epoch` 裁决,确保同一会话切到「MCP 接入」导致子组件卸载后仍能收到新令牌),再通过 `isSameOwner()`(`mountedRef` + `epoch` + `username`)门控子组件本地 `setFeedToken`、`setRotating`、`statusReqSeqRef` 递增与后续 `fetchFeedToken()`,并在 `username` 变化时重置本地状态;补齐两个场景的 `SettingsModal` + `FeedTokenSection` 集成单测。
+- **F6(P2,确认端点严格校验绝对 HTTP(S) URL)**:`isConfirmedMcpEndpoint` 升级为校验 `http://` 或 `https://` 绝对 URL 且经 `new URL` 解析具有非空 `hostname`、不含空白与控制字符,拒绝 `'not a URL'`、`'/mcp'`、`'ftp://example.org/mcp'` 等无效串开放配置复制。
+
+### Wave 3 · R4(`codex exec` `gpt-6.2-astra` `xhigh`,复检 `60859124..db4c1fa5`,收口跨分区重返单飞轮换与原始串 `Cc` 控制字符校验)
+
+- **F5(P2,父组件跨分区持有轮换单飞锁与 `rotateId` 严格对号)**:将 `rotateFeedToken` 调用与 `rotating` / `activeRotateId` 状态提升至 `SettingsModal` 跨分区单点持有(`beginSessionTokenRotation` / `finishSessionTokenRotation` + `rotateGuardRef`),同一会话一次仅允许一个在途轮换请求——切到「MCP 接入」再切回「聚合接口」时保持 `rotating=true` 禁用重复发起,且 `applyIssuedSessionToken` 严格校验 `payload.rotateId === base.activeRotateId` 杜绝旧响应迟到覆盖新令牌。
+- **F6(P2,原始端点字符串免 `trim()` 空白与全量 Unicode `Cc` 控制字符校验)**:`isConfirmedMcpEndpoint` 直接在原始字符串上拦截任何空白字符与 Unicode `\p{Cc}` 控制字符(覆盖前导空格、末尾换行及 `U+0085` 等 C1 控制字符),`sanitizeMcpUrl` 同步对齐 `\p{Cc}`。
+
+### Wave 3 · R5 / R6(`codex exec` `gpt-6.2-astra` `xhigh`,终审结论:**同意合入**)
+
+- **F5(P2,状态机强制 `rotateId` 正整数对号)**:`applyIssuedSessionToken` 与 `finishSessionTokenRotation` 均强制要求传入正整数 `rotateId` 且与在途 `activeRotateId`(`rotating === true`)严格相等,拒绝缺号调用覆盖既有明文或提前解除轮换锁,并移除 `SettingsModal` 未使用的 `onTokenIssued` 旁路回调。
+- **F6(P3,`sanitizeMcpUrl` 原串前置校验)**:移除 `sanitizeMcpUrl` 的前置 `trim()`,使直接调用 `buildMcpClientBundle` 时对前导空格、末尾换行与 `\p{Cc}` 同样立即抛出异常;提交 `c71c9026` 后 R6 复检确认 `F1`–`F15` 全量闭环、18/18 单测通过,同意合入(待当前会话用户沙箱目检放行后合入 `main`)。

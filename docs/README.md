@@ -84,7 +84,6 @@
 
 ## plans/ —— 活跃方案(☐ 进行中 / 排队中;落地后归档)
 
-- ☐ [plans/issue-362-mcp-skills-v2.md](./plans/issue-362-mcp-skills-v2.md) — **MCP Server 2.0 与 Agent 技能包智能升级(issue #362,关联 #223)**:修复 `browse_articles` 来源过滤与 `list_sources` 目录失真,升级 `bm25`/多词并集/短词检索与双评分/摘要/标签富化,全工具补 `readOnlyHint` 并分三波接入热点事件、个人早报/兴趣命中、播客原稿片段、渐进式技能包与桌面/编码 Agent 零摩擦接入。
 - ☐ [plans/issue-298-interest-governance.md](./plans/issue-298-interest-governance.md) — 候选治理、私有条件／话题匹配、审核通知与早报价值优先；持续验证已停止，当前为存量修复与提交整理，工程回归和语义质量分列。
 - ☐ [#313 公共日报跨天去重](plans/issue-313-cross-day-dedup.md) — 逐批取证、双侧事实与盲测验收门槛。
 
@@ -105,6 +104,8 @@
 静默仪器各工作区的 HTML 设计样页(`dorami-*-quiet.html`)与多页样页目录(`podcast-player/`、`social-translate/`、`visual-refine-final/`),`index.css` 注释以「刻度 1:1 取自」引用之;逐页对应的波次 / issue / 现行与否见 README。历史样页(登录探索、凭据柜、入口分析)在 `archive/design/`。`pr-assets/` 是 PR 配图。
 
 ## archive/ —— 已完结方案与执行记录(⊘ 归档;索引 [archive/README.md](./archive/README.md))
+
+- ⊘ [archive/issue-362-mcp-skills-v2.md](./archive/issue-362-mcp-skills-v2.md) — **MCP Server 2.0 与 Agent 技能包智能升级(issue #362,关联 #223,PR #363 / #364 / Wave 3,开发版 3.72.0-alpha)**:修复 `browse_articles` 来源过滤与 `list_sources` 目录失真,升级 `bm25`/多词并集/短词补召回与双评分/AI 摘要/规范标签富化,全 13 工具声明 `readOnlyHint=True` 并分三批落地热点事件、个人偏好与纯只读早报、跨公开源兴趣命中、公共精编、播客已发布原稿受限片段检索、收藏夹、4 个 MCP Prompts、公开技能下载端点与桌面/编码 Agent 零摩擦接入 UI + `mcpTools` 源码对账守卫。
 
 - ⊘ [archive/issue-358-cross-border-acceleration.md](./archive/issue-358-cross-border-acceleration.md) — **外网跨境与小带宽接入加速(issue #358,v3.70.6 / v3.70.7 / 3.71.0-alpha)**:1Mbps 出口带宽瓶颈分段实测、三波落地(P0 构建期 `.gz` 预压缩 + 动态 JSON 压缩 + `/assets/` 1 年缓存 + 流式/同步流透传;P1 中文字体表跨字重交错重排、撤除 +5s 盲拉 Markdown、请求去重与双壳按需分包,首屏核心资产并发冷下载由 `7.945s` 压至 `0.922s` 提速 `8.62×`;P2 `/api/runtime` 能力协商的 `variant=reader-v1` 有界 WebP 阅读衍生图与详情/列表 SQLite 查询瘦身)及 Codex 逐波检视记录。
 

@@ -1,7 +1,18 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDownUp, BookOpenText, Info, KeyRound, Lock, MessageSquare, Package, Palette, Plug2, Rss, User, X } from 'lucide-react';
 import Modal from './Modal';
-import { markFeedbackSeen } from '../api';
+import { markFeedbackSeen, rotateFeedToken } from '../api';
+import { runAction } from '../utils/runAction';
+import {
+  applyIssuedSessionToken,
+  beginSessionTokenRotation,
+  createEmptySessionTokenState,
+  finishSessionTokenRotation,
+  projectVisibleSessionToken,
+  reconcileSessionTokenWithServer,
+  resetSessionTokenState,
+  setSessionTokenRevealed,
+} from '../utils/mcpTools';
 import AccountSection from './settings/AccountSection';
 import AppearanceSection from './settings/AppearanceSection';
 import ReadingSection from './settings/ReadingSection';
@@ -81,11 +92,120 @@ export default function SettingsModal({ open, initialSection, onClose, theme, on
   );
 
   const [active, setActive] = useState('account');
+  // 本次设置柜打开期间由父组件唯一持有的明文 dfeed_ 令牌与轮换在途状态（同一会话一次仅允许一个轮换请求，跨分区切页保持在途锁）。
+  const [sessionToken, setSessionToken] = useState(() => createEmptySessionTokenState(0, username));
+  const openRef = useRef(open);
+  const usernameRef = useRef(username);
+  const showToastRef = useRef(showToast);
+  const rotateGuardRef = useRef({ seq: 0, active: false, epoch: -1, username: '' });
+  useEffect(() => { openRef.current = open; }, [open]);
+  useEffect(() => { usernameRef.current = username; }, [username]);
+  useEffect(() => { showToastRef.current = showToast; }, [showToast]);
 
-  // 打开时落到深链分区。
+  // 渲染期按当前 open 与 username 同步屏蔽上一会话/上一账号的缓存明文与轮换中状态，消除 useEffect 执行前的单次提交串号窗口。
+  const visibleSessionToken = useMemo(
+    () => projectVisibleSessionToken(sessionToken, { isOpen: Boolean(open), currentUsername: username }),
+    [sessionToken, open, username],
+  );
+  const visibleSessionRef = useRef(visibleSessionToken);
+  useEffect(() => { visibleSessionRef.current = visibleSessionToken; }, [visibleSessionToken]);
+
+  // 打开时落到深链分区并刷新会话代次；关闭或切换账号时递增代次、清空明文并解除旧会话轮换锁。
   useEffect(() => {
     if (open) setActive(initialSection || 'account');
   }, [open, initialSection]);
+
+  useEffect(() => {
+    rotateGuardRef.current = {
+      seq: rotateGuardRef.current.seq,
+      active: false,
+      epoch: -1,
+      username: '',
+    };
+    setSessionToken((prev) => resetSessionTokenState(prev, username));
+  }, [open, username]);
+
+  const handleRotateFeedToken = useCallback(() => {
+    if (!openRef.current) return Promise.resolve();
+    const cur = visibleSessionRef.current;
+    const reqUsername = String(usernameRef.current || '');
+    if (!reqUsername || cur.username !== reqUsername || cur.rotating) {
+      return Promise.resolve();
+    }
+    if (
+      rotateGuardRef.current.active &&
+      rotateGuardRef.current.epoch === cur.epoch &&
+      rotateGuardRef.current.username === reqUsername
+    ) {
+      return Promise.resolve();
+    }
+    const reqEpoch = cur.epoch;
+    const rotateId = (rotateGuardRef.current.seq || 0) + 1;
+    rotateGuardRef.current = {
+      seq: rotateId,
+      active: true,
+      epoch: reqEpoch,
+      username: reqUsername,
+    };
+    setSessionToken((prev) =>
+      beginSessionTokenRotation(prev, {
+        rotateId,
+        isOpen: Boolean(openRef.current),
+        currentUsername: reqUsername,
+      }),
+    );
+    const toastForOwner = (msg, tone) => {
+      if (openRef.current && String(usernameRef.current || '') === reqUsername) {
+        showToastRef.current?.(msg, tone);
+      }
+    };
+    return runAction(() => rotateFeedToken(), {
+      showToast: toastForOwner,
+      success: '已生成 个人聚合令牌',
+      onSuccess: (result) => {
+        setSessionToken((prev) =>
+          applyIssuedSessionToken(
+            prev,
+            {
+              token: result.token,
+              tokenPreview: result.token_preview,
+              epoch: reqEpoch,
+              rotateId,
+              username: reqUsername,
+            },
+            {
+              isOpen: Boolean(openRef.current),
+              currentUsername: usernameRef.current,
+            },
+          ),
+        );
+      },
+    }).finally(() => {
+      if (rotateGuardRef.current.seq === rotateId) {
+        rotateGuardRef.current.active = false;
+      }
+      setSessionToken((prev) =>
+        finishSessionTokenRotation(prev, {
+          epoch: reqEpoch,
+          rotateId,
+          username: reqUsername,
+        }),
+      );
+    });
+  }, []);
+
+  const handleToggleTokenReveal = useCallback(() => {
+    setSessionToken((prev) => setSessionTokenRevealed(prev, !prev.revealed));
+  }, []);
+
+  const handleServerTokenStatus = useCallback((serverStatus, reqMeta) => {
+    setSessionToken((prev) =>
+      reconcileSessionTokenWithServer(prev, serverStatus, {
+        ...(reqMeta || {}),
+        currentUsername: usernameRef.current,
+      }),
+    );
+  }, []);
 
   // 打开反馈分区即视为已读:上报 mark-seen(fire-and-forget)+ 通知 App 清角标。
   useEffect(() => {
@@ -159,12 +279,23 @@ export default function SettingsModal({ open, initialSection, onClose, theme, on
               <OpmlSection showToast={showToast} />
             )}
             {activeSection.id === 'feed' && !isGuest && (
-              <FeedTokenSection showToast={showToast} adminScope={isAdmin} onOpenMcp={() => setActive('mcp')} />
+              <FeedTokenSection
+                showToast={showToast}
+                adminScope={isAdmin}
+                username={username}
+                sessionToken={visibleSessionToken}
+                onRotateToken={handleRotateFeedToken}
+                onToggleReveal={handleToggleTokenReveal}
+                onServerTokenStatus={handleServerTokenStatus}
+                onOpenMcp={() => setActive('mcp')}
+              />
             )}
             {activeSection.id === 'mcp' && !isGuest && (
               <McpAccessSection
                 showToast={showToast}
                 canManage={adminConsole && collectorEnabled}
+                adminScope={isAdmin}
+                sessionToken={visibleSessionToken}
                 onOpenFeed={() => setActive('feed')}
               />
             )}
