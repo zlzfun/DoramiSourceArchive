@@ -414,9 +414,12 @@ def test_read_event_follows_redirects_orders_members_and_lists_followups(tmp_pat
     assert members["t2"]["source_role"] == "official" and members["t2"]["source_name"] == "Official"
     # 关联事件的标题同样只从可见成员算(F11):不是库里冻结的 stored 题。
     assert direct["followups"] == [
-        {"event_id": followup.id, "title": "Title f1", "first_seen_at": _iso(1)}
+        {"event_id": followup.id, "title": "Title f1", "first_seen_at": _iso(1), "first_report_at": _iso(1)}
     ]
-    assert follow["story"] == {"follows_event_id": target.id, "follows_title": "Title t2"}
+    assert follow["story"] == {
+        "follows_event_id": target.id, "follows_title": "Title t2", "follows_first_report_at": _iso(5),
+        "origin_event_id": target.id, "origin_title": "Title t2", "origin_first_report_at": _iso(5),
+    }
     assert closed["rank"] is None and closed["member_count"] == 2
     assert week_rank == 2  # 80 小时前的事件不在近 2 天榜上,在默认 7 天榜上
     assert members["t1"]["publisher_key"] == "media-src"
@@ -487,7 +490,10 @@ def test_llm_title_is_dropped_while_a_member_waits_in_backlog(tmp_path):
         assert board[event_id]["member_count"] == 2
         assert board[event_id]["title"] == "Acme launches a new model"
         assert detail["title"] == "Acme launches a new model"
-        assert board[follower_id]["story"] == {"follows_event_id": event_id, "follows_title": "Acme launches a new model"}
+        assert board[follower_id]["story"] == {
+            "follows_event_id": event_id, "follows_title": "Acme launches a new model", "follows_first_report_at": _iso(3),
+            "origin_event_id": event_id, "origin_title": "Acme launches a new model", "origin_first_report_at": _iso(3),
+        }
 
         # 第三篇(公开源)到达并重放:待补行删除、成员落库 → 事件完整,模型题恢复。
         session.delete(session.get(EventMemberBacklogRecord, (event.authority_id, "c")))
@@ -558,11 +564,17 @@ def test_related_events_follow_reader_visibility(tmp_path):
 
     # 隐藏源独占的后续事件不出现;带隐藏成员的后续事件标题退回可见报道题;按首见升序。
     assert detail["followups"] == [
-        {"event_id": tainted.id, "title": "Public follow-up report", "first_seen_at": _iso(4)},
-        {"event_id": follows_public.id, "title": "Title fp-1", "first_seen_at": _iso(1)},
+        {"event_id": tainted.id, "title": "Public follow-up report", "first_seen_at": _iso(4), "first_report_at": _iso(4)},
+        {"event_id": follows_public.id, "title": "Title fp-1", "first_seen_at": _iso(1), "first_report_at": _iso(1)},
     ]
-    assert board[follows_hidden.id]["story"] == {"follows_event_id": None, "follows_title": None}
-    assert board[follows_public.id]["story"] == {"follows_event_id": public.id, "follows_title": "Title pub-1"}
+    assert board[follows_hidden.id]["story"] == {
+        "follows_event_id": None, "follows_title": None, "follows_first_report_at": None,
+        "origin_event_id": None, "origin_title": None, "origin_first_report_at": None,
+    }
+    assert board[follows_public.id]["story"] == {
+        "follows_event_id": public.id, "follows_title": "Title pub-1", "follows_first_report_at": _iso(6),
+        "origin_event_id": public.id, "origin_title": "Title pub-1", "origin_first_report_at": _iso(6),
+    }
 
 
 def test_build_rank_snapshot_replaces_same_day_rows_transactionally(tmp_path, monkeypatch):
@@ -830,3 +842,77 @@ def test_board_with_members_matches_detail_and_adds_no_queries(tmp_path):
     # report_at 倒序:a1(2h) → a3(3h) → a2(4h)。
     assert [member["article_id"] for member in full["items"][0]["members"]] == ["a1", "a3", "a2"]
     assert sum(member["is_representative"] for member in full["items"][0]["members"]) == 1
+
+
+def test_multi_hop_story_origin_visibility_merge_and_article_event_context(tmp_path):
+    """issue #366:多跳事件脉络(e1 → e2 → e3)同时维护上一进展与起初事件;根事件被隐藏时回退可见前驱不越权泄露;
+    管理员合并维护根 story_id;article_event_context 对孤立单篇返回 None、对关联事件返回完整脉络。"""
+
+    sink = _sink(tmp_path, "story-chain.db")
+    with Session(sink.engine) as session:
+        e1 = _event(session, hours_ago=240, status="closed")
+        _article(session, "r1", "src-root", hours_ago=240, score=9.0, title="GPT-6.3 Astra 正式发布与全模态架构上线")
+        _article(session, "r2", "media-a", hours_ago=239, score=7.0, title="GPT-6.3 Astra 多方报道")
+        _member(session, e1, "r1", hours_ago=240, representative=True)
+        _member(session, e1, "r2", hours_ago=239)
+
+        e2 = _event(session, hours_ago=72, status="closed", follows=e1.id)
+        e2.story_id = e1.id
+        session.add(e2)
+        _article(session, "m1", "media-b", hours_ago=72, title="GPT-6.3 Astra 视频 API 降价")
+        _member(session, e2, "m1", hours_ago=72, representative=True)
+
+        e3 = _event(session, hours_ago=4, status="open", follows=e2.id)
+        e3.story_id = e1.id
+        session.add(e3)
+        _article(session, "n1", "media-c", hours_ago=4, title="GPT-6.3 Astra 3D 建模实测")
+        _member(session, e3, "n1", hours_ago=4, representative=True)
+
+        solo = _event(session, hours_ago=2, status="open")
+        _article(session, "s1", "media-d", hours_ago=2, title="独立小新闻")
+        _member(session, solo, "s1", hours_ago=2, representative=True)
+        session.commit()
+
+        d1 = event_board.read_event(session, e1.id, now=NOW)
+        d3 = event_board.read_event(session, e3.id, now=NOW)
+        ctx_r1 = event_board.article_event_context(session, "r1")
+        ctx_n1 = event_board.article_event_context(session, "n1")
+        assert event_board.article_event_context(session, "s1") is None
+        assert event_board.article_event_context(session, "missing") is None
+        origins = event_board.visible_origin_events(session, [e1.id, e2.id, e3.id])
+
+        assert [f["event_id"] for f in d1["followups"]] == [e2.id, e3.id]
+        assert d3["story"] == {
+            "follows_event_id": e2.id,
+            "follows_title": "GPT-6.3 Astra 视频 API 降价",
+            "follows_first_report_at": _iso(72),
+            "origin_event_id": e1.id,
+            "origin_title": "GPT-6.3 Astra 正式发布与全模态架构上线",
+            "origin_first_report_at": _iso(240),
+        }
+        assert origins[e3.id]["event_id"] == e1.id and e1.id not in origins
+        assert ctx_r1["event_id"] == e1.id and ctx_r1["followup_count"] == 2 and ctx_r1["origin_event"] is None
+        assert ctx_n1["event_id"] == e3.id and ctx_n1["origin_event"]["event_id"] == e1.id
+
+        # 隐藏 e1 的全部来源后:e3 的起初事件回退到可见前驱 e2,不泄露隐藏根事件
+        session.add(AppSettingRecord(key="reader_hidden_source_ids", value='["src-root", "media-a"]'))
+        session.commit()
+        d3_hidden = event_board.read_event(session, e3.id, now=NOW)
+        assert d3_hidden["story"]["origin_event_id"] == e2.id
+        assert d3_hidden["story"]["follows_event_id"] == e2.id
+        assert event_board.visible_origin_events(session, [e3.id])[e3.id]["event_id"] == e2.id
+        assert event_board.article_event_context(session, "n1")["origin_event"]["event_id"] == e2.id
+        assert event_board.article_event_context(session, "r1") is None
+
+        # 解除隐藏并把根事件 e1 合并进更早的官方事件 e0:整条故事线的根收敛到 e0
+        session.delete(session.get(AppSettingRecord, "reader_hidden_source_ids"))
+        e0 = _event(session, hours_ago=245, status="closed")
+        _article(session, "o0", "media-e", hours_ago=245, title="GPT-6.3 Astra 官方预告")
+        _member(session, e0, "o0", hours_ago=245, representative=True)
+        session.commit()
+        event_board.merge_events(session, e1.id, e0.id, now=NOW)
+        assert session.get(EventRecord, e2.id).follows_event_id == e0.id
+        assert session.get(EventRecord, e2.id).story_id == e0.id
+        assert session.get(EventRecord, e3.id).story_id == e0.id
+        assert event_board.read_event(session, e3.id, now=NOW)["story"]["origin_event_id"] == e0.id
+

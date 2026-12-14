@@ -8,9 +8,11 @@ import {
   beijingDayLabel,
   beijingStamp,
   beijingTime,
+  eventFollowups,
   eventKicker,
   eventMetaParts,
   eventMovement,
+  eventStoryLinks,
   eventWindowHours,
   firstReportAt,
   latestUpdate,
@@ -18,6 +20,7 @@ import {
   memberTime,
   membersByTime,
   normalizeRankingSegment,
+  parseDoramiEventHref,
   rankingDataKey,
   rankingEmptyText,
   representativeOf,
@@ -216,4 +219,61 @@ test('行可悬停:点击由 <li> 接住、内容不再整片关指针;播客分
   assert.match(page, /title=\{scoreNote\}/);
   const css = read('../src/index.css');
   assert.ok(!/\.rk-side \{[^}]*pointer-events: none/.test(css), '.rk-side 不应再整片关指针(挡住 title)');
+});
+
+test('事件脉络与 #dorami-event 锚点:一跳/两跳回溯、自环过滤、后续进展列表', () => {
+  assert.deepEqual(eventStoryLinks(null), []);
+  assert.deepEqual(eventStoryLinks({ event_id: 10, story: {} }), []);
+  // 一跳(origin == follows):合并为单条「前序事件」
+  assert.deepEqual(
+    eventStoryLinks({
+      event_id: 20,
+      story: {
+        origin_event_id: 10,
+        origin_title: 'OpenAI 发布 GPT-6.3 Astra',
+        origin_first_report_at: '2026-10-20T01:00:00Z',
+        follows_event_id: 10,
+        follows_title: 'OpenAI 发布 GPT-6.3 Astra',
+        follows_first_report_at: '2026-10-20T01:00:00Z',
+      },
+    }, NOW),
+    [{ kind: 'origin', label: '前序事件', event_id: 10, title: 'OpenAI 发布 GPT-6.3 Astra', date: '10月20日' }],
+  );
+  // 多跳(origin != follows):同时给出「起初事件」与「上一进展」,自环不入列
+  assert.deepEqual(
+    eventStoryLinks({
+      event_id: 30,
+      story: {
+        origin_event_id: 10,
+        origin_title: '起初发布',
+        origin_first_report_at: '2026-10-10T01:00:00Z',
+        follows_event_id: 20,
+        follows_title: '中期降价',
+        follows_first_report_at: '2026-10-20T01:00:00Z',
+      },
+    }, NOW),
+    [
+      { kind: 'origin', label: '起初事件', event_id: 10, title: '起初发布', date: '10月10日' },
+      { kind: 'follows', label: '上一进展', event_id: 20, title: '中期降价', date: '10月20日' },
+    ],
+  );
+  assert.deepEqual(eventStoryLinks({ event_id: 10, story: { origin_event_id: 10, origin_title: '自身' } }, NOW), []);
+
+  assert.deepEqual(
+    eventFollowups({
+      event_id: 10,
+      followups: [
+        { event_id: 21, title: '后续一', first_report_at: '2026-10-22T01:00:00Z', first_seen_at: '2026-10-22T02:00:00Z' },
+        { event_id: 0, title: '无效' },
+        { event_id: 22, title: '', first_seen_at: '2026-10-23T01:00:00Z' },
+      ],
+    }, NOW),
+    [{ event_id: 21, title: '后续一', stamp: '10月22日 09:00' }],
+  );
+
+  assert.equal(parseDoramiEventHref('#dorami-event-3049'), 3049);
+  assert.equal(parseDoramiEventHref(' #dorami-event-12 '), 12);
+  assert.equal(parseDoramiEventHref('#dorami-event-0'), null);
+  assert.equal(parseDoramiEventHref('https://example.com/#dorami-event-12'), null);
+  assert.equal(parseDoramiEventHref(''), null);
 });

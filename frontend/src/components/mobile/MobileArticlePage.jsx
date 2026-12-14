@@ -73,6 +73,7 @@ export default function MobileArticlePage({
   showToast,
   onBack,
   onOpenInterest = null,
+  onOpenEvent = null,
   onLeaveForSearch = null, // 标签检索离开正文页的专用出口(不走早报返回,也不播收回动效)
 }) {
   const {
@@ -151,6 +152,12 @@ export default function MobileArticlePage({
   // 标题语言(issue #218):只看「优先显示中文」偏好,不随正文的译文 / 原文切换
   const paneTitle = titleView(activeArticle, preferChinese);
   const tags = displayAnalysisTags(activeArticle);
+  const eventContext = activeArticle.event_context || null;
+  const hasEventOrigin = Boolean(eventContext?.origin_event?.event_id && eventContext?.origin_event?.title);
+  const hasEventCluster = Boolean(
+    eventContext?.event_id && (Number(eventContext.member_count) >= 2 || Number(eventContext.followup_count) > 0),
+  );
+  const hasEventContext = Boolean(onOpenEvent && (hasEventOrigin || hasEventCluster));
 
   // 「⋯」菜单:项与顺序见 utils/readPage.readMenuSpec;动作与长按动作单同源(buildArticleMenuItems)
   const buildMenu = () => {
@@ -201,6 +208,7 @@ export default function MobileArticlePage({
       translatedBody={displayTranslatedBody}
       onResume={resumeTranslation}
       onRestart={restartTranslation}
+      onOpenEvent={onOpenEvent}
     />
   );
 
@@ -310,8 +318,36 @@ export default function MobileArticlePage({
               />
             </div>
           )}
-          {(tags.length > 0 || (!rs.isGuest && normalizeInterestMatches(activeArticle, { basis: 'current' }).length > 0)) && (
+          {(tags.length > 0 || hasEventContext || (!rs.isGuest && normalizeInterestMatches(activeArticle, { basis: 'current' }).length > 0)) && (
             <div className="reader-pane-foot reader-tag-groups">
+              {hasEventContext && (
+                <section className="reader-side-blk" aria-label="事件脉络">
+                  <div className="reader-side-k">事件脉络</div>
+                  <div className="reader-event-links">
+                    {hasEventOrigin && (
+                      <button
+                        type="button"
+                        className="reader-event-chip"
+                        onClick={() => onOpenEvent(eventContext.origin_event)}
+                      >
+                        <span>前序 · {eventContext.origin_event.title}</span>
+                      </button>
+                    )}
+                    {hasEventCluster && (
+                      <button
+                        type="button"
+                        className="reader-event-chip"
+                        onClick={() => onOpenEvent({ event_id: eventContext.event_id, title: eventContext.title })}
+                      >
+                        <span>
+                          本事件 · {eventContext.member_count} 篇报道
+                          {Number(eventContext.followup_count) > 0 ? ` · ${eventContext.followup_count} 项后续` : ''}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </section>
+              )}
               {tags.length > 0 && <section className="reader-side-blk" aria-label="文章标签">
                 <div className="reader-side-k">文章标签</div>
                 <div className="reader-pane-tags">

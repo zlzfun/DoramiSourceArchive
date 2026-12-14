@@ -249,6 +249,9 @@ class ScoredItem:
     # (加法键),同日重跑时早间批的论文才能计入当日名额。
     content_kind: str = ""
     content_value: Optional[float] = None
+    # 事件层归属与起初事件回溯(issue #366,加法可选键):有前序故事线时渲染站内回溯锚点,并随同日合并 / MCP 往返保持。
+    event_id: Optional[int] = None
+    origin_event: Optional[Dict[str, Any]] = None
 
     def to_reduce_dict(self) -> Dict[str, Any]:
         return {
@@ -277,6 +280,8 @@ class ScoredItem:
             "merged_ids": list(self.merged_ids),
             "content_kind": self.content_kind,
             "content_value": self.content_value,
+            "event_id": self.event_id,
+            "origin_event": dict(self.origin_event) if isinstance(self.origin_event, dict) else None,
         }
 
 
@@ -1072,17 +1077,104 @@ def precluster_same_event(items: List[ScoredItem]) -> List[ScoredItem]:
     return [it for i, it in enumerate(items) if i not in dropped]
 
 
+REPORTED_EVENT_LOOKBACK_DAYS = 60
+
+
 def load_event_ids_by_article(engine, article_ids: Iterable[str]) -> Dict[str, int]:
-    """article_id → 事件层归属(issue #121);无归属的不在返回里。日报预聚类的输入。"""
+    """article_id → 事件层当前终点归属(issue #121 / #366);无归属的不在返回里。日报预聚类与跨日事件抑制的输入。"""
     ids = sorted({str(value) for value in article_ids if value})
     if not ids:
         return {}
+    from services import event_board
+
     with Session(engine) as session:
-        rows = session.exec(
+        rows: list[tuple[str, int]] = []
+        for offset in range(0, len(ids), 400):
+            chunk = ids[offset:offset + 400]
+            rows.extend(session.exec(
+                select(EventMemberRecord.article_id, EventMemberRecord.event_id)
+                .where(EventMemberRecord.article_id.in_(chunk))
+            ).all())
+        resolved_cache: dict[int, int] = {}
+        result: Dict[str, int] = {}
+        for article_id, raw_eid in rows:
+            eid = int(raw_eid)
+            if eid not in resolved_cache:
+                resolved_cache[eid] = event_board.resolve_redirect(session, eid)[0]
+            result[str(article_id)] = resolved_cache[eid]
+    return result
+
+
+def load_previously_reported_events(
+    session: Session, *, exclude_date: str = "", days: int = REPORTED_EVENT_LOOKBACK_DAYS
+) -> set[int]:
+    """近期已发布公共日报正文已覆盖的事件 ID 集合(issue #366)。
+
+    只认 extensions.items 正选条目与其 merged_ids(不把只有标题的附录当作已充分报道),
+    经 EventMemberRecord + resolve_redirect 落到终点事件 ID。
+    """
+    from services import event_board
+
+    statement = (
+        select(ArticleRecord.extensions_json)
+        .where(ArticleRecord.source_id == DAILY_BRIEF_SOURCE_ID)
+        .order_by(ArticleRecord.publish_date.desc())
+        .limit(max(1, int(days)))
+    )
+    if exclude_date:
+        statement = statement.where(ArticleRecord.publish_date != exclude_date)
+    reported_article_ids: set[str] = set()
+    for raw_ext in session.exec(statement).all():
+        try:
+            ext = json.loads(raw_ext or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(ext, dict):
+            continue
+        for entry in ext.get("items") or []:
+            if not isinstance(entry, dict):
+                continue
+            aid = str(entry.get("id") or "").strip()
+            if aid:
+                reported_article_ids.add(aid)
+            for mid in entry.get("merged_ids") or []:
+                mid_str = str(mid or "").strip()
+                if mid_str:
+                    reported_article_ids.add(mid_str)
+    if not reported_article_ids:
+        return set()
+    raw_event_ids: set[int] = set()
+    id_list = sorted(reported_article_ids)
+    for offset in range(0, len(id_list), 400):
+        chunk = id_list[offset:offset + 400]
+        for (_aid, eid) in session.exec(
             select(EventMemberRecord.article_id, EventMemberRecord.event_id)
-            .where(EventMemberRecord.article_id.in_(ids))
-        ).all()
-    return {str(article_id): int(event_id) for article_id, event_id in rows}
+            .where(EventMemberRecord.article_id.in_(chunk))
+        ).all():
+            raw_event_ids.add(int(eid))
+    return {event_board.resolve_redirect(session, eid)[0] for eid in raw_event_ids}
+
+
+def enrich_items_with_event_origins(
+    session: Session,
+    items: Sequence[ScoredItem],
+    event_ids_by_article: Mapping[str, int],
+) -> None:
+    """为入选条目补齐 event_id 与读者可见的起初事件回溯信息(issue #366)。"""
+    if not items:
+        return
+    from services import event_board
+
+    for item in items:
+        resolved = event_ids_by_article.get(item.candidate.id)
+        if resolved is not None:
+            item.event_id = int(resolved)
+    origins = event_board.visible_origin_events(
+        session, [item.event_id for item in items if item.event_id is not None]
+    )
+    for item in items:
+        if item.event_id is not None and item.event_id in origins:
+            item.origin_event = dict(origins[item.event_id])
 
 
 def precluster_by_event(
@@ -1562,7 +1654,14 @@ def _entry_markdown(item: ScoredItem) -> str:
         netloc = urlparse(extra).netloc or "另见"
         source_line += f" · [{netloc}]({extra})"
     lines = [heading, source_line]
-    if item.followup_note:
+    origin = data.get("origin_event") if isinstance(data.get("origin_event"), dict) else None
+    if origin and origin.get("event_id") and origin.get("title"):
+        origin_title = str(origin["title"]).strip().replace("[", "［").replace("]", "］")
+        origin_date = str(origin.get("first_report_at") or "")[:10]
+        origin_label = f"{origin_date} · {origin_title}" if origin_date else origin_title
+        note_suffix = f" {item.followup_note}" if item.followup_note else ""
+        lines.append(f"*（前序事件：[{origin_label}](#dorami-event-{int(origin['event_id'])})）{note_suffix}*")
+    elif item.followup_note:
         lines.append(f"*（接前报）{item.followup_note}*")
     if data["summary"]:
         lines.append("核心总结：")
@@ -1677,6 +1776,23 @@ def _scored_item_from_stored(entry: Dict[str, Any], article_id: str) -> ScoredIt
         merged_ids=[str(i) for i in (entry.get("merged_ids") or []) if i],
         content_kind=str(entry.get("content_kind") or ""),
         content_value=_optional_value(entry.get("content_value")),
+        event_id=(
+            int(entry["event_id"])
+            if isinstance(entry.get("event_id"), int) and not isinstance(entry.get("event_id"), bool)
+            else None
+        ),
+        origin_event=(
+            {
+                "event_id": int(entry["origin_event"]["event_id"]),
+                "title": str(entry["origin_event"].get("title") or ""),
+                "first_report_at": entry["origin_event"].get("first_report_at"),
+            }
+            if isinstance(entry.get("origin_event"), dict)
+            and isinstance(entry["origin_event"].get("event_id"), int)
+            and not isinstance(entry["origin_event"].get("event_id"), bool)
+            and str(entry["origin_event"].get("title") or "").strip()
+            else None
+        ),
     )
 
 
@@ -2034,11 +2150,50 @@ async def _generate_daily_brief(
     # 附录也会一轮轮长成近线稿的倾倒场(codex 检视 P2 ×2)。
     with Session(engine) as session:
         prior_state = load_existing_brief_state(session, report_date)
+        reported_event_ids = load_previously_reported_events(session, exclude_date=report_date)
     prior_items: List[ScoredItem] = list(prior_state[0]) if prior_state is not None else []
     prior_title_only: List[BriefCandidate] = list(prior_state[1]) if prior_state is not None else []
     prior_ids = {it.candidate.id for it in prior_items}
     for it in prior_items:
         prior_ids.update(it.merged_ids)   # 早间已被代表吸收的条目同样视为「已在场」
+    event_ids_by_article = load_event_ids_by_article(
+        engine, [it.candidate.id for it in prior_items + scored],
+    )
+    dropped_reported_events = 0
+    if reported_event_ids:
+        # issue #366:往期日报正文已覆盖的事件做确定性跨日抑制(非官方稿直接剔除且不退回附录,
+        # 官方一手稿按 v3.35 权威例外保留并预设「官方一手确认」)。
+        kept_usable: List[ScoredItem] = []
+        for it in usable:
+            eid = event_ids_by_article.get(it.candidate.id)
+            if eid is not None and eid in reported_event_ids and it.candidate.id not in prior_ids:
+                if it.candidate.source_role == "official":
+                    if not it.followup_note:
+                        it.followup_note = "官方一手确认"
+                    kept_usable.append(it)
+                else:
+                    dropped_reported_events += 1
+            else:
+                kept_usable.append(it)
+        usable = kept_usable
+        before_bodyless = len(bodyless_passed)
+        bodyless_passed = [
+            c for c in bodyless_passed
+            if event_ids_by_article.get(c.id) not in reported_event_ids or c.source_role == "official"
+        ]
+        dropped_reported_events += before_bodyless - len(bodyless_passed)
+        if min_score > 0:
+            dropped_reported_events += sum(
+                1 for it in scored
+                if it.score_ok and it.candidate.has_content
+                and it.candidate.id not in prior_ids
+                and not _is_paper(it)
+                and min_score - APPENDIX_BAND <= it.score < min_score
+                and event_ids_by_article.get(it.candidate.id) in reported_event_ids
+                and it.candidate.source_role != "official"
+            )
+        if dropped_reported_events:
+            logger.info("日报[%s]：事件层跨日抑制剔除 %d 条往期已报同事件稿", report_date, dropped_reported_events)
     prior_backfilled_ids = {
         mid for it in prior_items if it.backfilled for mid in (it.candidate.id, *it.merged_ids)
     }
@@ -2055,12 +2210,17 @@ async def _generate_daily_brief(
     # 标题+链接填进「其它收录」)。低于近线带的仍直接 pass。
     near_band: List[ScoredItem] = []
     if min_score > 0:
-        # 论文不进近线带:去留只由论文名额决定,不按新闻分补足、也不进附录补位
+        # 论文不进近线带:去留只由论文名额决定,不按新闻分补足、也不进附录补位;
+        # 往期已报同事件的非官方近线稿一并排除,避免借附录重现。
         near_band = sorted(
             (it for it in scored
              if it.score_ok and it.candidate.has_content
              and it.candidate.id not in prior_ids
              and not _is_paper(it)
+             and (
+                 event_ids_by_article.get(it.candidate.id) not in reported_event_ids
+                 or it.candidate.source_role == "official"
+             )
              and min_score - APPENDIX_BAND <= it.score < min_score),
             key=_effective_score, reverse=True,
         )
@@ -2075,9 +2235,6 @@ async def _generate_daily_brief(
     # 当日已有正文一起进聚类:同日重跑时增量批与早间批报同一事件(不同文章 id)只算一个簇,
     # 缺口不会被重复计数;早间条目本身不进增量管线(由同日合并阶段统一处理)。
     # 事件层归属(issue #103):同事件成员先机械并簇再交模型;早间条目一并带上,同日重跑合并同用
-    event_ids_by_article = load_event_ids_by_article(
-        engine, [it.candidate.id for it in prior_items + usable + probe],
-    )
     deduped_all = await dedup_clusters(
         prior_items + usable + probe, cfg, usage_username=triggered_by,
         event_ids_by_article=event_ids_by_article,
@@ -2214,6 +2371,7 @@ async def _generate_daily_brief(
     # 补足稿计数在同日合并**之后**算:早间批补进的条目随 items 的 backfilled 标记回来
     backfilled_in_brief = sum(1 for it in selected if it.backfilled)
     with Session(engine) as session:
+        enrich_items_with_event_origins(session, selected, event_ids_by_article)
         recommendations = content_recommendations.select_recommendations(
             session, recommendation_pool, report_date=report_date,
             excluded_ids={
@@ -2312,6 +2470,7 @@ async def _generate_daily_brief(
             # 门槛偏高或名单过窄;全为零说明保底从未介入。
             "min_items": min_items, "threshold_backfilled": backfilled_in_brief,
             "near_miss_appendix": len(near_miss_appendix),
+            "suppressed_reported_event": dropped_reported_events,
             # 论文名额(issue #178 第三波):有内容价值的论文候选数 / 过内容价值门槛数 / 最终入选论文数
             "paper_min_content_value": paper_min,
             "paper_candidates": paper_candidates,

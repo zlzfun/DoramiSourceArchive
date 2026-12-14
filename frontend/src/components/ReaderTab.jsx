@@ -219,6 +219,7 @@ export default function ReaderTab({
   view,
 }) {
   const [brandFailed, setBrandFailed] = useState(false);
+  const [eventOriginReturn, setEventOriginReturn] = useState(null);
   const {
     briefOpen, setBriefOpen, rankingsOpen, setRankingsOpen,
     rankingSegment, setRankingSegment, rankingRange, setRankingRange,
@@ -304,9 +305,36 @@ export default function ReaderTab({
     if (socialView) goView('article');
     setBriefOpen(false);
     leaveBriefTrail();
+    setEventOriginReturn(null);
     setRankingRestore(null); // 点入口是新开,不落回旧位
     setRankingsOpen(true);
   }, [closeDiscover, goView, leaveBriefTrail, setBriefOpen, setRankingRestore, setRankingsOpen, socialView, supersedePendingOpen]);
+  const openEventDetail = useCallback((target, originKind = 'article') => {
+    if (!target?.event_id) return;
+    supersedePendingOpen();
+    closeDiscover();
+    if (socialView) goView('article');
+    const fromBrief = originKind === 'brief';
+    setEventOriginReturn({ kind: fromBrief ? 'brief' : 'article' });
+    setBriefOpen(false);
+    setRankingSegment('events');
+    setRankingRange('week');
+    setRankingRestore({
+      event: { event_id: Number(target.event_id), title: target.title || '' },
+      range: 'week',
+      originBackLabel: fromBrief ? '返回早报' : '返回阅读',
+    });
+    setRankingsOpen(true);
+  }, [closeDiscover, goView, setBriefOpen, setRankingRange, setRankingRestore, setRankingSegment, setRankingsOpen, socialView, supersedePendingOpen]);
+  const returnFromEventOrigin = useCallback(() => {
+    const origin = eventOriginReturn;
+    setEventOriginReturn(null);
+    setRankingRestore(null);
+    setRankingsOpen(false);
+    if (origin?.kind === 'brief') {
+      setBriefOpen(true);
+    }
+  }, [eventOriginReturn, setBriefOpen, setRankingRestore, setRankingsOpen]);
   const openMatchedInterest = (ref, article = null) => {
     if (!rs.goInterest(ref, article)) return;
     setBriefOpen(false); setRankingsOpen(false); leaveBriefTrail(); closeDiscover();
@@ -359,8 +387,42 @@ export default function ReaderTab({
   // 标签(AI 打的,归到 AI 那一边):窄窗在速读卡脚,宽窗在页边(issue #279 第三批;此前在标题区尾行)
   const paneTags = activeArticle ? displayAnalysisTags(activeArticle) : [];
   const hasCurrentInterests = !rs.isGuest && normalizeInterestMatches(activeArticle, { basis: 'current' }).length > 0;
-  const paneTagsEl = paneTags.length > 0 || hasCurrentInterests ? (
+  const activeEventContext = activeArticle?.event_context || null;
+  const hasEventOrigin = Boolean(activeEventContext?.origin_event?.event_id && activeEventContext?.origin_event?.title);
+  const hasEventCluster = Boolean(
+    activeEventContext?.event_id && (Number(activeEventContext.member_count) >= 2 || Number(activeEventContext.followup_count) > 0),
+  );
+  const hasEventContext = hasEventOrigin || hasEventCluster;
+  const paneTagsEl = paneTags.length > 0 || hasCurrentInterests || hasEventContext ? (
     <>
+      {hasEventContext && (
+        <section className="reader-side-blk" aria-label="事件脉络">
+          <div className="reader-side-k">事件脉络</div>
+          <div className="reader-event-links">
+            {hasEventOrigin && (
+              <button
+                type="button"
+                className="reader-event-chip"
+                onClick={() => openEventDetail(activeEventContext.origin_event, 'article')}
+              >
+                <span>前序 · {activeEventContext.origin_event.title}</span>
+              </button>
+            )}
+            {hasEventCluster && (
+              <button
+                type="button"
+                className="reader-event-chip"
+                onClick={() => openEventDetail({ event_id: activeEventContext.event_id, title: activeEventContext.title }, 'article')}
+              >
+                <span>
+                  本事件 · {activeEventContext.member_count} 篇报道
+                  {Number(activeEventContext.followup_count) > 0 ? ` · ${activeEventContext.followup_count} 项后续` : ''}
+                </span>
+              </button>
+            )}
+          </div>
+        </section>
+      )}
       {paneTags.length > 0 && <section className="reader-side-blk" aria-label="文章标签">
         <div className="reader-side-k">文章标签</div>
         <div className="reader-pane-tags">
@@ -522,6 +584,7 @@ export default function ReaderTab({
       translatedBody={displayTranslatedBody}
       onResume={resumeTranslation}
       onRestart={restartTranslation}
+      onOpenEvent={(target) => openEventDetail(target, 'article')}
     />
   ) : null;
 
@@ -1089,6 +1152,7 @@ export default function ReaderTab({
           onSubscribeSource={onRowSubscribeSource}
           guest={rs.isGuest}
           onGuestLogin={() => onGuestLogin?.()}
+          onOpenEvent={(target) => openEventDetail(target, 'brief')}
           onOpenArticle={async (articleId, ctx) => {
             // 结果回传早报页:false=不在库(早报页退到原链),null=被更晚的点击盖过(不动)
             const intent = holdIntent();
@@ -1111,11 +1175,13 @@ export default function ReaderTab({
           range={rankingRange}
           onRangeChange={setRankingRange}
           restore={rankingRestore}
+          onReturnOrigin={eventOriginReturn ? returnFromEventOrigin : null}
           onOpenArticle={async (articleId, ctx) => {
             const intent = holdIntent();
             const opened = await openArticleById(articleId, { silent: true });
             if (!opened) { releaseIntent(intent); return; }
             holdIntent(intent.how);
+            setEventOriginReturn(null);
             setRankingsOpen(false);
             setBriefReturn(ctx || null);   // 与早报同一条外出返回带:阅读窗顶「返回热点事件 / 返回榜单」
           }}

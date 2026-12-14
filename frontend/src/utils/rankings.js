@@ -230,3 +230,68 @@ export function eventMetaParts(detail, now = Date.now()) {
   if (first) parts.push(`首报 ${first}`);
   return parts;
 }
+
+// 事件脉络回溯(issue #366):单跳只出「前序事件」;多跳(origin !== follows)同时出「起初事件」与「上一进展」。
+export function eventStoryLinks(detail, now = Date.now()) {
+  const story = detail?.story;
+  if (!story || typeof story !== 'object') return [];
+  const selfId = Number(detail?.event_id) || 0;
+  const originId = Number(story.origin_event_id) || 0;
+  const followsId = Number(story.follows_event_id) || 0;
+  const dateOnly = (iso) => {
+    const stamp = beijingStamp(iso, now);
+    return stamp ? stamp.split(' ')[0] : '';
+  };
+  const links = [];
+  if (originId > 0 && originId !== selfId && story.origin_title) {
+    links.push({
+      kind: 'origin',
+      label: followsId > 0 && followsId !== originId ? '起初事件' : '前序事件',
+      event_id: originId,
+      title: String(story.origin_title),
+      date: dateOnly(story.origin_first_report_at),
+    });
+  }
+  if (followsId > 0 && followsId !== selfId && story.follows_title) {
+    if (!links.length) {
+      links.push({
+        kind: 'follows',
+        label: '前序事件',
+        event_id: followsId,
+        title: String(story.follows_title),
+        date: dateOnly(story.follows_first_report_at),
+      });
+    } else if (followsId !== originId) {
+      links.push({
+        kind: 'follows',
+        label: '上一进展',
+        event_id: followsId,
+        title: String(story.follows_title),
+        date: dateOnly(story.follows_first_report_at),
+      });
+    }
+  }
+  return links;
+}
+
+// 后续进展列表(issue #366):按首报或首见格式化日期时刻,过滤空项。
+export function eventFollowups(detail, now = Date.now()) {
+  const rows = Array.isArray(detail?.followups) ? detail.followups : [];
+  const selfId = Number(detail?.event_id) || 0;
+  return rows
+    .filter((row) => row && Number(row.event_id) > 0 && Number(row.event_id) !== selfId && row.title)
+    .map((row) => ({
+      event_id: Number(row.event_id),
+      title: String(row.title),
+      stamp: beijingStamp(row.first_report_at || row.first_seen_at, now),
+    }));
+}
+
+const DORAMI_EVENT_HREF_RE = /^#dorami-event-(\d+)$/;
+
+export function parseDoramiEventHref(href) {
+  const match = DORAMI_EVENT_HREF_RE.exec(String(href || '').trim());
+  if (!match) return null;
+  const id = Number(match[1]);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}

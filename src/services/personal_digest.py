@@ -59,6 +59,7 @@ from models.db import (
     CmsTagRecord,
     CollectionJobRecord,
     EventMemberRecord,
+    EventRecord,
     PersonalDigestEditionRecord,
     PersonalDigestItemRecord,
     ReaderSubscriptionRecord,
@@ -1413,6 +1414,50 @@ def _related_sources_by_event(
     return visible_member_links(session, event_ids, limit=RELATED_SOURCES_LIMIT + 1)
 
 
+def _origin_events_by_event(
+    session: Session, event_ids: Iterable[int | None]
+) -> dict[int, dict[str, object]]:
+    """event_id → 读者可见的起初事件 ``{event_id, title, first_report_at}``(issue #366)。"""
+
+    from services.event_board import visible_origin_events  # 延迟导入:避免服务层环引用
+
+    return visible_origin_events(session, event_ids)
+
+
+def _stale_closed_event_articles(
+    session: Session,
+    candidates: Iterable[DigestArticleCandidateDTO],
+    *,
+    cutoff_at: dt.datetime,
+    window_hours: int,
+) -> set[str]:
+    """窗口 2 迟到复述稿已被吸收进历史已关闭(closed)事件时,不再作为新早报条目回流(issue #366)。"""
+
+    pool = list(candidates)
+    event_ids = sorted({int(c.event_id) for c in pool if c.event_id is not None})
+    if not event_ids:
+        return set()
+    window_start = _as_shanghai(cutoff_at) - dt.timedelta(hours=window_hours)
+    closed_events: dict[int, EventRecord] = {}
+    for offset in range(0, len(event_ids), 400):
+        chunk = event_ids[offset:offset + 400]
+        for ev in session.exec(
+            select(EventRecord).where(EventRecord.id.in_(chunk), EventRecord.status == "closed")
+        ).all():
+            first_seen = _parse_datetime(ev.first_seen_at)
+            if first_seen is not None and first_seen < window_start and ev.id is not None:
+                closed_events[int(ev.id)] = ev
+    if not closed_events:
+        return set()
+    return {
+        c.article_id
+        for c in pool
+        if c.event_id is not None
+        and int(c.event_id) in closed_events
+        and c.article_id != closed_events[int(c.event_id)].representative_article_id
+    }
+
+
 def _recent_edition_article_ids(
     session: Session,
     username: str,
@@ -1565,6 +1610,7 @@ def _snapshot(
     score_dimension: str | None = None,
     event_id: int | None = None,
     related_sources: Sequence[Mapping[str, object]] = (),
+    origin_event: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     # issue #178 第三波:快照记下卡片显示哪个分(score_dimension)和内容价值。新闻通道显示新闻价值;
     # 「深度阅读」「播客精选」显示内容价值;播客没有新闻价值,任何分区里都显示内容价值(第二波投影)。
@@ -1605,6 +1651,7 @@ def _snapshot(
         # 历史快照无这两键,页面按缺省处理。
         "event_id": event_id,
         "related_sources": [dict(link) for link in related_sources],
+        "origin_event": dict(origin_event) if isinstance(origin_event, Mapping) else None,
     }
 
 
@@ -2504,8 +2551,17 @@ def generate_personal_digest(
             subscribed_source_ids=scope.expected_source_ids, cutoff_at=current,
             window_hours=window_hours, min_score=policy.min_quality_score,
         ))
+        pool_without_prev = [
+            candidate for candidate in pool if candidate.article_id not in previous_article_ids
+        ]
+        stale_closed = _stale_closed_event_articles(
+            session, pool_without_prev, cutoff_at=current, window_hours=window_hours,
+        )
+        if stale_closed:
+            previous_event_dropped.update(stale_closed)
+            pool_without_prev = [c for c in pool_without_prev if c.article_id not in stale_closed]
         return _without_previous_events(
-            (candidate for candidate in pool if candidate.article_id not in previous_article_ids),
+            pool_without_prev,
             previous_event_dropped,
             suppressed=previous_event_ids,
         )
@@ -2545,16 +2601,23 @@ def generate_personal_digest(
     breaking_policy_value = breaking_policy(session)
     if breaking_policy_value.max_items > 0 and not empty_prefs:
         # 与订阅池同序:先按文章 id 排掉昨天用过的那篇,再做事件剔除(统计里昨天那篇不算「被事件抑制」)
+        raw_breaking = [
+            candidate for candidate in load_breaking_candidates(
+                session,
+                cutoff_at=current,
+                window_hours=PERSONAL_DIGEST_BREAKING_WINDOW_HOURS,
+                min_score=breaking_policy_value.min_score - breaking_policy_value.corroboration_slack,
+            )
+            if candidate.article_id not in previous_article_ids
+        ]
+        stale_breaking = _stale_closed_event_articles(
+            session, raw_breaking, cutoff_at=current, window_hours=PERSONAL_DIGEST_BREAKING_WINDOW_HOURS,
+        )
+        if stale_breaking:
+            previous_event_dropped_breaking.update(stale_breaking)
+            raw_breaking = [c for c in raw_breaking if c.article_id not in stale_breaking]
         breaking_candidates = _without_previous_events(
-            (
-                candidate for candidate in load_breaking_candidates(
-                    session,
-                    cutoff_at=current,
-                    window_hours=PERSONAL_DIGEST_BREAKING_WINDOW_HOURS,
-                    min_score=breaking_policy_value.min_score - breaking_policy_value.corroboration_slack,
-                )
-                if candidate.article_id not in previous_article_ids
-            ),
+            raw_breaking,
             previous_event_dropped_breaking,
             suppressed=previous_headline_event_ids,
         )
@@ -2899,10 +2962,9 @@ def generate_personal_digest(
     item_records: list[PersonalDigestItemRecord] = []
     source_kinds = source_default_kinds()
     # issue #103:「另见 N 篇」= 编排时事件层里该事件的其它可见成员(代表稿序),写进不可变快照
-    event_links = _related_sources_by_event(
-        session,
-        {pool_by_id[aid].event_id for aid in selected_ids if aid in pool_by_id},
-    )
+    selected_event_ids = {pool_by_id[aid].event_id for aid in selected_ids if aid in pool_by_id}
+    event_links = _related_sources_by_event(session, selected_event_ids)
+    event_origins = _origin_events_by_event(session, selected_event_ids)
 
     def _related(event_id: int | None, article_id: str) -> list[dict[str, object]]:
         if event_id is None:
@@ -2911,6 +2973,12 @@ def generate_personal_digest(
             link for link in event_links.get(int(event_id), [])
             if link.get("article_id") != article_id
         ][:RELATED_SOURCES_LIMIT]
+
+    def _origin(event_id: int | None) -> dict[str, object] | None:
+        if event_id is None:
+            return None
+        origin = event_origins.get(int(event_id))
+        return dict(origin) if isinstance(origin, dict) else None
 
     def _event_features(candidate: DigestArticleCandidateDTO | None) -> dict[str, object]:
         if candidate is None:
@@ -2983,6 +3051,7 @@ def generate_personal_digest(
                     content_kind=_item_kind(article, analysis, source_kinds),
                     event_id=dto.event_id if dto else None,
                     related_sources=_related(dto.event_id if dto else None, article.id),
+                    origin_event=_origin(dto.event_id if dto else None),
                 )),
                 created_at=generated_at,
             )
@@ -3042,6 +3111,7 @@ def generate_personal_digest(
                     content_kind=_item_kind(article, analysis, source_kinds),
                     event_id=dto.event_id if dto else None,
                     related_sources=_related(dto.event_id if dto else None, article.id),
+                    origin_event=_origin(dto.event_id if dto else None),
                 )),
                 created_at=generated_at,
             )
@@ -3052,12 +3122,13 @@ def generate_personal_digest(
             scope.expected_source_ids,
             interests,
             limit=PERSONAL_DIGEST_LATEST_FALLBACK_LIMIT,
-            # 本期头条与其事件也排除:无合格精选时,头条已代表的事件不能从回退再进一条(codex R1 P2)
-            excluded_article_ids=previous_article_ids | value_article_ids | promoted_ids,
+            # 本期头条与其事件、以及窗口 2 吸收进历史 closed 事件的迟到复述稿一并排除
+            excluded_article_ids=previous_article_ids | previous_event_dropped | value_article_ids | promoted_ids,
             excluded_event_ids=previous_event_ids | breaking_event_ids,
         )
         fallback_event_ids = _event_id_map(session, [article.id for article, *_rest in latest])
         event_links.update(_related_sources_by_event(session, fallback_event_ids.values()))
+        event_origins.update(_origin_events_by_event(session, fallback_event_ids.values()))
         for position, (article, analysis, codes, tags, display_tags) in enumerate(
             latest, start=len(item_records)
         ):
@@ -3102,6 +3173,7 @@ def generate_personal_digest(
                     content_kind=_item_kind(article, analysis, source_kinds),
                     event_id=fallback_event_ids.get(article.id),
                     related_sources=_related(fallback_event_ids.get(article.id), article.id),
+                    origin_event=_origin(fallback_event_ids.get(article.id)),
                 )),
                 created_at=generated_at,
             )
@@ -3150,6 +3222,7 @@ def generate_personal_digest(
                     score_dimension="content",
                     event_id=dto.event_id if dto else None,
                     related_sources=_related(dto.event_id if dto else None, article.id),
+                    origin_event=_origin(dto.event_id if dto else None),
                 )
                 item_records.append(PersonalDigestItemRecord(
                     edition_id=edition.id,

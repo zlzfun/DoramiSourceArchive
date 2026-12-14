@@ -2179,3 +2179,92 @@ def test_an_unlisted_dorami_id_is_an_ordinary_digest_source(storage):
         assert resolve_personal_digest_source_ids(session, "alice") == [SECOND_SYSTEM_SOURCE_ID, "rss_a"]
         result = generate_personal_digest(session, "alice", now=NOW)
         assert [item.article_id for item in result.items] == ["article-01", "article-02"]
+
+
+def test_stale_closed_event_rehash_is_suppressed_while_followup_records_origin_event(storage):
+    """issue #366:窗口 2 吸收进 10 天前已关闭(closed)事件的迟到复述稿不回流今日早报(降级兜底亦不捞回);
+    衍生新事件照常以新标题入选,并在快照中写入 origin_event 供前端回溯起初事件。"""
+    with Session(storage.engine) as session:
+        session.add_all([_user(), _subscribe("alice", "rss_a")])
+        session.flush()
+        old_stamp = (NOW - dt.timedelta(days=10)).isoformat()
+        root_art = _seed_article(session, 1, source="rss_a", score=9.2, published_at=NOW - dt.timedelta(days=10))
+        late_rehash = _seed_article(session, 2, source="rss_a", score=8.8, published_at=NOW - dt.timedelta(hours=2))
+        followup_art = _seed_article(session, 3, source="rss_a", score=8.4, published_at=NOW - dt.timedelta(hours=1))
+        session.flush()
+
+        root_ev = EventRecord(
+            status="closed", title="GPT-6.3 Astra 发布", title_source="representative",
+            representative_article_id=root_art.id, member_count=2, publisher_count=2,
+            first_seen_at=old_stamp, last_member_at=NOW_ISO, created_at=old_stamp, updated_at=NOW_ISO,
+        )
+        session.add(root_ev)
+        session.flush()
+        session.add_all([
+            EventMemberRecord(
+                event_id=root_ev.id, article_id=root_art.id, publisher_key="rss_a",
+                report_at=old_stamp, first_seen_at=old_stamp, is_representative=True, created_at=old_stamp,
+            ),
+            EventMemberRecord(
+                event_id=root_ev.id, article_id=late_rehash.id, publisher_key="rss_a",
+                report_at=NOW_ISO, first_seen_at=NOW_ISO, is_representative=False, created_at=NOW_ISO,
+            ),
+        ])
+        follow_ev = EventRecord(
+            status="open", title=followup_art.title, title_source="representative",
+            representative_article_id=followup_art.id, member_count=1, publisher_count=1,
+            follows_event_id=root_ev.id, story_id=root_ev.id,
+            first_seen_at=NOW_ISO, last_member_at=NOW_ISO, created_at=NOW_ISO, updated_at=NOW_ISO,
+        )
+        session.add(follow_ev)
+        session.flush()
+        session.add(EventMemberRecord(
+            event_id=follow_ev.id, article_id=followup_art.id, publisher_key="rss_a",
+            report_at=NOW_ISO, first_seen_at=NOW_ISO, is_representative=True, created_at=NOW_ISO,
+        ))
+        session.commit()
+
+        result = generate_personal_digest(session, "alice", now=NOW)
+        assert result.status == "ready"
+        assert [item.article_id for item in result.items] == [followup_art.id]
+        snapshot = json.loads(result.items[0].snapshot_json)
+        assert snapshot["event_id"] == follow_ev.id
+        assert snapshot["origin_event"] == {
+            "event_id": root_ev.id,
+            "title": root_art.title,
+            "first_report_at": root_art.publish_date,
+        }
+        stats = json.loads(result.edition.selection_stats_json)
+        assert stats["same_event_previous_day"] == 1
+
+    # 降级路径对照:订阅池里只有那篇迟到复述稿时,_load_latest_fallback 也不会把它重新放回版面
+    with Session(storage.engine) as session:
+        session.add_all([_user("bob"), _subscribe("bob", "rss_b")])
+        session.flush()
+        old_stamp = (NOW - dt.timedelta(days=10)).isoformat()
+        root_b = _seed_article(session, 11, source="rss_other", score=9.0, published_at=NOW - dt.timedelta(days=10))
+        rehash_b = _seed_article(session, 12, source="rss_b", score=8.5, published_at=NOW - dt.timedelta(hours=2))
+        session.flush()
+        ev_b = EventRecord(
+            status="closed", title="旧发布", title_source="representative",
+            representative_article_id=root_b.id, member_count=2, publisher_count=2,
+            first_seen_at=old_stamp, last_member_at=NOW_ISO, created_at=old_stamp, updated_at=NOW_ISO,
+        )
+        session.add(ev_b)
+        session.flush()
+        session.add_all([
+            EventMemberRecord(
+                event_id=ev_b.id, article_id=root_b.id, publisher_key="rss_other",
+                report_at=old_stamp, first_seen_at=old_stamp, is_representative=True, created_at=old_stamp,
+            ),
+            EventMemberRecord(
+                event_id=ev_b.id, article_id=rehash_b.id, publisher_key="rss_b",
+                report_at=NOW_ISO, first_seen_at=NOW_ISO, is_representative=False, created_at=NOW_ISO,
+            ),
+        ])
+        session.commit()
+
+        bob_result = generate_personal_digest(session, "bob", now=NOW)
+        assert bob_result.status == "degraded"
+        assert [item.article_id for item in bob_result.items] == []
+

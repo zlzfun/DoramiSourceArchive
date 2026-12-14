@@ -84,6 +84,7 @@
 
 ## plans/ —— 活跃方案(☐ 进行中 / 排队中;落地后归档)
 
+- ☐ [plans/issue-366-event-story-window.md](./plans/issue-366-event-story-window.md) — **双窗口事件归并与事件链回溯(issue #366)**:窗口 1(48h + 发布双时钟弹性 72h)修复日更晚抓漏并并细化反应汇编 vs 一手深度评测边界,窗口 2(60 天锚点窗)区分迟到旧闻吸收与独立新标题后续进展(`follows_event_id` + 根 `story_id`),打通公共日报、个人早报、阅读窗与榜单事件详情全链路起初事件回溯。
 - ☐ [plans/issue-298-interest-governance.md](./plans/issue-298-interest-governance.md) — 候选治理、私有条件／话题匹配、审核通知与早报价值优先；持续验证已停止，当前为存量修复与提交整理，工程回归和语义质量分列。
 - ☐ [#313 公共日报跨天去重](plans/issue-313-cross-day-dedup.md) — 逐批取证、双侧事实与盲测验收门槛。
 

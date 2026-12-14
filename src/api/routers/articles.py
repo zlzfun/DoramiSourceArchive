@@ -60,6 +60,7 @@ from models.db import (
 )
 from services import article_analysis as article_analysis_service
 from services import content_classification
+from services import event_board as event_board_service
 from services.source_naming import friendly_source_names
 from services.article_display_tags import (
     article_ids_for_canonical_projection, article_ids_for_flexible_label, load_display_tags,
@@ -862,6 +863,7 @@ def _load_article_detail_sync(
             digest_audio=digest_audios.get(record.id),
             include_podcast_diagnostics=is_admin,
         )
+        item["event_context"] = event_board_service.article_event_context(session, record.id)
         interest_annotated = False
         if with_interest and auth_session:
             username = str(auth_session.get('sub', ''))

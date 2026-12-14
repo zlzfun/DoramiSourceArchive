@@ -1178,3 +1178,170 @@ def test_a_gate_refusal_stops_the_run_instead_of_re_sending_the_same_batch_to_th
     again = ea.assign_pending(engine, LLM, now=NOW + dt.timedelta(minutes=10))
     assert again["blocked"] is True and len(calls) == 1
 
+
+# ──────────────── issue #366:双窗口归并与长程事件脉络 ────────────────
+
+def test_window1_dual_clock_merges_delayed_fetch_and_moves_fresh_post_to_window2(tmp_path, monkeypatch):
+    """复现量子位延迟入库场景:首见 50h(未满 72h 硬上限)的开放事件,对发布距最早报道 34h(<=48h)的晚抓稿
+    仍在窗口 1 归并;对发布距最早报道 51h(>48h)的全新稿不进窗口 1,转入窗口 2 历史锚点。"""
+    engine = _sink(tmp_path).engine
+    t_first_report = NOW - dt.timedelta(hours=53)
+    t_first_seen = NOW - dt.timedelta(hours=50)
+    _seed(
+        engine, "orig1", "OpenAI releases GPT-6.3 Astra",
+        entities=("entity.openai",), source_id="rss_a",
+        publish=t_first_report, fetched=t_first_seen,
+    )
+    _seed(
+        engine, "orig2", "GPT-6.3 Astra 正式发布",
+        entities=("entity.openai",), source_id="rss_b",
+        publish=t_first_report + dt.timedelta(hours=1), fetched=t_first_seen,
+    )
+    _patch_llm(monkeypatch, [_reply([
+        {"idx": 0, "echo": _echo("OpenAI releases GPT-6.3 Astra"), "event": "new:1", "fact": "GPT-6.3 Astra 发布", "confidence": 0.95},
+        {"idx": 1, "echo": _echo("GPT-6.3 Astra 正式发布"), "event": "new:1", "fact": "GPT-6.3 Astra 发布", "confidence": 0.95},
+    ], new_events=[{"key": "new:1", "title": "OpenAI 发布 GPT-6.3 Astra"}])])
+    ea.assign_pending(engine, LLM, now=t_first_seen)
+    e_release = _member(engine, "orig1").event_id
+    assert _member(engine, "orig2").event_id == e_release
+
+    # 50h 后:未超 72h 硬上限,close_stale_events 不关闭该事件
+    with Session(engine) as session:
+        assert ea.close_stale_events(session, now=NOW) == 0
+    assert _event(engine, e_release).status == "open"
+
+    # 晚抓同事件稿:发布于 19h 前(距最早报道 34h <= 48h,首见 50h <= 72h)→ 窗口 1 命中
+    _seed(
+        engine, "a_late_qbit", "量子位快讯:GPT-6.3 Astra发布！打通原生音视频",
+        entities=("entity.openai",), source_id="web_qbitai",
+        publish=NOW - dt.timedelta(hours=19), fetched=NOW,
+    )
+    # 50h 后新发评测稿:发布于 2h 前(距最早报道 51h > 48h,首见 50h > 48h)→ 窗口 1 不命中,进窗口 2
+    _seed(
+        engine, "b_fresh_review", "逆向拆解 GPT-6.3 Astra 视频与 3D 建模引擎",
+        entities=("entity.openai",), source_id="rss_simon",
+        publish=NOW - dt.timedelta(hours=2), fetched=NOW,
+    )
+    with Session(engine) as session:
+        open_for_late = {c.event_id for c in ea.recall_candidates(session, session.get(ArticleRecord, "a_late_qbit"), now=NOW)}
+        open_for_fresh = {c.event_id for c in ea.recall_candidates(session, session.get(ArticleRecord, "b_fresh_review"), now=NOW)}
+        story_for_fresh = {
+            c.event_id for c in ea.recall_story_candidates(
+                session, session.get(ArticleRecord, "b_fresh_review"), now=NOW,
+            )
+        }
+    assert e_release in open_for_late
+    assert e_release not in open_for_fresh
+    assert e_release in story_for_fresh
+
+    calls = _patch_llm(monkeypatch, [_reply([
+        {"idx": 0, "echo": _echo("量子位快讯:GPT-6.3 Astra发布！打通原生音视频"), "event": f"e{e_release}", "confidence": 0.92},
+        {"idx": 1, "echo": _echo("逆向拆解 GPT-6.3 Astra 视频与 3D 建模引擎"), "event": "single", "follows": f"e{e_release}", "confidence": 0.88},
+    ])])
+    stats = ea.assign_pending(engine, LLM, now=NOW)
+    assert stats["llm_calls"] == 1 and stats["story_linked"] == 1
+    prompt = calls[0]["messages"][1].content
+    assert f"历史锚点:e{e_release}" in prompt
+    assert _member(engine, "a_late_qbit").event_id == e_release
+    e_review = _member(engine, "b_fresh_review").event_id
+    assert e_review != e_release
+    review_ev = _event(engine, e_review)
+    assert review_ev.follows_event_id == e_release and review_ev.story_id == e_release
+
+
+def test_window2_story_anchor_rehash_absorption_and_multi_hop_followup_chain(tmp_path, monkeypatch):
+    """窗口 2(60 天):低分单源噪音不作锚点;多主体/高分锚点关闭 10 天后——
+    纯迟到复述吸收进 closed 事件且不重开、不夺代表与标题;独立新进展新建事件并维护 follows_event_id 与根 story_id。"""
+    engine = _sink(tmp_path).engine
+    t0 = NOW - dt.timedelta(days=10)
+    # 低分单源旧稿:不满足锚点门槛(publisher<2 ∧ 非官方 ∧ score<8.0)
+    _article(engine, "noise0", "OpenAI small community meetup", source_id="rss_small", publish=t0, fetched=t0)
+    _analysis(engine, "noise0", score=6.0)
+    _entity(engine, "noise0", "entity.openai")
+
+    # 多主体旗舰发布事件
+    _seed(engine, "root1", "OpenAI releases GPT-6.3 Astra", entities=("entity.openai",), source_id="rss_a", publish=t0, fetched=t0)
+    _seed(engine, "root2", "OpenAI 发布 GPT-6.3 Astra", entities=("entity.openai",), source_id="rss_b", publish=t0, fetched=t0)
+    # 直接用 apply_assignments 构造确定的双主体根事件 + 单源低分事件
+    with Session(engine) as session:
+        ea.apply_assignments(session, [
+            ea.AssignmentDecision(article_id="noise0", assigned_by="singleton"),
+            ea.AssignmentDecision(article_id="root1", assigned_by="llm", new_key="new:1", confidence=0.95),
+            ea.AssignmentDecision(article_id="root2", assigned_by="llm", new_key="new:1", confidence=0.95),
+        ], now=t0, llm_titles={"new:1": "OpenAI 发布 GPT-6.3 Astra"})
+        assert ea.close_stale_events(session, now=NOW) == 2
+        session.commit()
+
+    e_noise = _member(engine, "noise0").event_id
+    e_root = _member(engine, "root1").event_id
+    root_before = _event(engine, e_root)
+    assert root_before.status == "closed" and root_before.publisher_count == 2
+    orig_rep = root_before.representative_article_id
+    orig_title = root_before.title
+    orig_first_seen = root_before.first_seen_at
+
+    # 10 天后到达三篇:一篇纯旧闻复述(高分也不夺代表)、一篇深度跟进、一篇低置信 follows
+    _article(engine, "a_rehash10d", "旧闻回顾:GPT-6.3 Astra 全模态能力一览", source_id="rss_c", publish=NOW, fetched=NOW)
+    _analysis(engine, "a_rehash10d", score=9.8)
+    _entity(engine, "a_rehash10d", "entity.openai")
+
+    _article(engine, "b_follow10d", "价格调整:GPT-6.3 Astra 上线 10 天后视频 API 降价 50%", source_id="rss_d", publish=NOW, fetched=NOW)
+    _analysis(engine, "b_follow10d", score=8.6)
+    _entity(engine, "b_follow10d", "entity.openai")
+
+    _article(engine, "c_weak10d", "开发者生态周记:OpenAI 工具链整理", source_id="rss_e", publish=NOW, fetched=NOW)
+    _analysis(engine, "c_weak10d", score=7.2)
+    _entity(engine, "c_weak10d", "entity.openai")
+
+    with Session(engine) as session:
+        story_hits = {
+            c.event_id for c in ea.recall_story_candidates(session, session.get(ArticleRecord, "b_follow10d"), now=NOW)
+        }
+    assert e_root in story_hits and e_noise not in story_hits
+
+    _patch_llm(monkeypatch, [_reply([
+        {"idx": 0, "echo": _echo("旧闻回顾:GPT-6.3 Astra 全模态能力一览"), "event": f"e{e_root}", "confidence": 0.91},
+        {"idx": 1, "echo": _echo("价格调整:GPT-6.3 Astra 上线 10 天后视频 API 降价 50%"), "event": "single", "follows": f"e{e_root}", "confidence": 0.89},
+        {"idx": 2, "echo": _echo("开发者生态周记:OpenAI 工具链整理"), "event": "single", "follows": f"e{e_root}", "confidence": 0.60},
+    ])])
+    stats = ea.assign_pending(engine, LLM, now=NOW)
+    assert stats["llm_assigned"] == 2 and stats["story_linked"] == 1
+
+    # 复述稿并入 closed 根事件:状态仍 closed、first_seen_at / 代表报道 / 标题均不被篡改
+    assert _member(engine, "a_rehash10d").event_id == e_root
+    root_after = _event(engine, e_root)
+    assert root_after.status == "closed"
+    assert root_after.first_seen_at == orig_first_seen
+    assert root_after.representative_article_id == orig_rep
+    assert root_after.title == orig_title
+    assert root_after.member_count == 3
+
+    # 跟进事件:独立 open 事件,以自身标题成事,follows 与 story_id 指向根事件
+    e_follow1 = _member(engine, "b_follow10d").event_id
+    follow1_ev = _event(engine, e_follow1)
+    assert follow1_ev.status == "open"
+    assert follow1_ev.title == "价格调整:GPT-6.3 Astra 上线 10 天后视频 API 降价 50%"
+    assert follow1_ev.follows_event_id == e_root and follow1_ev.story_id == e_root
+
+    # 低置信度 follows 被丢弃
+    e_weak = _member(engine, "c_weak10d").event_id
+    assert _event(engine, e_weak).follows_event_id is None and _event(engine, e_weak).story_id is None
+
+    # 二跳跟进(5 天后,e_follow1 代表稿 8.6 分 >= 8.0 满足历史锚点门槛):follows=e_follow1,根 story_id 仍收敛到 e_root
+    t2 = NOW + dt.timedelta(days=5)
+    with Session(engine) as session:
+        assert ea.close_stale_events(session, now=t2) >= 1
+        session.commit()
+    _article(engine, "follow15d", "GPT-6.3 Astra 视频 API 降价后日调用量破百亿", source_id="rss_f", publish=t2, fetched=t2)
+    _analysis(engine, "follow15d", score=8.4)
+    _entity(engine, "follow15d", "entity.openai")
+    _patch_llm(monkeypatch, [_reply([
+        {"idx": 0, "echo": _echo("GPT-6.3 Astra 视频 API 降价后日调用量破百亿"), "event": "new:1", "follows": f"e{e_follow1}", "confidence": 0.90},
+    ], new_events=[{"key": "new:1", "title": "GPT-6.3 Astra 视频 API 日调用量破百亿"}])])
+    ea.assign_pending(engine, LLM, now=t2)
+    e_follow2 = _member(engine, "follow15d").event_id
+    follow2_ev = _event(engine, e_follow2)
+    assert follow2_ev.follows_event_id == e_follow1
+    assert follow2_ev.story_id == e_root
+
+

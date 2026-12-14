@@ -10859,6 +10859,57 @@ input[type="radio"] {
   .rk-tl-title { display: block; margin-top: 2px; font-size: 13px; line-height: 1.55; color: var(--dorami-ink); overflow-wrap: anywhere; }
   .rk-event .rk-tl-title { font-size: 14px; }
 
+  /* 事件脉络回溯(issue #366):前序 / 起初事件入口 + 后续进展列表 */
+  .rk-sheet-back { margin: 0 0 8px -6px; }
+  .rk-story { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .rk-story-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    padding: 4px 10px;
+    border: 1px solid var(--dorami-border-soft);
+    border-radius: var(--r-pill);
+    background: var(--dorami-soft);
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--dorami-ink-2);
+    text-align: left;
+    cursor: pointer;
+    transition: background var(--motion-fast) var(--motion-ease), border-color var(--motion-fast) var(--motion-ease);
+  }
+  @media (hover: hover) {
+    .rk-story-btn:hover { background: var(--dorami-hover); border-color: var(--dorami-border); }
+  }
+  .rk-story-btn:focus-visible { outline: 2px solid var(--dorami-focus); outline-offset: 1px; }
+  .rk-story-tag { flex: none; font-weight: 600; color: var(--dorami-accent-ink); }
+  .rk-story-date { flex: none; color: var(--dorami-faint); font-variant-numeric: tabular-nums; }
+  .rk-story-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .rk-story-arr { flex: none; color: var(--dorami-faint); }
+  .rk-followups { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+  .rk-followup-btn {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    width: 100%;
+    padding: 8px 10px;
+    border: 1px solid var(--dorami-border-soft);
+    border-radius: var(--r-sm);
+    background: none;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--dorami-ink);
+    text-align: left;
+    cursor: pointer;
+    transition: background var(--motion-fast) var(--motion-ease);
+  }
+  @media (hover: hover) {
+    .rk-followup-btn:hover { background: var(--dorami-hover); }
+  }
+  .rk-followup-btn:focus-visible { outline: 2px solid var(--dorami-focus); outline-offset: 1px; }
+  .rk-followup-time { flex: none; font-size: 12px; color: var(--dorami-faint); font-variant-numeric: tabular-nums; }
+  .rk-followup-title { flex: 1; min-width: 0; }
+
   .reader-disc-head {
     flex: none;
     padding: 18px 28px 0;
@@ -11609,6 +11660,25 @@ input[type="radio"] {
     transition: background var(--motion-fast) var(--motion-ease), color var(--motion-fast) var(--motion-ease);
   }
   .reader-ai-cite:hover { background: var(--dorami-accent); color: #fff; }
+  /* 公共日报正文的事件回溯内联钮(#dorami-event-<id>, issue #366) */
+  .reader-event-ref {
+    display: inline;
+    padding: 0 3px;
+    margin: 0;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: none;
+    color: var(--dorami-accent-ink);
+    font: inherit;
+    text-decoration: underline;
+    text-decoration-thickness: 1px;
+    text-underline-offset: 3px;
+    cursor: pointer;
+  }
+  @media (hover: hover) {
+    .reader-event-ref:hover { background: var(--dorami-wash); }
+  }
+  .reader-event-ref:focus-visible { outline: 2px solid var(--dorami-focus); outline-offset: 1px; }
   /* 末尾集中出处列表:前端据 sources 确定性渲染(保底必有,不靠 LLM 生成) */
   .reader-ai-refs {
     margin-top: 12px;
@@ -13580,6 +13650,8 @@ input[type="radio"] {
 }
 .reader-page-wrap.rk-event .rk-rep-sum { margin-top: 10px; font-size: 14px; line-height: 1.7; }
 .reader-page-wrap.rk-event .rk-tl-day:first-child .rk-tl-daylabel { padding-top: 0; }
+.reader-page-wrap.rk-event .rk-backrow { gap: 8px; }
+.reader-page-wrap.rk-event .rk-sec.is-followups { grid-column: 2; margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--dorami-border-soft); }
 
 /* ── 发现:手机壳渲染同一份标记,桌面靠网格重排——两行两列:页名 | 搜索 + 添加;目录页签 | 整组订阅 + 形态筛选 + 排序。
    右边两组各是一只弹性盒(.reader-disc-acts / .reader-disc-filters),各自贴右,互不牵连——早先六个控件摊在同一张五列网格里,
@@ -13772,6 +13844,26 @@ input[type="radio"] {
 /* 页边窄:标签一行一个,不用行内的中点分隔(折行后中点会落在行首) */
 .reader-pane-side .reader-pane-tags { flex-direction: column; align-items: flex-start; gap: 6px 0; }
 .reader-pane-side .reader-pane-tags .reader-tag-chip + .reader-tag-chip::before { content: none; }
+.reader-event-links { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin-top: 8px; }
+.reader-event-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 3px 8px;
+  border: 1px solid var(--dorami-border-soft);
+  border-radius: var(--r-sm);
+  background: var(--dorami-soft);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--dorami-accent-ink);
+  text-align: left;
+  cursor: pointer;
+}
+.reader-event-chip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (hover: hover) {
+  .reader-event-chip:hover { background: var(--dorami-wash); border-color: var(--dorami-border); }
+}
+.reader-event-chip:focus-visible { outline: 2px solid var(--dorami-focus); outline-offset: 1px; }
 .reader-side-score { margin: 8px 0 10px; font-family: var(--font-score); font-size: 44px; font-weight: 600; line-height: 1; letter-spacing: -0.02em; font-variant-numeric: lining-nums tabular-nums; }
 /* ════════════════════════════════════════════════════════════════════
    列表与早报(issue #279 第四批):条目行按分值收放、四周对称内边距;早报条目两栏 + 吸顶目录;
@@ -14443,6 +14535,7 @@ input[type="radio"] {
 .bp-why svg { width: 13px; height: 13px; }
 /* 「另见 N 篇」(issue #103):同一事件其它报道的入口,与「+ 订阅」一样浮在整条覆盖层之上;展开成逐篇链接 */
 .bp-also { position: relative; z-index: 1; flex: none; padding: 0 4px; border: 0; border-radius: var(--r-sm); background: none; font: inherit; font-size: 12px; color: var(--dorami-accent-ink); white-space: nowrap; cursor: pointer; }
+.bp-origin { max-width: 18em; overflow: hidden; text-overflow: ellipsis; }
 .bp-also:hover, .bp-also:focus-visible, .bp-also.is-open { background: var(--dorami-wash); }
 .bp-also-list { position: relative; z-index: 1; display: grid; gap: 6px; margin: 10px 0 0; padding: 0; list-style: none; font-size: 13px; }
 .bp-also-link { display: flex; gap: 8px; min-width: 0; color: var(--dorami-ink-2); text-decoration: none; }

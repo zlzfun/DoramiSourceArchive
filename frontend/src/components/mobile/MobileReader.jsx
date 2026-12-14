@@ -188,6 +188,19 @@ export default function MobileReader({
     selectArticle(null);
     if (residualNarrowing) goContainerAll();   // 只撤收窄,不动刚设下的检索
   }, [selectArticle, setBriefReturn, setTab, residualNarrowing, goContainerAll, alignModeToArticle, activeArticle]);
+  const openEventDetail = useCallback((target) => {
+    if (!target?.event_id) return;
+    supersedePendingOpen();
+    setBriefReturn(null);
+    setFlow(null);
+    closeDiscover();
+    selectArticle(null);
+    if (residualNarrowing) goContainerAll();
+    setRankingSegment('events');
+    setRankingRange('week');
+    setRankingRestore({ event: { event_id: Number(target.event_id), title: target.title || '' }, range: 'week' });
+    setTab('rankings');
+  }, [supersedePendingOpen, setBriefReturn, closeDiscover, selectArticle, residualNarrowing, goContainerAll, setRankingSegment, setRankingRange, setRankingRestore, setTab]);
 
   const onboardingRequired = personalDigestEnabled
     && account?.role === 'user'
@@ -614,6 +627,7 @@ export default function MobileReader({
             onSubscribeSource={subscribeSourceById}
             guest={rs.isGuest}
             onGuestLogin={() => onGuestLogin?.()}
+            onOpenEvent={openEventDetail}
             onOpenArticle={async (articleId, ctx) => {
               const opened = await openArticleById(articleId, { silent: true });
               if (!opened) return opened;
@@ -946,6 +960,7 @@ export default function MobileReader({
       {readOpen && (
         <MobileArticlePage
           onOpenInterest={openMatchedInterest}
+          onOpenEvent={openEventDetail}
           rs={readRs}
           guestAccessEnabled={guestAccessEnabled}
           aiEnabled={aiEnabled}
