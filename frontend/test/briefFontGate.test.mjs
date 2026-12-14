@@ -902,15 +902,19 @@ test('Codex R3 F2(React 19 StrictMode 组件时序):自动换版淡出落地与�
       doc.dispatchEvent(new win.Event('visibilitychange'));
       await sleep(80);
     });
-    // 等待期间切到原题(choiceEpoch 0 → 1),继续等到原 300ms 预算超时并进入 150ms 淡出
+    // 等待期间切到原题(choiceEpoch 0 → 1),独立 act 冲刷偏好更新后继续等到原 300ms 预算超时并进入 150ms 淡出
     await act(async () => {
       rootAba.render(renderWithPref(false));
+    });
+    await act(async () => {
       await sleep(250);
     });
-    // 在 150ms 淡出窗口内切回中文(choiceEpoch 1 → 2),随后淡出落地、冷分片在新 300ms 预算内(40ms)加载完成!
+    // 在 150ms 淡出窗口内切回中文(choiceEpoch 1 → 2),独立 act 冲刷后淡出落地、冷分片在新 300ms 预算内到齐!
     await act(async () => {
       rootAba.render(renderWithPref(true));
-      await sleep(140);
+    });
+    await act(async () => {
+      await sleep(175);
     });
     await act(async () => {
       coldGlyphChar = '__warmed__';
