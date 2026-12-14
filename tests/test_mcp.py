@@ -5143,7 +5143,7 @@ def test_issue_368_favorites_multi_queries_custom_interest_name_and_pending_hint
     import sqlite3
     import zipfile
     from fastapi.testclient import TestClient
-    from sqlalchemy import event, text
+    from sqlalchemy import event
     from api import delivery_metering
     from llm.article_analysis_prompt import CONTENT_VALUE_SCORING_VERSION
     from models.custom_interests import InterestArticleMatchRecord
@@ -5306,6 +5306,33 @@ def test_issue_368_favorites_multi_queries_custom_interest_name_and_pending_hint
             }, ensure_ascii=False),
         ))
 
+        # 额外覆盖 F2：普通文章 analysis.status='succeeded' 但 analysis.summary 为空、extensions.summary_zh 有值时，
+        # 列表展示的 ai_summary 与 search/queries 检索必须一致命中。
+        session.add(ArticleRecord(
+            id="fav_ext_sum_368",
+            title="Plain Benchmark Note 368",
+            source_id="pub_blog_368",
+            content_type="rss_article",
+            source_url="https://example.test/extsum368",
+            publish_date=recent_iso,
+            fetched_date=now_iso,
+            has_content=True,
+            content="Plain benchmark body without target needle.",
+            extensions_json=json.dumps({
+                "summary_zh": "空分析回退摘要独有词 ext_fallback_needle_368",
+            }, ensure_ascii=False),
+        ))
+        session.flush()
+        session.add(ArticleAnalysisRecord(
+            article_id="fav_ext_sum_368",
+            status="succeeded",
+            quality_score=8.2,
+            summary="",
+            analyzed_at=now_iso,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+
         # #41 受限交付论文：公开摘要含 public_abstract_needle_368，私有全文与 summary_zh 含 private_fulltext_oracle_368
         session.add(ArticleRecord(
             id="fav_paper_41_368",
@@ -5324,6 +5351,16 @@ def test_issue_368_favorites_multi_queries_custom_interest_name_and_pending_hint
                 },
                 "summary_zh": "私有全文速读 private_fulltext_oracle_368",
             }, ensure_ascii=False),
+        ))
+        session.flush()
+        session.add(ArticleAnalysisRecord(
+            article_id="fav_paper_41_368",
+            status="succeeded",
+            quality_score=8.6,
+            summary="",
+            analyzed_at=now_iso,
+            created_at=now_iso,
+            updated_at=now_iso,
         ))
 
         # 隐藏源与含凭证源收藏（不得进入列表，也不得计入 total_unfiltered）
@@ -5356,6 +5393,7 @@ def test_issue_368_favorites_multi_queries_custom_interest_name_and_pending_hint
         for idx, aid in enumerate([
             "fav_stale_fp_368",
             "fav_paper_41_368",
+            "fav_ext_sum_368",
             "fav_moe_368",
             "fav_prefix_368",
             "fav_pod_zh_368",
@@ -5367,29 +5405,6 @@ def test_issue_368_favorites_multi_queries_custom_interest_name_and_pending_hint
                 article_id=aid,
                 created_at=f"{today}T10:0{idx}:00+08:00",
             ))
-
-        # 2) 两条自定义语义兴趣：cond_ready（已完成 core 核验，无待跑 job）与 cond_pending（刚保存带后台待跑 job，0 命中）
-        cond_ready = custom_interests.save_condition(
-            session,
-            "user",
-            custom_interests.ConditionInput(
-                name="端侧推理与 KV Cache 量化",
-                condition=custom_interests.ConditionAST(all_of=[{"any_of": ["TurboQuant", "KV Cache"]}]),
-            ),
-        )
-        cond_pending = custom_interests.save_condition(
-            session,
-            "user",
-            custom_interests.ConditionInput(
-                name="形式化验证与定理证明",
-                condition=custom_interests.ConditionAST(all_of=[{"any_of": ["Lean4"]}]),
-            ),
-        )
-        session.flush()
-        # 清理 cond_ready 的待跑队列，保留 cond_pending 的待跑队列模拟刚创建尚未回填完成
-        session.exec(
-            text("DELETE FROM interest_match_jobs WHERE condition_id = :cid").bindparams(cid=int(cond_ready.id))
-        )
 
         quote_kv = "TurboQuant-3bit compresses 32K KV Cache from 16.4 GB to 3.1 GB."
         art_kv = ArticleRecord(
@@ -5419,27 +5434,109 @@ def test_issue_368_favorites_multi_queries_custom_interest_name_and_pending_hint
             created_at=now_iso,
             updated_at=now_iso,
         ))
-        session.flush()
 
-        policy = interest_governance_llm.current_verifier_policy(session)
-        fp_kv, _, _ = custom_interests.evidence_snapshot(session, art_kv, binding_version=2)
-        session.add(InterestArticleMatchRecord(
-            owner_username="user",
-            condition_id=int(cond_ready.id),
-            condition_revision=int(cond_ready.revision),
-            article_id="int_kv_core_368",
-            fingerprint=fp_kv,
-            matcher_version=custom_interests.MATCHER_VERSION,
-            outcome="core",
-            evidence_json=json.dumps({
-                "method": "semantic",
+        # 2) 先创建两条将完整跑完真实 run_match_cycle 的自定义兴趣（绝不手工删 interest_match_jobs 行！）：
+        #    - cond_ready：命中 int_kv_core_368 为 core
+        #    - cond_settled_empty：全库文章扫描完毕且均为 no_match（任务行保留供 5 分钟后下一轮轮询，绝不能误报 pending！）
+        cond_ready = custom_interests.save_condition(
+            session,
+            "user",
+            custom_interests.ConditionInput(
+                name="端侧推理与 KV Cache 量化",
+                condition=custom_interests.ConditionAST(all_of=[{"any_of": ["TurboQuant", "KV Cache"]}]),
+            ),
+        )
+        cond_settled_empty = custom_interests.save_condition(
+            session,
+            "user",
+            custom_interests.ConditionInput(
+                name="量子纠错与表面码",
+                condition=custom_interests.ConditionAST(all_of=[{"any_of": ["Surface Code"]}]),
+            ),
+        )
+        session.commit()
+
+    def _stub_semantic_verifier(**kwargs):
+        payload = kwargs["payload"]
+        groups = payload["intent"]["condition"]["all_of"]
+        if payload["article"]["id"] == "int_kv_core_368" and any(
+            "turboquant" in [str(t).casefold() for t in g.get("any_of", [])] for g in groups
+        ):
+            win = payload["evidence_windows"][0]
+            sp = win["spans"][0]
+            return {
+                "outcome": "core",
                 "scope": "main",
-                "verifier_policy": policy,
-                "evidence_binding_version": 2,
-                "evidence": [{"kind": "text", "quote": quote_kv}],
-            }),
-            updated_at=now_iso,
-        ))
+                "missing_group_indexes": [],
+                "evidence": [{
+                    "kind": "text",
+                    "span_id": sp["span_id"],
+                    "group_indexes": [0],
+                    "window_id": win["id"],
+                    "quote": sp["text"],
+                    "start": sp["start"],
+                    "end": sp["end"],
+                }],
+                "reason": "核心议题命中 TurboQuant KV Cache 量化",
+            }
+        return {
+            "outcome": "no_match",
+            "scope": "aside",
+            "missing_group_indexes": list(range(len(groups))),
+            "evidence": [],
+            "reason": "与该自定义兴趣无关",
+        }
+
+    with Session(sink.engine) as session:
+        stub_policy = dict(interest_governance_llm.current_verifier_policy(session))
+    _stub_semantic_verifier.verifier_policy = stub_policy
+    _stub_semantic_verifier.max_output_tokens = int(stub_policy["max_output_tokens"])
+
+    # 真实运行 worker（虚拟时钟每步推进 2 秒越过批次间 1 秒节流，小于空闲轮询 300 秒）直至全部页结算完毕
+    worker_t0 = dt.datetime.now(SHANGHAI)
+    for step in range(8):
+        cycle_res = custom_interests.run_match_cycle(
+            sink.engine,
+            now=worker_t0 + dt.timedelta(seconds=step * 2 + 1),
+            semantic_verifier=_stub_semantic_verifier,
+            semantic_limit=6,
+        )
+        if cycle_res.get("status") == "idle":
+            break
+
+    # 再创建：
+    # - cond_deferred：仅跑完发现阶段（semantic_limit=0），留下真实 deferred 扫描页（应报 pending）
+    # - cond_pending：刚创建尚未被 worker 认领（next_attempt_at == updated_at，应报 pending）
+    with Session(sink.engine) as session:
+        cond_deferred = custom_interests.save_condition(
+            session,
+            "user",
+            custom_interests.ConditionInput(
+                name="神经符号推理",
+                condition=custom_interests.ConditionAST(all_of=[{"any_of": ["NeuroSymbolic"]}]),
+            ),
+        )
+        cond_deferred_id = int(cond_deferred.id)
+        cond_deferred_name = cond_deferred.name
+        session.commit()
+
+    custom_interests.run_match_cycle(
+        sink.engine,
+        now=dt.datetime.now(SHANGHAI) + dt.timedelta(seconds=20),
+        semantic_verifier=_stub_semantic_verifier,
+        semantic_limit=0,
+        candidate_pairs={cond_deferred_id: ["int_kv_core_368"]},
+    )
+
+    with Session(sink.engine) as session:
+        custom_interests.save_condition(
+            session,
+            "user",
+            custom_interests.ConditionInput(
+                name="形式化验证与定理证明",
+                condition=custom_interests.ConditionAST(all_of=[{"any_of": ["Lean4"]}]),
+            ),
+        )
         session.commit()
 
     mcp = build_mcp_app(
@@ -5450,10 +5547,19 @@ def test_issue_368_favorites_multi_queries_custom_interest_name_and_pending_hint
         usage_recorder=delivery_metering.record_mcp_usage,
     )
 
-    # A. list_favorites：未过滤时 total == total_unfiltered == 5（严格排除隐藏源与含凭证源收藏）
+    # A. list_favorites：未过滤时 total == total_unfiltered == 6（严格排除隐藏源与含凭证源收藏）
     fav_all = _tool_json(run(mcp.call_tool("list_favorites", {"subscription_token": feed_token})))
     assert fav_all["status"] == "success"
-    assert fav_all["total"] == 5 and fav_all["total_unfiltered"] == 5
+    assert fav_all["total"] == 6 and fav_all["total_unfiltered"] == 6
+    ext_item = next(it for it in fav_all["items"] if it["id"] == "fav_ext_sum_368")
+    assert ext_item["ai_summary"] == "空分析回退摘要独有词 ext_fallback_needle_368"
+
+    # F2 回归：succeeded 但 analysis.summary 为空时，回退至 extensions.summary_zh 的词必须可检索命中
+    fav_ext_hit = _tool_json(run(mcp.call_tool("list_favorites", {
+        "search": "ext_fallback_needle_368",
+        "subscription_token": feed_token,
+    })))
+    assert [it["id"] for it in fav_ext_hit["items"]] == ["fav_ext_sum_368"]
 
     # queries 多词中英并集：一次调用同时命中中文 MoE、英文 Prefix Cache 与中文译题/AI 摘要里的「缓存」，且不误中过期指纹条目！
     fav_union = _tool_json(run(mcp.call_tool("list_favorites", {
@@ -5461,9 +5567,9 @@ def test_issue_368_favorites_multi_queries_custom_interest_name_and_pending_hint
         "subscription_token": feed_token,
     })))
     assert [it["id"] for it in fav_union["items"]] == ["fav_pod_zh_368", "fav_prefix_368", "fav_moe_368"]
-    assert fav_union["total"] == 3 and fav_union["total_unfiltered"] == 5
+    assert fav_union["total"] == 3 and fav_union["total_unfiltered"] == 6
 
-    # 单串多词严格 AND 零命中时自动拆分子词并集召回，且即使 0 命中也返回真实 total_unfiltered=5
+    # 单串多词严格 AND 零命中时自动拆分子词并集召回，且即使 0 命中也返回真实 total_unfiltered=6
     fav_fallback = _tool_json(run(mcp.call_tool("list_favorites", {
         "search": "MoE Prefix",
         "subscription_token": feed_token,
@@ -5474,9 +5580,9 @@ def test_issue_368_favorites_multi_queries_custom_interest_name_and_pending_hint
         "search": "nonexistent_keyword_368",
         "subscription_token": feed_token,
     })))
-    assert fav_zero["total"] == 0 and fav_zero["total_unfiltered"] == 5
+    assert fav_zero["total"] == 0 and fav_zero["total_unfiltered"] == 6
 
-    # #41 受限论文：公开摘要词可搜中，私有全文与私有 summary_zh 词绝不可被布尔探测命中
+    # #41 受限论文（含 analysis.status='succeeded' 且 summary=''）：公开摘要词可搜中，私有全文与私有 summary_zh 词绝不可被布尔探测命中
     fav_pub_41 = _tool_json(run(mcp.call_tool("list_favorites", {
         "search": "public_abstract_needle_368",
         "subscription_token": feed_token,
@@ -5521,7 +5627,7 @@ def test_issue_368_favorites_multi_queries_custom_interest_name_and_pending_hint
         )
     assert after_fav_calls == before_fav_calls
 
-    # SQLite 32 绑定变量上限下 16 个多词 queries + shape 过滤一次通过
+    # SQLite 32 绑定变量上限下：16 个多词 queries + shape 过滤（list_favorites）与 15 个 tag_codes 含自定义兴趣名（F3）均一次通过
     low_var_sink = DatabaseStorage(db_url=f"sqlite:///{db_file}")
 
     @event.listens_for(low_var_sink.engine, "connect")
@@ -5539,9 +5645,17 @@ def test_issue_368_favorites_multi_queries_custom_interest_name_and_pending_hint
         "subscription_token": feed_token,
     })))
     assert [it["id"] for it in fav_16_low["items"]] == ["fav_moe_368"]
-    assert fav_16_low["total_unfiltered"] == 5
+    assert fav_16_low["total_unfiltered"] == 6
 
-    # B. query_interest_matches：按自定义兴趣名称大小写不敏感精确匹配，隔离另一未命中条件且不误报 unmatched / pending
+    unknown_14 = [f"unknown_tag_368_{i}" for i in range(14)]
+    int_15_low = _tool_json(run(low_mcp.call_tool("query_interest_matches", {
+        "tag_codes": unknown_14 + ["端侧推理与 kv cache 量化"],
+        "subscription_token": feed_token,
+    })))
+    assert [it["id"] for it in int_15_low["items"]] == ["int_kv_core_368"]
+    assert int_15_low["unmatched_tag_codes"] == unknown_14
+
+    # B. query_interest_matches：按自定义兴趣名称大小写不敏感精确匹配，隔离其余条件且不误报 unmatched / pending
     by_custom_name = _tool_json(run(mcp.call_tool("query_interest_matches", {
         "tag_codes": ["端侧推理与 kv cache 量化"],
         "subscription_token": feed_token,
@@ -5549,6 +5663,36 @@ def test_issue_368_favorites_multi_queries_custom_interest_name_and_pending_hint
     assert [it["id"] for it in by_custom_name["items"]] == ["int_kv_core_368"]
     assert "unmatched_tag_codes" not in by_custom_name
     assert "pending_custom_interests" not in by_custom_name
+
+    # F1 回归：真实 worker 跑完一轮且全部文章结算为 no_match（任务行仍保留在 interest_match_jobs）时，绝不误报 pending_custom_interests
+    settled_zero = _tool_json(run(mcp.call_tool("query_interest_matches", {
+        "tag_codes": ["量子纠错与表面码"],
+        "subscription_token": feed_token,
+    })))
+    assert settled_zero["items"] == []
+    assert "unmatched_tag_codes" not in settled_zero
+    assert "pending_custom_interests" not in settled_zero
+
+    # F1 回归：存在未结算的 deferred 语义扫描页时必须报 pending；worker 结算完毕后 pending 自动消除
+    deferred_before = _tool_json(run(mcp.call_tool("query_interest_matches", {
+        "tag_codes": [cond_deferred_name],
+        "subscription_token": feed_token,
+    })))
+    assert deferred_before["pending_custom_interests"] == [cond_deferred_name]
+
+    custom_interests.run_match_cycle(
+        sink.engine,
+        now=dt.datetime.now(SHANGHAI) + dt.timedelta(seconds=25),
+        semantic_verifier=_stub_semantic_verifier,
+        semantic_limit=6,
+        candidate_pairs={cond_deferred_id: ["int_kv_core_368"]},
+    )
+    deferred_after = _tool_json(run(mcp.call_tool("query_interest_matches", {
+        "tag_codes": [cond_deferred_name],
+        "subscription_token": feed_token,
+    })))
+    assert deferred_after["items"] == []
+    assert "pending_custom_interests" not in deferred_after
 
     # min_score 过滤导致 0 返回时，因窗口内已有 verified core 命中，绝不误报 pending_custom_interests
     filtered_by_score = _tool_json(run(mcp.call_tool("query_interest_matches", {
@@ -5578,14 +5722,136 @@ def test_issue_368_favorites_multi_queries_custom_interest_name_and_pending_hint
     assert by_pending_name["pending_custom_interests"] == ["形式化验证与定理证明"]
     assert "search_articles" in by_pending_name["custom_interest_hint"]
 
-    # 默认全量兴趣查询同时返回已就绪命中与待回填自定义兴趣提示
+    # 默认全量兴趣查询同时返回已就绪命中与唯一真正待回填的自定义兴趣（不包含已扫完零命中的两个条件！）
     default_int = _tool_json(run(mcp.call_tool("query_interest_matches", {
         "subscription_token": feed_token,
     })))
     assert [it["id"] for it in default_int["items"]] == ["int_kv_core_368"]
     assert default_int["pending_custom_interests"] == ["形式化验证与定理证明"]
 
-    # C. P2 提示词边界检查
+    # C. F4（50 篇收藏 × 16 组未命中查询仅按文章调用一次可检索文本构建）与 F5（min_score 惰性短路核验）回归
+    import mcp_server as mcp_mod
+
+    perf_db = tmp_path / "issue_368_perf.db"
+    perf_sink = DatabaseStorage(db_url=f"sqlite:///{perf_db}")
+    with Session(perf_sink.engine) as session:
+        session.add(UserRecord(
+            username="perf_u",
+            password_hash="x",
+            role="user",
+            is_active=True,
+            ai_beta_enabled=True,
+            created_at=now_iso,
+            updated_at=now_iso,
+        ))
+        session.add(AppSettingRecord(key="ai_beta_enabled", value="true"))
+        session.add(AppSettingRecord(key="ai_beta_global_enabled", value="true"))
+        session.add(AppSettingRecord(key="llm_base_url", value="https://llm.example.test/v1"))
+        session.add(AppSettingRecord(key="llm_api_key", value="sk-perf"))
+        session.add(AppSettingRecord(key="llm_model", value="deepseek-flash"))
+        cond_low = custom_interests.save_condition(
+            session,
+            "perf_u",
+            custom_interests.ConditionInput(
+                name="低分批量核验条件",
+                condition=custom_interests.ConditionAST(all_of=[{"any_of": ["LowScoreCore"]}]),
+            ),
+        )
+        session.flush()
+        policy_perf = interest_governance_llm.current_verifier_policy(session)
+        for i in range(50):
+            aid = f"perf_art_{i:02d}"
+            quote_i = f"LowScoreCore benchmark note number {i} with detailed measurements."
+            art_i = ArticleRecord(
+                id=aid,
+                title=f"Perf Benchmark {i}",
+                source_id="pub_perf_368",
+                content_type="rss_article",
+                source_url=f"https://perf.example.test/{i}",
+                publish_date=recent_iso,
+                fetched_date=now_iso,
+                has_content=True,
+                content=quote_i,
+                extensions_json="{}",
+            )
+            session.add(art_i)
+            session.flush()
+            session.add(ArticleAnalysisRecord(
+                article_id=aid,
+                status="succeeded",
+                quality_score=6.5,
+                content_value=6.5,
+                content_value_version=CONTENT_VALUE_SCORING_VERSION,
+                content_genre="product_update",
+                summary=f"常规性能记录 {i}",
+                analyzed_at=now_iso,
+                created_at=now_iso,
+                updated_at=now_iso,
+            ))
+            session.add(ReaderFavoriteRecord(
+                owner_username="perf_u",
+                article_id=aid,
+                created_at=f"{today}T11:{i:02d}:00+08:00",
+            ))
+            session.flush()
+            if i < 30:
+                fp_i, _, _ = custom_interests.evidence_snapshot(session, art_i, binding_version=2)
+                session.add(InterestArticleMatchRecord(
+                    owner_username="perf_u",
+                    condition_id=int(cond_low.id),
+                    condition_revision=int(cond_low.revision),
+                    article_id=aid,
+                    fingerprint=fp_i,
+                    matcher_version=custom_interests.MATCHER_VERSION,
+                    outcome="core",
+                    evidence_json=json.dumps({
+                        "method": "semantic",
+                        "scope": "main",
+                        "verifier_policy": policy_perf,
+                        "evidence_binding_version": 2,
+                        "evidence": [{"kind": "text", "quote": quote_i}],
+                    }),
+                    updated_at=now_iso,
+                ))
+        session.commit()
+
+    orig_fav_fn = mcp_mod._sqlite_fav_searchable_cf
+    fav_fn_calls = 0
+
+    def _counted_fav_fn(*args, **kwargs):
+        nonlocal fav_fn_calls
+        fav_fn_calls += 1
+        return orig_fav_fn(*args, **kwargs)
+
+    monkeypatch.setattr(mcp_mod, "_sqlite_fav_searchable_cf", _counted_fav_fn)
+    perf_fav_res = mcp_mod._list_favorites_impl(
+        perf_sink,
+        "perf_u",
+        queries=[f"miss_term_{i} extra_miss_{i}" for i in range(16)],
+        limit=20,
+    )
+    assert perf_fav_res["total"] == 0 and perf_fav_res["total_unfiltered"] == 50
+    assert fav_fn_calls == 50
+
+    orig_bound_snap = custom_interests.bound_evidence_snapshot
+    verified_articles: list[str] = []
+
+    def _counted_bound_snap(sess, article, evidence, **kwargs):
+        verified_articles.append(article.id)
+        return orig_bound_snap(sess, article, evidence, **kwargs)
+
+    monkeypatch.setattr(custom_interests, "bound_evidence_snapshot", _counted_bound_snap)
+    perf_int_res = mcp_mod._query_interest_matches_impl(
+        perf_sink,
+        "perf_u",
+        min_score=9.5,
+        limit=1,
+    )
+    assert perf_int_res["items"] == []
+    assert "pending_custom_interests" not in perf_int_res
+    assert len(verified_articles) <= 1
+
+    # D. P2 / F6 提示词与分页说明边界检查
     pb_not_started = _tool_json(run(mcp.call_tool("get_personal_brief", {
         "report_date": yesterday,
         "subscription_token": feed_token,
@@ -5595,4 +5861,5 @@ def test_issue_368_favorites_multi_queries_custom_interest_name_and_pending_hint
     tool_descs = {t.name: (t.description or "") for t in mcp._tool_manager.list_tools()}
     assert "无需前置调用" in tool_descs["get_my_preferences"]
     assert "total_unfiltered" in tool_descs["list_favorites"]
-
+    assert "next_skip" in tool_descs["list_favorites"]
+    assert "next_skip" in skill_md
