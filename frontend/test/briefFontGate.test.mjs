@@ -511,8 +511,8 @@ test('样式与组件接线护栏(F2 / F3 / F7):is-font-fallback、显式字体�
   const page = read('../src/components/PersonalBriefPage.jsx');
   assert.doesNotMatch(page, /stageEditionFonts/, '旧暂存表 staged 已退役,杜绝后台预热或取消请求残留 fallback');
   assert.match(page, /if \(!selShowsToday \|\| willHold \|\| sameAsCurrent\) \{\s*\n\s*[^\n]*\n\s*warmBriefFonts\(reqs\);/);
-  assert.match(page, /const nextToday = data \? \{ \.\.\.data, timedOutFontKey: validTimedOutKey \} : data;/);
-  assert.match(page, /timedOutFontKey: validTimedOutKey/);
+  assert.match(page, /candidate\.epoch === choiceEpochRef\.current/);
+  assert.match(page, /activeTimedOut\.epoch === choiceEpoch/);
   assert.match(page, /if \(isRawSkeleton\) \{\s*\n\s*if \(gate\.key !== ''\)/, '离开版期进入详情骨架屏时立即结束旧阅读锁');
   assert.match(page, /gate\.fallback\s*\n\s*\? rawEdition\s*\n\s*: projectReadyBriefEdition\(gate\.edition, rawEdition/, '切语言等待期间以最新 rawEdition 条目集为底,不复活已删条目');
   assert.match(page, /const latestReady = areBriefFontsReady\(latest\.reqs\);/, '预算结束时必须核验最新请求集而非仅凭旧请求 mode===ready 短路');
@@ -800,6 +800,7 @@ test('Codex R3 F2(React 19 StrictMode 组件时序):自动换版淡出落地与�
   const server = await createServer({
     root: rootDir,
     configFile: false,
+    optimizeDeps: { noDiscovery: true },
     server: { middlewareMode: true, hmr: false, watch: null },
     appType: 'custom',
     logLevel: 'silent',
@@ -809,6 +810,7 @@ test('Codex R3 F2(React 19 StrictMode 组件时序):自动换版淡出落地与�
 
   try {
     const { fmtDayKey } = await server.ssrLoadModule('/src/utils/readerTime.js');
+    const { TitlePreferenceContext } = await server.ssrLoadModule('/src/hooks/useTitlePreference.js');
     const { default: PersonalBriefPage } = await server.ssrLoadModule('/src/components/PersonalBriefPage.jsx');
     const now = new Date();
     const todayDate = fmtDayKey(now);
@@ -857,17 +859,73 @@ test('Codex R3 F2(React 19 StrictMode 组件时序):自动换版淡出落地与�
     assert.match(mount1.textContent, /热版头条一/);
     assert.equal(mount1.querySelector('.bp-sheet').classList.contains('is-font-fallback'), false);
 
-    // 触发切回可见态(visibilitychange)发起 quiet 自动换版取回 rev2Cold:300ms 字体超时 + 150ms 淡出 = ~450ms(若二次等 300ms 则在 510ms 时仍停在骨架屏!)
+    // 分两段断言(Codex R4 F2):
+    // 1) 320ms 时字体预算刚超时、旧版仍在 150ms 淡出中(屏上仍是旧版);
+    // 2) 再过 180ms 淡出结束落地,必须首帧直接以回退态显示 rev2Cold(若误丢超时预算则会落入骨架屏再等 300ms!)
     currentTodayPayload = rev2Cold;
     await act(async () => {
       doc.dispatchEvent(new win.Event('visibilitychange'));
-      await sleep(510);
+      await sleep(320);
+    });
+    assert.match(mount1.textContent, /热版头条一/, '320ms 字体超时刚进淡出时旧版仍在场');
+    await act(async () => {
+      await sleep(180);
     });
     assert.equal(Boolean(mount1.querySelector('.bp-skel')), false, '淡出落地当帧即上屏,不得再落回骨架屏二次等待 300ms');
     assert.match(mount1.textContent, /冷缓存新版头条/);
     assert.equal(mount1.querySelector('.bp-sheet').classList.contains('is-font-fallback'), true);
     await act(async () => { root1.unmount(); });
     mount1.remove();
+
+    // ── 路径 1b(Codex R4 F2 ABA 往返):等待期间切到英文原题,淡出 150ms 内再切回中文偏好时,旧超时预算因 choiceEpoch 递增作废,获全新 300ms 预算并以思源宋体上屏 ──
+    currentTodayPayload = rev1;
+    const mountAba = doc.createElement('div');
+    doc.body.appendChild(mountAba);
+    const rootAba = createRoot(mountAba);
+    const renderWithPref = (pref) => React.createElement(
+      StrictMode,
+      null,
+      React.createElement(
+        TitlePreferenceContext.Provider,
+        { value: { preferChinese: pref, setPreferChinese() {} } },
+        React.createElement(PersonalBriefPage, {}),
+      ),
+    );
+    await act(async () => {
+      rootAba.render(renderWithPref(true));
+      await sleep(30);
+    });
+    assert.match(mountAba.textContent, /热版头条一/);
+
+    currentTodayPayload = rev2Cold;
+    await act(async () => {
+      doc.dispatchEvent(new win.Event('visibilitychange'));
+      await sleep(80);
+    });
+    // 等待期间切到原题(choiceEpoch 0 → 1),继续等到原 300ms 预算超时并进入 150ms 淡出
+    await act(async () => {
+      rootAba.render(renderWithPref(false));
+      await sleep(250);
+    });
+    // 在 150ms 淡出窗口内切回中文(choiceEpoch 1 → 2),随后淡出落地、冷分片在新 300ms 预算内(40ms)加载完成!
+    await act(async () => {
+      rootAba.render(renderWithPref(true));
+      await sleep(140);
+    });
+    await act(async () => {
+      coldGlyphChar = '__warmed__';
+      pendingFontResolvers.splice(0).forEach((res) => res(fontFaces));
+      await sleep(50);
+    });
+    coldGlyphChar = '冷';
+    assert.match(mountAba.textContent, /冷缓存新版头条/);
+    assert.equal(
+      mountAba.querySelector('.bp-sheet').classList.contains('is-font-fallback'),
+      false,
+      '偏好切走再切回后旧超时预算必须作废,新预算内到齐的分片应直出思源宋体而非锁死回退',
+    );
+    await act(async () => { rootAba.unmount(); });
+    mountAba.remove();
 
     // ── 路径 2:从正文恢复往期(restore=pastDate),往期详情先取回并耗尽 300ms 字体预算,随后全局今日请求结束当帧直出往期回退态(零二次 300ms) ──
     // 注意:StrictMode 会双挂初始 effect 发起两次 today/ensure,须用数组收集并一并放行所有挂起请求

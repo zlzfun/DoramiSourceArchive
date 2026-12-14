@@ -461,14 +461,17 @@ export default function PersonalBriefPage({
   const preferChineseRef = useRef(preferChinese);
   const mobileRef = useRef(mobile);
   const guestRef = useRef(guest);
-  useEffect(() => {
+  // 单调递增的用户选择代次(Codex R4 F2):语言偏好、版式、游客态或主动选日期/版次任一变化即 +1,
+  // 彻底阻断「等待期间切走偏好、淡出 150ms 内又切回原偏好」的 ABA 复用失效超时预算。
+  const choiceEpochRef = useRef(0);
+  const [choiceEpoch, setChoiceEpoch] = useState(0);
+  const [lastPrefs, setLastPrefs] = useState(() => ({ preferChinese, mobile, guest }));
+  useLayoutEffect(() => {
     preferChineseRef.current = preferChinese;
     mobileRef.current = mobile;
     guestRef.current = guest;
-  }, [preferChinese, mobile, guest]);
-  // 已在异步取数阶段消耗过一次 300ms 字体预算并超时的锁键随已采纳的 today / detail 状态绑定保存(timedOutFontKey):
-  // 目标版面真正上屏那一次复核 areBriefFontsReady 后单次消费;用户切换语言偏好/版式或主动换日期/版次时立即作废(Codex R3 F2)。
-  const [lastPrefs, setLastPrefs] = useState(() => ({ preferChinese, mobile, guest }));
+    choiceEpochRef.current = choiceEpoch;
+  }, [preferChinese, mobile, guest, choiceEpoch]);
   const restoreRef = useRef(restore);
   const [flashId, setFlashId] = useState(null);
   const [history, setHistory] = useState([]);
@@ -480,7 +483,7 @@ export default function PersonalBriefPage({
   )); // date=null → 今天
   const selRef = useRef(sel);
   useEffect(() => { selRef.current = sel; });
-  const [detail, setDetail] = useState({ key: '', edition: null, loading: false, error: '', timedOutFontKey: '' });
+  const [detail, setDetail] = useState({ key: '', edition: null, loading: false, error: '', timedOutFont: null });
   const [histOpen, setHistOpen] = useState(false);
   // 手机往期底页每次打开都是新实例(月份、版次回到正在看的那天),关的时候不立刻卸载、留给 Sheet 播退场(审计 M-33,批 4a)
   const [histSession, setHistSession] = useState(0);
@@ -582,13 +585,13 @@ export default function PersonalBriefPage({
   const putToday = useCallback((data) => {
     const prev = todayRef.current;
     const todayEd = data?.edition;
-    const timedOutLockKey = data?.timedOutFontKey || '';
+    const candidate = data?.timedOutFont || null;
     const targetDate = todayEd?.report_date || fmtDayKey(new Date());
     const latestSel = selRef.current;
     const stillShowsToday = (!latestSel?.date || latestSel.date === targetDate)
       && (latestSel?.revision == null || latestSel.revision === todayEd?.revision);
-    let validTimedOutKey = '';
-    if (timedOutLockKey && stillShowsToday && todayEd) {
+    let validTimedOut = null;
+    if (candidate && candidate.epoch === choiceEpochRef.current && stillShowsToday && todayEd) {
       const currentGuest = guestRef.current;
       const currentEd = currentGuest ? guestEdition(todayEd) : todayEd;
       const currentKey = `ed:${editionFontKeyOf(currentEd, {
@@ -596,9 +599,9 @@ export default function PersonalBriefPage({
         mobile: mobileRef.current,
         guest: currentGuest,
       })}`;
-      if (currentKey === timedOutLockKey) validTimedOutKey = timedOutLockKey;
+      if (currentKey === candidate.key) validTimedOut = candidate;
     }
-    const nextToday = data ? { ...data, timedOutFontKey: validTimedOutKey } : data;
+    const nextToday = data ? { ...data, timedOutFont: validTimedOut } : data;
     todayRef.current = nextToday;
     setToday(nextToday);
     // 带着版本号看今天(从正文返回留的位置)时,今天这一版换了,选择跟着换——否则眼前仍是被换下的那一版
@@ -628,9 +631,10 @@ export default function PersonalBriefPage({
       if (!order.current(seq)) return data;
       const todayEd = data?.edition;
       const todayTerm = Boolean(todayEd && TERMINAL.has(data?.status || todayEd.status));
-      let timedOutLockKey = '';
+      let timedOutFont = null;
       const targetDate = todayEd?.report_date || fmtDayKey(new Date());
       if (todayTerm) {
+        const startedEpoch = choiceEpochRef.current;
         const isGuest = guestRef.current;
         const projectedEd = isGuest ? guestEdition(todayEd) : todayEd;
         const opts = {
@@ -650,8 +654,8 @@ export default function PersonalBriefPage({
           warmBriefFonts(reqs);
         } else {
           const mode = await settleBriefFonts(reqs, { budgetMs: BRIEF_FONT_BUDGET_MS });
-          if (mode === 'fallback') {
-            timedOutLockKey = `ed:${editionFontKeyOf(projectedEd, opts)}`;
+          if (mode === 'fallback' && choiceEpochRef.current === startedEpoch) {
+            timedOutFont = { key: `ed:${editionFontKeyOf(projectedEd, opts)}`, epoch: startedEpoch };
           }
         }
       }
@@ -660,7 +664,7 @@ export default function PersonalBriefPage({
       if (!force && readingRef.current && isBriefSwap(todayRef.current, data)) {
         heldTodayRef.current = data;
       } else {
-        if (timedOutLockKey && data) data = { ...data, timedOutFontKey: timedOutLockKey };
+        if (timedOutFont && data) data = { ...data, timedOutFont };
         showToday(data, { soft: quiet });
       }
       return data;
@@ -759,16 +763,17 @@ export default function PersonalBriefPage({
     if (usesToday) return undefined;
     const cached = cacheRef.current.get(viewKey);
     if (cached) {
-      setDetail({ key: viewKey, edition: cached, loading: false, error: '', timedOutFontKey: '' });
+      setDetail({ key: viewKey, edition: cached, loading: false, error: '', timedOutFont: null });
       return undefined;
     }
     const controller = new AbortController();
     let cancelled = false;
-    setDetail({ key: viewKey, edition: null, loading: true, error: '', timedOutFontKey: '' });
+    const startedEpoch = choiceEpochRef.current;
+    setDetail({ key: viewKey, edition: null, loading: true, error: '', timedOutFont: null });
     fetchPersonalBrief(selDate, selRevision)
       .then(async (fetchedEdition) => {
         if (cancelled) return;
-        let timedOutLockKey = '';
+        let timedOutFont = null;
         if (TERMINAL.has(fetchedEdition?.status)) {
           cacheRef.current.set(viewKey, fetchedEdition);
           const isGuest = guestRef.current;
@@ -782,25 +787,22 @@ export default function PersonalBriefPage({
           const reqs = collectBriefFontRequests(projectedEd, opts);
           const mode = await settleBriefFonts(reqs, { budgetMs: BRIEF_FONT_BUDGET_MS, signal: controller.signal });
           if (cancelled) return;
-          if (mode === 'fallback') {
-            timedOutLockKey = `ed:${editionFontKeyOf(projectedEd, opts)}`;
+          if (mode === 'fallback' && choiceEpochRef.current === startedEpoch) {
+            const currentGuest = guestRef.current;
+            const currentEd = currentGuest ? guestEdition(fetchedEdition) : fetchedEdition;
+            const expectedKey = `ed:${editionFontKeyOf(projectedEd, opts)}`;
+            const currentKey = `ed:${editionFontKeyOf(currentEd, {
+              preferChinese: preferChineseRef.current,
+              mobile: mobileRef.current,
+              guest: currentGuest,
+            })}`;
+            if (currentKey === expectedKey) timedOutFont = { key: expectedKey, epoch: startedEpoch };
           }
         }
-        let validTimedOutKey = '';
-        if (timedOutLockKey && fetchedEdition) {
-          const currentGuest = guestRef.current;
-          const currentEd = currentGuest ? guestEdition(fetchedEdition) : fetchedEdition;
-          const currentKey = `ed:${editionFontKeyOf(currentEd, {
-            preferChinese: preferChineseRef.current,
-            mobile: mobileRef.current,
-            guest: currentGuest,
-          })}`;
-          if (currentKey === timedOutLockKey) validTimedOutKey = timedOutLockKey;
-        }
-        setDetail({ key: viewKey, edition: fetchedEdition, loading: false, error: '', timedOutFontKey: validTimedOutKey });
+        setDetail({ key: viewKey, edition: fetchedEdition, loading: false, error: '', timedOutFont });
       })
       .catch((err) => {
-        if (!cancelled) setDetail({ key: viewKey, edition: null, loading: false, error: err.message || '加载早报失败，请重试', timedOutFontKey: '' });
+        if (!cancelled) setDetail({ key: viewKey, edition: null, loading: false, error: err.message || '加载早报失败，请重试', timedOutFont: null });
       });
     return () => {
       cancelled = true;
@@ -873,12 +875,15 @@ export default function PersonalBriefPage({
     viewKey: '',
   }));
 
-  const clearTimedOutFontKeys = () => {
-    if (todayRef.current?.timedOutFontKey) {
-      todayRef.current = { ...todayRef.current, timedOutFontKey: '' };
+  const bumpChoiceEpoch = () => {
+    const nextEpoch = choiceEpochRef.current + 1;
+    choiceEpochRef.current = nextEpoch;
+    setChoiceEpoch(nextEpoch);
+    if (todayRef.current?.timedOutFont) {
+      todayRef.current = { ...todayRef.current, timedOutFont: null };
     }
-    setToday((prev) => (prev?.timedOutFontKey ? { ...prev, timedOutFontKey: '' } : prev));
-    setDetail((prev) => (prev.timedOutFontKey ? { ...prev, timedOutFontKey: '' } : prev));
+    setToday((prev) => (prev?.timedOutFont ? { ...prev, timedOutFont: null } : prev));
+    setDetail((prev) => (prev.timedOutFont ? { ...prev, timedOutFont: null } : prev));
   };
 
   if (
@@ -887,13 +892,14 @@ export default function PersonalBriefPage({
     || lastPrefs.guest !== guest
   ) {
     setLastPrefs({ preferChinese, mobile, guest });
-    if (today?.timedOutFontKey) setToday((prev) => (prev?.timedOutFontKey ? { ...prev, timedOutFontKey: '' } : prev));
-    if (detail.timedOutFontKey) setDetail((prev) => (prev.timedOutFontKey ? { ...prev, timedOutFontKey: '' } : prev));
+    setChoiceEpoch(choiceEpoch + 1);
+    if (today?.timedOutFont) setToday((prev) => (prev?.timedOutFont ? { ...prev, timedOutFont: null } : prev));
+    if (detail.timedOutFont) setDetail((prev) => (prev.timedOutFont ? { ...prev, timedOutFont: null } : prev));
   }
 
-  const activeTimedOutKey = usesToday
-    ? (today?.timedOutFontKey || '')
-    : (detail.key === viewKey ? (detail.timedOutFontKey || '') : '');
+  const activeTimedOut = usesToday
+    ? (today?.timedOutFont || null)
+    : (detail.key === viewKey ? (detail.timedOutFont || null) : null);
 
   if (isRawSkeleton) {
     if (gate.key !== '') {
@@ -908,12 +914,15 @@ export default function PersonalBriefPage({
     }
   } else if (targetLockKey && gate.key !== targetLockKey) {
     const readyNow = areBriefFontsReady(targetReqs);
-    const preTimedOut = !readyNow && activeTimedOutKey === targetLockKey;
+    const preTimedOut = !readyNow
+      && Boolean(activeTimedOut)
+      && activeTimedOut.key === targetLockKey
+      && activeTimedOut.epoch === choiceEpoch;
+    if (activeTimedOut) {
+      if (usesToday) setToday((prev) => (prev?.timedOutFont ? { ...prev, timedOutFont: null } : prev));
+      else setDetail((prev) => (prev.timedOutFont ? { ...prev, timedOutFont: null } : prev));
+    }
     if (readyNow || preTimedOut) {
-      if (activeTimedOutKey) {
-        if (usesToday) setToday((prev) => (prev?.timedOutFontKey ? { ...prev, timedOutFontKey: '' } : prev));
-        else setDetail((prev) => (prev.timedOutFontKey ? { ...prev, timedOutFontKey: '' } : prev));
-      }
       setGate({
         key: targetLockKey,
         fallback: !readyNow,
@@ -922,9 +931,6 @@ export default function PersonalBriefPage({
         showEdition: rawShowEdition,
         viewKey,
       });
-    } else if (activeTimedOutKey) {
-      if (usesToday) setToday((prev) => (prev?.timedOutFontKey ? { ...prev, timedOutFontKey: '' } : prev));
-      else setDetail((prev) => (prev.timedOutFontKey ? { ...prev, timedOutFontKey: '' } : prev));
     }
   }
 
@@ -1105,20 +1111,20 @@ export default function PersonalBriefPage({
   // 读者自己挑了日期 / 版次:还没执行的「回页首换成当前版」作废(它晚 150ms 才落,不能把读者刚选的盖回去)
   const pickDay = (key) => {
     swap.drop('view');
-    clearTimedOutFontKeys();
+    bumpChoiceEpoch();
     setSel({ date: key === todayKey ? null : key, revision: null });
     setHistOpen(false);
   };
   const pickRevision = (revision) => {
     swap.drop('view');
-    clearTimedOutFontKeys();
+    bumpChoiceEpoch();
     setSel((prev) => ({ ...prev, revision }));
     setHistOpen(false);
   };
   // 手机底页月历:点单版的日子 = 那天最新一版;多版的日子在月历下方选版次(可以不是正在看的那天)
   const pickEdition = (key, revision) => {
     swap.drop('view');
-    clearTimedOutFontKeys();
+    bumpChoiceEpoch();
     setSel({ date: key === todayKey ? null : key, revision: revision ?? null });
     setHistOpen(false);
   };
