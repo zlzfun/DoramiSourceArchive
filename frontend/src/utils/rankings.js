@@ -239,16 +239,36 @@ export function eventRankNote(range, rank) {
   return `${normalizeEventRange(range) === 'recent' ? '近 2 天' : '本周'}第 ${n} 件`;
 }
 
-// 详情元信息「N 家报道 · M 篇 · 首报 10月31日 17:32」;统一时间线并入了后续事件成员时按整条时间线去重统计
+// 详情元信息「N 家报道 · M 篇 · 首报 10月31日 17:32」;统一时间线并入了后续事件成员时按整条时间线去重统计(临时源计篇数不计独立报道家数)
 export function eventMetaParts(detail, now = Date.now()) {
   const parts = [];
   const hasFollowupMembers = Array.isArray(detail?.followups)
     && detail.followups.some((f) => Array.isArray(f?.members) && f.members.length > 0);
   if (hasFollowupMembers) {
     const allMembers = membersByTime(detail);
-    const pubSet = new Set(
-      allMembers.map((m) => m?.publisher_key || m?.source_id || '').filter(Boolean),
-    );
+    const pubSet = new Set();
+    if (Array.isArray(detail?.publishers)) {
+      for (const p of detail.publishers) {
+        if (p?.key) pubSet.add(p.key);
+      }
+    } else {
+      for (const m of (Array.isArray(detail?.members) ? detail.members : [])) {
+        const key = m?.publisher_key || m?.source_id || '';
+        if (key) pubSet.add(key);
+      }
+    }
+    for (const f of detail.followups) {
+      if (Array.isArray(f?.publishers)) {
+        for (const p of f.publishers) {
+          if (p?.key) pubSet.add(p.key);
+        }
+      } else {
+        for (const m of (Array.isArray(f?.members) ? f.members : [])) {
+          const key = m?.publisher_key || m?.source_id || '';
+          if (key) pubSet.add(key);
+        }
+      }
+    }
     const pubCount = Math.max(Number(detail?.publisher_count) || 0, pubSet.size);
     const memCount = Math.max(Number(detail?.member_count) || 0, allMembers.length);
     if (pubCount > 0) parts.push(`${pubCount} 家报道`);

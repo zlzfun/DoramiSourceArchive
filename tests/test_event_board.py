@@ -413,7 +413,7 @@ def test_read_event_follows_redirects_orders_members_and_lists_followups(tmp_pat
     assert members["t3"]["content_shape"] == "social"
     assert members["t2"]["source_role"] == "official" and members["t2"]["source_name"] == "Official"
     # 关联事件的标题同样只从可见成员算(F11):不是库里冻结的 stored 题;members 供详情页统一时间线展示。
-    assert [{k: v for k, v in item.items() if k != "members"} for item in direct["followups"]] == [
+    assert [{k: v for k, v in item.items() if k not in {"publishers", "members"}} for item in direct["followups"]] == [
         {"event_id": followup.id, "title": "Title f1", "first_seen_at": _iso(1), "first_report_at": _iso(1)}
     ]
     assert [m["article_id"] for m in direct["followups"][0]["members"]] == ["f1"]
@@ -565,7 +565,7 @@ def test_related_events_follow_reader_visibility(tmp_path):
         assert event_board.read_event(session, hidden_only.id, now=NOW) is None
 
     # 隐藏源独占的后续事件不出现;带隐藏成员的后续事件标题退回可见报道题且隐藏成员不进入 members;按首见升序。
-    assert [{k: v for k, v in item.items() if k != "members"} for item in detail["followups"]] == [
+    assert [{k: v for k, v in item.items() if k not in {"publishers", "members"}} for item in detail["followups"]] == [
         {"event_id": tainted.id, "title": "Public follow-up report", "first_seen_at": _iso(4), "first_report_at": _iso(4)},
         {"event_id": follows_public.id, "title": "Title fp-1", "first_seen_at": _iso(1), "first_report_at": _iso(1)},
     ]

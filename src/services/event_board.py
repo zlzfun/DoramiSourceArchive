@@ -897,6 +897,10 @@ def read_event(
             "title": item.title,
             "first_seen_at": item.event.first_seen_at,
             "first_report_at": item.first_report.published_at or None,
+            "publishers": [
+                {"key": publisher.key, "name": publisher.name, "count": publisher.count, "source_id": publisher.source_id}
+                for publisher in item.publishers
+            ],
             "members": [
                 _member_payload(member, representative_id="")
                 for member in sorted(item.members, key=lambda m: (-m.report_ts, m.article.id))

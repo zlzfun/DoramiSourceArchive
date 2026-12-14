@@ -1,7 +1,7 @@
 # 双窗口事件归并与事件链回溯(issue #366)
 
-> 状态:进行中
-> 议题:[#366](https://github.com/zlzfun/DoramiSourceArchive/issues/366) · 关联:[#121](./issue-121-event-layer.md)、[#103](./issue-121-event-layer.md)、[#221](../archive/issue-221-rankings-unify.md)、[#313](./issue-313-cross-day-dedup.md) · 后续设计:[#370](https://github.com/zlzfun/DoramiSourceArchive/issues/370)
+> 状态:归档(2026-12-14:用户本地沙箱目检放行、Codex R1–R3 协商式交叉检视闭环,开发版 3.72.0-alpha)
+> 议题:[#366](https://github.com/zlzfun/DoramiSourceArchive/issues/366) · 关联:[#121](../plans/issue-121-event-layer.md)、[#103](../plans/issue-121-event-layer.md)、[#221](./issue-221-rankings-unify.md)、[#313](../plans/issue-313-cross-day-dedup.md) · 后续设计:[#370](https://github.com/zlzfun/DoramiSourceArchive/issues/370)
 > 实现方:Claude Code / Antigravity · 交叉检视方:Codex(`gpt-6-astra`)
 
 ## 1. 背景与生产取证(2026-12-12 ~ 12-14 · GPT-6.3 Astra 发布)
@@ -62,7 +62,7 @@
   - `origin_first_report_at`:起初事件首报时间(`str | None`)。
   无前序或对应事件无可见成员时,该侧字段全部为 `None`。同步更新 `docs/contracts/reader_subscription.md` 与 `tests/test_events_api.py` 的 `STORY_KEYS`。
 - **`read_event` 的 `followups` 与可见报道聚合**:
-  查询沿 `follows_event_id` / `story_id` 归属当前事件下游(含中间节点递归传递下游,排除 `id == resolved_id`)的全部 `open / closed` 可见后续事件,按 `(first_seen_at, event_id)` 升序去重返回 `[{event_id, title, first_seen_at, first_report_at, members}]`,其中 `members` 为该后续事件的读者可见报道列表(`_member_payload`,统一标记 `is_representative: false`),供事件详情页直接将后续报道并入同一条时间线。
+  查询沿 `follows_event_id` / `story_id` 归属当前事件下游(含中间节点递归传递下游,排除 `id == resolved_id`)的全部 `open / closed` 可见后续事件,按 `(first_seen_at, event_id)` 升序去重返回 `[{event_id, title, first_seen_at, first_report_at, publishers, members}]`,其中 `publishers` 为已剔除临时推送源(`provisional`)的独立报道主体列表,`members` 为该后续事件的读者可见报道列表(`_member_payload`,统一标记 `is_representative: false`),供事件详情页直接将后续报道并入同一条时间线并准确去重统计独立报道家数。
 - **`merge_events` 故事线根指针维护**:
   管理员将 `source` 并入 `target` 时:通过完整前驱链 `_follows_chain` 防成环校验,指向 `source` 的下游 `story_id` 统一重算至根前驱,确保祖先/后代任意方向合并均无自环、不断链。
 
@@ -129,8 +129,11 @@
   1. **事件详情页不刻意单拆「后续进展」**:`read_event` 为每个后续事件附带可见 `members`,`RankingsPage` / `utils/rankings.js` 将后续事件报道直接合并进同一条「时间线」按时间展示,页头最多保留一枚「前序事件」胶囊回溯起初事件;
   2. **回撤公共日报前序事件行与单篇阅读窗「事件脉络」**:恢复 `articles.py`、`mcp_server.py`、`ReaderMarkdownView.jsx`、`ArticleCopy.jsx`、`MobileArticlePage.jsx`、`analysisProjection.js` 至 `main`,清理 `daily_brief.py` 的 `#dorami-event-<id>` 渲染与 `ScoredItem` 扩展字段,仅保留跨日已报事件抑制;
   3. **跨表面事件串联单独立项**:新建 [#370](https://github.com/zlzfun/DoramiSourceArchive/issues/370) 统一设计「事件」元素在其它阅读表面的串联与体现。
-- [x] 后端单测与回归:`tests/test_event_assignment.py`、`tests/test_event_board.py`、`tests/test_events_api.py`、`tests/test_archive_sync_events.py`、`tests/test_daily_brief.py`、`tests/test_daily_brief_endpoints.py`、`tests/test_personal_digest.py`、`tests/test_docs_index.py`、`tests/test_migrations.py`
-- [x] 前端守卫与构建:`npm run lint`、`npm test`(`typography` / `explanatorySlots` / `hoverGuard` / `chunkSplit` + 事件时间线合并单测)、`npm run build`
+- **Codex R3 差量限定复检结论(`5359aec5..6db4971f`)**:
+  - P0 / P1 门禁通过(`followups[].members` 读者可见性围栏、传递下游与环路终止、两处表面回撤无残留死代码均核验通过);
+  - 发现并修复 1 项 P2(R3-1:后续事件含临时推送源 `provisional` 时前端直接按 `members[].publisher_key` 汇总会虚增报道家数):在 `read_event` 的 `followups[]` 中附带已剔除临时源的 `publishers`,前端 `eventMetaParts` 改为跨事件对 `publishers[].key` 取并集(临时源计入总篇数、不虚增独立报道家数),并补齐前后端回归单测。
+- [x] 后端单测与回归:`tests/test_event_assignment.py`、`tests/test_event_board.py`、`tests/test_events_api.py`、`tests/test_archive_sync_events.py`、`tests/test_daily_brief.py`、`tests/test_daily_brief_endpoints.py`、`tests/test_personal_digest.py`、`tests/test_docs_index.py`、`tests/test_migrations.py`(358 项通过)
+- [x] 前端守卫与构建:`npm run lint`、`npm test`(`typography` / `explanatorySlots` / `hoverGuard` / `chunkSplit` + 事件时间线合并单测,617 项通过)、`npm run build`
 - [x] 文档同波与 `python3 scripts/check_docs.py`(`0 个问题`)
-- [x] Codex(`gpt-6-astra`)R1 + R2 本地协商式交叉检视收口
-- [ ] 隔离沙箱播种端到端视觉验收(桌面亮暗色 + 手机端,返修后 Playwright 复查完成,待用户二次目检放行)
+- [x] Codex(`gpt-6-astra`)R1 + R2 + R3 本地协商式交叉检视收口
+- [x] 隔离沙箱播种端到端视觉验收(桌面亮暗色 + 手机端,Playwright 自查通过,2026-12-14 用户本地目检放行)

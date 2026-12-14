@@ -84,7 +84,6 @@
 
 ## plans/ —— 活跃方案(☐ 进行中 / 排队中;落地后归档)
 
-- ☐ [plans/issue-366-event-story-window.md](./plans/issue-366-event-story-window.md) — **双窗口事件归并与事件链回溯(issue #366)**:窗口 1(48h + 发布双时钟弹性 72h)修复日更晚抓漏并并细化反应汇编 vs 一手深度评测边界,窗口 2(60 天锚点窗)区分迟到旧闻吸收与独立新标题后续进展(`follows_event_id` + 根 `story_id`),打通公共日报、个人早报、阅读窗与榜单事件详情全链路起初事件回溯。
 - ☐ [plans/issue-298-interest-governance.md](./plans/issue-298-interest-governance.md) — 候选治理、私有条件／话题匹配、审核通知与早报价值优先；持续验证已停止，当前为存量修复与提交整理，工程回归和语义质量分列。
 - ☐ [#313 公共日报跨天去重](plans/issue-313-cross-day-dedup.md) — 逐批取证、双侧事实与盲测验收门槛。
 
@@ -105,6 +104,8 @@
 静默仪器各工作区的 HTML 设计样页(`dorami-*-quiet.html`)与多页样页目录(`podcast-player/`、`social-translate/`、`visual-refine-final/`),`index.css` 注释以「刻度 1:1 取自」引用之;逐页对应的波次 / issue / 现行与否见 README。历史样页(登录探索、凭据柜、入口分析)在 `archive/design/`。`pr-assets/` 是 PR 配图。
 
 ## archive/ —— 已完结方案与执行记录(⊘ 归档;索引 [archive/README.md](./archive/README.md))
+
+- ⊘ [archive/issue-366-event-story-window.md](./archive/issue-366-event-story-window.md) — **双窗口事件归并与事件链回溯(issue #366,拆出 #370,开发版 3.72.0-alpha)**:零迁移激活 `events.follows_event_id` 与根指针 `events.story_id`,落地窗口 1(48h 基准 + 发布双时钟弹性 72h,细化反应汇编 vs 一手深度实测边界)与窗口 2(60 天历史锚点窗三态裁决:迟到复述吸收进 `closed` 事件不重开、实质后续以新标题建事回链起初事件),公共日报近 60 天已报事件跨日抑制、个人早报历史 `closed` 复述拦截与 `origin_event` 跳转、Archive Sync `events` 流跨页补链自愈,以及榜单事件详情统一时间线(合并 `followups[].members` 与非临时 `publishers`,页头单一「前序事件」胶囊)。
 
 - ⊘ [archive/issue-362-mcp-skills-v2.md](./archive/issue-362-mcp-skills-v2.md) — **MCP Server 2.0 与 Agent 技能包智能升级(issue #362,关联 #223,PR #363 / #364 / Wave 3,开发版 3.72.0-alpha)**:修复 `browse_articles` 来源过滤与 `list_sources` 目录失真,升级 `bm25`/多词并集/短词补召回与双评分/AI 摘要/规范标签富化,全 13 工具声明 `readOnlyHint=True` 并分三批落地热点事件、个人偏好与纯只读早报、跨公开源兴趣命中、公共精编、播客已发布原稿受限片段检索、收藏夹、4 个 MCP Prompts、公开技能下载端点与桌面/编码 Agent 零摩擦接入 UI + `mcpTools` 源码对账守卫。
 
