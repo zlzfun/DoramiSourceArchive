@@ -219,6 +219,7 @@ export default function ReaderTab({
   view,
 }) {
   const [brandFailed, setBrandFailed] = useState(false);
+  const [eventOriginReturn, setEventOriginReturn] = useState(null);
   const {
     briefOpen, setBriefOpen, rankingsOpen, setRankingsOpen,
     rankingSegment, setRankingSegment, rankingRange, setRankingRange,
@@ -304,9 +305,42 @@ export default function ReaderTab({
     if (socialView) goView('article');
     setBriefOpen(false);
     leaveBriefTrail();
+    setEventOriginReturn(null);
     setRankingRestore(null); // 点入口是新开,不落回旧位
     setRankingsOpen(true);
   }, [closeDiscover, goView, leaveBriefTrail, setBriefOpen, setRankingRestore, setRankingsOpen, socialView, supersedePendingOpen]);
+  const openEventDetail = useCallback((target, originCtx = null) => {
+    if (!target?.event_id) return;
+    supersedePendingOpen();
+    closeDiscover();
+    if (socialView) goView('article');
+    const origin = typeof originCtx === 'string' ? { kind: originCtx } : (originCtx || { kind: 'brief' });
+    setEventOriginReturn(origin);
+    setBriefOpen(false);
+    setRankingSegment('events');
+    setRankingRange('week');
+    setRankingRestore({
+      event: { event_id: Number(target.event_id), title: target.title || '' },
+      range: 'week',
+      originBackLabel: '返回早报',
+    });
+    setRankingsOpen(true);
+  }, [closeDiscover, goView, setBriefOpen, setRankingRange, setRankingRestore, setRankingSegment, setRankingsOpen, socialView, supersedePendingOpen]);
+  const returnFromEventOrigin = useCallback(() => {
+    const origin = eventOriginReturn;
+    setEventOriginReturn(null);
+    setRankingRestore(null);
+    setRankingsOpen(false);
+    if (origin && (origin.date || origin.revision != null || origin.scrollTop || origin.itemId != null)) {
+      setBriefRestore({
+        date: origin.date || null,
+        revision: origin.revision ?? null,
+        scrollTop: origin.scrollTop || 0,
+        itemId: origin.itemId ?? null,
+      });
+    }
+    setBriefOpen(true);
+  }, [eventOriginReturn, setBriefOpen, setBriefRestore, setRankingRestore, setRankingsOpen]);
   const openMatchedInterest = (ref, article = null) => {
     if (!rs.goInterest(ref, article)) return;
     setBriefOpen(false); setRankingsOpen(false); leaveBriefTrail(); closeDiscover();
@@ -1089,6 +1123,7 @@ export default function ReaderTab({
           onSubscribeSource={onRowSubscribeSource}
           guest={rs.isGuest}
           onGuestLogin={() => onGuestLogin?.()}
+          onOpenEvent={(target, ctx) => openEventDetail(target, ctx || 'brief')}
           onOpenArticle={async (articleId, ctx) => {
             // 结果回传早报页:false=不在库(早报页退到原链),null=被更晚的点击盖过(不动)
             const intent = holdIntent();
@@ -1111,11 +1146,13 @@ export default function ReaderTab({
           range={rankingRange}
           onRangeChange={setRankingRange}
           restore={rankingRestore}
+          onReturnOrigin={eventOriginReturn ? returnFromEventOrigin : null}
           onOpenArticle={async (articleId, ctx) => {
             const intent = holdIntent();
             const opened = await openArticleById(articleId, { silent: true });
             if (!opened) { releaseIntent(intent); return; }
             holdIntent(intent.how);
+            setEventOriginReturn(null);
             setRankingsOpen(false);
             setBriefReturn(ctx || null);   // 与早报同一条外出返回带:阅读窗顶「返回热点事件 / 返回榜单」
           }}

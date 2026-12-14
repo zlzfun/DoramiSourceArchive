@@ -120,6 +120,7 @@ export default function MobileReader({
   // 订阅 Tab 的推入页(issue #230 批 3a):{ kind: source | all | fav | interest | tag, id?, name?, facet?, count? };
   // 页内是独立的列表实例(MobileSubsFlow),不动内容 Tab
   const [flow, setFlow] = useState(null);
+  const [eventOriginReturn, setEventOriginReturn] = useState(null);
   const {
     // 源目录 / 订阅
     sourcesLoading, discoverSources, subscribedIds, sourceMap, sourceNameMap, shapeOfSource,
@@ -221,6 +222,7 @@ export default function MobileReader({
     if (contentTab && t !== 'content') saveContentPlace();
     supersedePendingOpen(); // 任何主动切 Tab 都作废在途的按 id 打开,迟到响应不再把人拉走
     setBriefReturn(null); // 主动切 Tab = 结束这一程外出
+    setEventOriginReturn(null);
     if (t === 'brief') setBriefRestore(null); // 点 Tab 进早报是新开,不落回旧位
     if (t === 'rankings') setRankingRestore(null); // 榜单同理
     // 已在内容 Tab 再点「内容」= 回到当前视图的聚合(清来源 / 标签 / 搜索,与桌面视图轨同语义);从别的 Tab 回来保留原状
@@ -453,6 +455,41 @@ export default function MobileReader({
     }
     contentScrollRef.current = { key: contentListKey, top: el.scrollTop, anchor };
   };
+  const openEventDetail = (target, originCtx = null) => {
+    if (!target?.event_id) return;
+    const origin = typeof originCtx === 'string' ? { kind: originCtx } : (originCtx || { kind: 'brief' });
+    if (contentTab) saveContentPlace();
+    setEventOriginReturn({ briefCtx: origin });
+    supersedePendingOpen();
+    setBriefReturn(null);
+    setFlow(null);
+    closeDiscover();
+    selectArticle(null);
+    if (residualNarrowing) goContainerAll();
+    setRankingSegment('events');
+    setRankingRange('week');
+    setRankingRestore({
+      event: { event_id: Number(target.event_id), title: target.title || '' },
+      range: 'week',
+      originBackLabel: '返回早报',
+    });
+    setTab('rankings');
+  };
+  const returnFromEventOrigin = () => {
+    const origin = eventOriginReturn;
+    setEventOriginReturn(null);
+    setRankingRestore(null);
+    const b = origin?.briefCtx;
+    if (b && (b.date || b.revision != null || b.scrollTop || b.itemId != null)) {
+      setBriefRestore({
+        date: b.date || null,
+        revision: b.revision ?? null,
+        scrollTop: b.scrollTop || 0,
+        itemId: b.itemId ?? null,
+      });
+    }
+    setTab('brief');
+  };
   const lastTabRef = useRef(mTab);
   useLayoutEffect(() => {
     const entered = mTab === 'content' && lastTabRef.current !== 'content';
@@ -614,6 +651,7 @@ export default function MobileReader({
             onSubscribeSource={subscribeSourceById}
             guest={rs.isGuest}
             onGuestLogin={() => onGuestLogin?.()}
+            onOpenEvent={openEventDetail}
             onOpenArticle={async (articleId, ctx) => {
               const opened = await openArticleById(articleId, { silent: true });
               if (!opened) return opened;
@@ -635,9 +673,11 @@ export default function MobileReader({
               range={rankingRange}
               onRangeChange={setRankingRange}
               restore={rankingRestore}
+              onReturnOrigin={eventOriginReturn ? returnFromEventOrigin : null}
               onOpenArticle={async (articleId, ctx) => {
                 const opened = await openArticleById(articleId, { silent: true });
                 if (!opened) return;
+                setEventOriginReturn(null);
                 setBriefReturn(ctx || null);   // 正文页返回回到榜单(closeArticle)
                 setTab(mode);
               }}

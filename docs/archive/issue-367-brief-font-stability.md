@@ -1,6 +1,6 @@
 # 个人早报海报头条字重统一与慢网字体分片防跳方案(issue #367)
 
-> 状态:进行中(2026-12-14 立项并实现,分支 `feat/issue-367-brief-font-stability`,开发版 `3.72.0-alpha`;实现方:Antigravity Claude Opus 4.6,检视方:Codex CLI `gpt-6.2-astra`)
+> 状态:归档(2026-12-14:用户本地沙箱目检放行、Codex R1–R5 协商式交叉检视闭环,开发版 3.72.0-alpha)
 > 关联 Issue:[#367](https://github.com/zlzfun/DoramiSourceArchive/issues/367)
 
 ## 1. 背景与根因

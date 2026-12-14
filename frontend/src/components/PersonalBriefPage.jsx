@@ -198,6 +198,22 @@ function RelatedChip({ links, open, onToggle }) {
   );
 }
 
+function OriginEventChip({ origin, item, onOpenEvent }) {
+  if (!origin?.event_id || !origin?.title || !onOpenEvent) return null;
+  const date = String(origin.first_report_at || '').slice(0, 10);
+  const tip = date ? `${date} · ${origin.title}` : origin.title;
+  return (
+    <button
+      type="button"
+      className="bp-also bp-origin"
+      title={tip}
+      onClick={() => onOpenEvent({ event_id: Number(origin.event_id), title: String(origin.title) }, item)}
+    >
+      前序 · {origin.title}
+    </button>
+  );
+}
+
 function RelatedList({ links, open }) {
   if (!open || !links.length) return null;
   return (
@@ -237,7 +253,7 @@ function FavoriteButton({ articleId, favoriteIds, onToggleFavorite, label = fals
 
 // 板块条目。手机档(issue #230 批 3b,样页拍板 13 / 14):不带英文原标题与收藏星(收藏走长按动作单与正文页),
 // 分数挪到元信息行尾;整卡可点(标题按钮 ::after 拉伸)、可长按(press = useLongPress 的绑定),anchored = 动作单正指着它
-function BriefItem({ item, source, flash, onOpen, onSubscribeSource, favoriteIds, onToggleFavorite, guideProps, mobile = false, press = null, anchored = false, interestProps = {}, preferChinese: preferChineseProp = undefined }) {
+function BriefItem({ item, source, flash, onOpen, onOpenEvent = null, onSubscribeSource, favoriteIds, onToggleFavorite, guideProps, mobile = false, press = null, anchored = false, interestProps = {}, preferChinese: preferChineseProp = undefined }) {
   const { preferChinese: ctxPreferChinese } = useTitlePreference();
   const preferChinese = preferChineseProp ?? ctxPreferChinese;
   const view = viewOf(item, source, preferChinese, interestProps.guest);
@@ -269,6 +285,7 @@ function BriefItem({ item, source, flash, onOpen, onSubscribeSource, favoriteIds
         {!mobile && score}
         {view.why.cls === 'is-breaking' && <WhyMark why={view.why} />}
         <BriefPodcastGuide item={item} source={source} {...guideProps} />
+        <OriginEventChip origin={snapshot.origin_event} item={item} onOpenEvent={onOpenEvent} />
         <RelatedChip links={related} open={showRelated} onToggle={() => setShowRelated((value) => !value)} />
         {mobile ? score : <FavoriteButton articleId={item.article_id} favoriteIds={favoriteIds} onToggleFavorite={onToggleFavorite} />}
       </div>
@@ -281,7 +298,7 @@ function BriefItem({ item, source, flash, onOpen, onSubscribeSource, favoriteIds
 // 手机档头条(issue #230 批 3b,样页第 1 轮返修第 2 条):整块可点——标题按钮的 ::after 铺满头条块,按下整块压暗一档、缩到 0.99;
 // 摘要下只有文字级「全文 ›」提示(没有实底「阅读全文」与收藏钮,收藏走长按);英文原标题保留(拍板 14 只撤板块条目的);
 // 评分栏在可点块之外。可长按(press),anchored = 动作单正指着它。
-function MobileHeadline({ item, kicker, source, flash, onOpen, onSubscribeSource, guideProps, press = null, anchored = false, interestProps = {}, preferChinese: preferChineseProp = undefined }) {
+function MobileHeadline({ item, kicker, source, flash, onOpen, onOpenEvent = null, onSubscribeSource, guideProps, press = null, anchored = false, interestProps = {}, preferChinese: preferChineseProp = undefined }) {
   const { preferChinese: ctxPreferChinese } = useTitlePreference();
   const preferChinese = preferChineseProp ?? ctxPreferChinese;
   const view = viewOf(item, source, preferChinese, interestProps.guest);
@@ -306,6 +323,7 @@ function MobileHeadline({ item, kicker, source, flash, onOpen, onSubscribeSource
             <span className="bp-time" title={formatDateTime(snapshot.publish_date)}>{formatRelativeTime(snapshot.publish_date, '')}</span>
           )}
           <BriefPodcastGuide item={item} source={source} {...guideProps} />
+          <OriginEventChip origin={snapshot.origin_event} item={item} onOpenEvent={onOpenEvent} />
           <RelatedChip links={related} open={showRelated} onToggle={() => setShowRelated((value) => !value)} />
         </p>
         {view.summary && <p className="bp-sum">{view.summary}</p>}
@@ -347,7 +365,7 @@ export function BriefPeek({ item, source = null, fontFallback = false, preferChi
   );
 }
 
-function Headline({ item, kicker, source, flash, restCount, onOpen, onSubscribeSource, favoriteIds, onToggleFavorite, guideProps, interestProps = {}, preferChinese: preferChineseProp = undefined }) {
+function Headline({ item, kicker, source, flash, restCount, onOpen, onOpenEvent = null, onSubscribeSource, favoriteIds, onToggleFavorite, guideProps, interestProps = {}, preferChinese: preferChineseProp = undefined }) {
   const { preferChinese: ctxPreferChinese } = useTitlePreference();
   const preferChinese = preferChineseProp ?? ctxPreferChinese;
   const view = viewOf(item, source, preferChinese, interestProps.guest);
@@ -373,6 +391,7 @@ function Headline({ item, kicker, source, flash, restCount, onOpen, onSubscribeS
               <span className="bp-time" title={formatDateTime(snapshot.publish_date)}>{formatRelativeTime(snapshot.publish_date, '')}</span>
             )}
             <BriefPodcastGuide item={item} source={source} {...guideProps} />
+            <OriginEventChip origin={snapshot.origin_event} item={item} onOpenEvent={onOpenEvent} />
             <RelatedChip links={related} open={showRelated} onToggle={() => setShowRelated((value) => !value)} />
           </p>
           {view.summary && <p className="bp-sum">{view.summary}</p>}
@@ -454,6 +473,7 @@ export default function PersonalBriefPage({
   // menuAnchorKey = 动作单正指着的条目(`brief:<条目 id>`),那张卡淡到 35%
   onItemMenu = null,
   menuAnchorKey = null,
+  onOpenEvent = null,
 }) {
   const interestProps = { guest };
   const guideProps = { guest, showToast };
@@ -1173,6 +1193,17 @@ export default function PersonalBriefPage({
     else window.open(url, '_blank', 'noopener,noreferrer');
   };
 
+  const openOriginEvent = (target, item) => {
+    if (!onOpenEvent || !target?.event_id) return;
+    onOpenEvent(target, {
+      kind: 'brief',
+      date: selDate,
+      revision: edition?.revision ?? null,
+      scrollTop: sheetRef.current?.scrollTop || 0,
+      itemId: item?.id ?? item?.position ?? null,
+    });
+  };
+
   const openItem = async (item) => {
     const snapshot = item.snapshot || {};
     if (isSocialRow(item) && snapshot.source_url) {
@@ -1398,6 +1429,7 @@ export default function PersonalBriefPage({
         source={sourceMap[headline.snapshot?.source_id]}
         flash={flashId != null && (headline.id ?? headline.position) === flashId}
         onOpen={openItem}
+        onOpenEvent={onOpenEvent ? openOriginEvent : null}
         onSubscribeSource={onSubscribeSource}
         press={pressOf(headline)}
         anchored={anchoredOf(headline)}
@@ -1416,6 +1448,7 @@ export default function PersonalBriefPage({
         flash={flashId != null && (headline.id ?? headline.position) === flashId}
         restCount={items.length - 1}
         onOpen={openItem}
+        onOpenEvent={onOpenEvent ? openOriginEvent : null}
         onSubscribeSource={onSubscribeSource}
         favoriteIds={favoriteIds}
         onToggleFavorite={onToggleFavorite}
@@ -1656,6 +1689,7 @@ export default function PersonalBriefPage({
                   source={sourceMap[item.snapshot?.source_id]}
                   flash={flashId != null && (item.id ?? item.position) === flashId}
                   onOpen={openItem}
+                  onOpenEvent={onOpenEvent ? openOriginEvent : null}
                   onSubscribeSource={onSubscribeSource}
                   favoriteIds={favoriteIds}
                   onToggleFavorite={onToggleFavorite}
