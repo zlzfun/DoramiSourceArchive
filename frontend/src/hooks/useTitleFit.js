@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { bondAfter, pickBreaks, stopAfter } from '../utils/titleFit';
+
+export const TitleFontModeContext = createContext('ready');
 
 // 标题挑折行点的显示层一半(issue #279 第五批补):量宽度、定行宽、行宽或字号变了重算。算法在 utils/titleFit。
 //
@@ -71,7 +73,11 @@ function measure(kw, box) {
  * @param units utils/titleFit 的 titleUnits(同一标题同一数组);.ts-kw 里每片一个 .ts-w,顺序一致
  * @returns 各行(第一行除外)的起始片下标;null = 不指定,由浏览器折
  */
-export function useTitleFit(ref, units) {
+export function useTitleFit(ref, units, fontModeOverride = undefined) {
+  const ctxFontMode = useContext(TitleFontModeContext);
+  const fontMode = fontModeOverride ?? ctxFontMode;
+  const fontModeRef = useRef(fontMode);
+  useLayoutEffect(() => { fontModeRef.current = fontMode; }, [fontMode]);
   const [fit, setFit] = useState(null);          // { units, heads }
   const seen = useRef({ units: null, font: '', limit: 0 });
   const marks = useMemo(() => ({
@@ -84,9 +90,10 @@ export function useTitleFit(ref, units) {
     const kw = ref.current;
     const box = kw && lineBoxOf(kw);
     if (!box) return;
-    const font = getComputedStyle(kw).fontSize;
+    const kwStyle = getComputedStyle(kw);
+    const font = `${kwStyle.fontWeight} ${kwStyle.fontSize} ${kwStyle.fontFamily}`;
     const limit = availableWidth(kw, box);
-    const em = parseFloat(font);
+    const em = parseFloat(kwStyle.fontSize);
     if (!(limit > 0) || !(em > 0)) return;       // 还没排版(藏着的面板):等它有了宽度再算
     const last = seen.current;
     // 行宽、字号、标题都没变:不动
@@ -105,8 +112,8 @@ export function useTitleFit(ref, units) {
     });
   }, [ref, units, marks]);
 
-  // 换标题:画出来之前就定好
-  useLayoutEffect(() => { refit(); }, [refit]);
+  // 只在标题文本(units → refit)或显式字体模式(ready ↔ fallback)变化时于绘制前测量,避免无关重渲染反复切换 .is-probe 触发同步布局(Codex R1 F7)
+  useLayoutEffect(() => { refit(); }, [refit, fontMode]);
 
   // 行宽、字号变了(窗口、栏宽、阅读字号),以及字体到位之后:重算
   useEffect(() => {
@@ -118,7 +125,10 @@ export function useTitleFit(ref, units) {
     observer?.observe(box);
     const anchor = blockAnchorOf(box);
     if (anchor !== box) observer?.observe(anchor);
-    const onFonts = () => { if (alive) refit(true); };
+    const onFonts = () => {
+      if (!alive || fontModeRef.current === 'fallback' || ref.current?.closest?.('.is-font-fallback')) return;
+      refit(true);
+    };
     const fonts = document.fonts;
     fonts?.addEventListener?.('loadingdone', onFonts);
     if (fonts?.status === 'loading') fonts.ready.then(onFonts).catch(() => {});   // 挂上来时字体还在路上:到位后按真字宽再算一遍
