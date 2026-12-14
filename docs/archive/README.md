@@ -5,6 +5,10 @@
 > `docs/frontend/conventions.md` / `docs/sources/curation_policy.md` 等活跃文档。
 > 按「故事」分组索引;文内常含 ☐/☑ 进度符,均为当时状态。
 
+## 个人早报海报头条字重统一与慢网字体分片防跳(2026-12,issue #367)
+
+- [issue-367-brief-font-stability.md](./issue-367-brief-font-stability.md) — 外网 `1 Mbps` 小带宽下个人早报字体逐片变化与 `DisplayTitle` / `useTitleFit` 收尾折行跳排的三重根因诊断(§1)、四视图真字形样页拍板(`.bp-title` `900 → 600` + `300ms` 短预算门控与超时锁定回退栈;§2)、双方向回滚与旧 HTML 零 404 兼容设计(§3)、实现清单(99 条互不重叠的 `dorami-serif-600.css`、85 段真实 `cmap` 西文衬线覆盖表、单调选择代次 `choiceEpoch` 与 `projectReadyBriefEdition` 在途补译保护;§4),以及 Codex(`gpt-6.2-astra`)五轮协商式交叉检视闭环记录(§5)。
+
 ## 双窗口事件归并与事件链回溯(2026-12,issue #366,拆出 #370)
 
 - [issue-366-event-story-window.md](./issue-366-event-story-window.md) — GPT-6.3 Astra 发布周期暴露的四项缺口取证(§1)、零迁移双窗口事件归并与故事线根指针设计(窗口 1 首见 48h + 发布双时钟弹性 72h 区分反应汇编与一手深度评测,窗口 2 六十天历史锚点窗单次调用三态裁决迟到复述吸收 vs 新标题后续建事;§2–§3.1)、事件读取侧 `story.origin_*` 与 `followups[].{publishers,members}` 契约扩展及管理员合并无环维护(§3.2)、公共日报近 60 天已报事件跨日确定性抑制与个人早报历史 `closed` 复述拦截 + `origin_event` 可见性复核(§3.3–§3.4)、用户沙箱目检收敛后的事件详情统一时间线与早报回溯设计(回撤日报前序锚点与阅读窗「事件脉络」并单独立 #370;§4)、Archive Sync `events` 流跨页补链与混版本部署顺序(§5),以及 Codex(`gpt-6-astra`)三轮交叉检视闭环记录(§6)。
