@@ -5,8 +5,14 @@ import {
   areBriefFontsReady,
   collectBriefFontRequests,
   collectStaticBriefFontRequests,
+  degradedHeadlineTitleOf,
   editionFontKeyOf,
+  emptyEditionTitleOf,
+  groupBriefEdition,
+  isCoveredByLatinSerif,
   LATIN_SERIF_FAMILY,
+  projectReadyBriefEdition,
+  resolveBriefStaticTitle,
   SERIF_FAMILY,
   settleBriefFonts,
   warmBriefFonts,
@@ -37,7 +43,43 @@ function createMockFontSet({ families = [SERIF_FAMILY, LATIN_SERIF_FAMILY], init
   };
 }
 
-test('collectBriefFontRequests:按桌面/移动与中文偏好精确提取衬线字符集,跨族溢出汉字自动回补 Dorami Serif', () => {
+function parseCssSlices(cssText) {
+  const slices = [];
+  for (const match of cssText.matchAll(/@font-face\{([^}]*)\}/g)) {
+    const body = match[1];
+    const url = /url\("([^"]+)"\)/.exec(body)?.[1] || '';
+    const rangeText = /unicode-range:([^;]+)/.exec(body)?.[1] || '';
+    const intervals = [];
+    for (const raw of rangeText.split(',')) {
+      const part = raw.trim().toUpperCase().replace(/^U\+/, '');
+      if (!part) continue;
+      if (part.includes('-')) {
+        const [s, e] = part.split('-', 2).map((h) => Number.parseInt(h, 16));
+        intervals.push([s, e]);
+      } else {
+        const cp = Number.parseInt(part, 16);
+        intervals.push([cp, cp]);
+      }
+    }
+    slices.push({ url, intervals });
+  }
+  return slices;
+}
+
+function matchingSliceUrls(slices, text) {
+  const hits = new Set();
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    for (const slice of slices) {
+      if (slice.intervals.some(([s, e]) => cp >= s && cp <= e)) {
+        hits.add(slice.url);
+      }
+    }
+  }
+  return [...hits].sort();
+}
+
+test('collectBriefFontRequests:按桌面/移动与中文偏好精确提取衬线字符集,跨族溢出字符与全角空格零漏片(F4)', () => {
   const edition = {
     id: 42,
     report_date: '2026-12-14',
@@ -49,8 +91,8 @@ test('collectBriefFontRequests:按桌面/移动与中文偏好精确提取衬线
         selection_lane: 'breaking',
         quality_score: 9.2,
         snapshot: {
-          title: 'Control Room: A central system（内部代号）',
-          title_zh: '控制室：集中追踪系统🚀',
+          title: 'Việt Nam AI Research Hub（内）',
+          title_zh: '控制室：本期\u3000早报\t🚀',
         },
       },
       {
@@ -65,118 +107,320 @@ test('collectBriefFontRequests:按桌面/移动与中文偏好精确提取衬线
     ],
   };
 
-  // 桌面 + 优先中文:两条都有译名,主标题走 Dorami Serif 600,英文原题走 Dorami Latin Serif 斜体 400(正体 600 西文衬线无需请求);
-  // 原题里的全角括号与汉字「（内部代号）」不在西文衬线 unicode-range 内,必须自动回补进 Dorami Serif
+  // F4:越南语 ệ(U+1EC7)不在 Dorami Latin Serif 的实际 cmap 中,正体与斜体都必须溢出回补到 Dorami Serif(098 分片);
+  // 全角空格 U+3000(093 分片)与 ASCII 空格 U+0020 保留,制表符 \t 等控制字符剔除
+  assert.equal(isCoveredByLatinSerif('ệ'.codePointAt(0)), false);
+  assert.equal(isCoveredByLatinSerif(' '.codePointAt(0)), true);
+  assert.equal(isCoveredByLatinSerif('\u00A0'.codePointAt(0)), true);
+  assert.equal(isCoveredByLatinSerif('\u3000'.codePointAt(0)), false);
+
   const desktopZh = collectBriefFontRequests(edition, { preferChinese: true, mobile: false });
   assert.equal(desktopZh.length, 2);
   const serifReq = desktopZh.find((r) => r.family === SERIF_FAMILY);
   const italicReq = desktopZh.find((r) => r.descriptor.startsWith('italic 400'));
   assert.ok(serifReq && italicReq);
   assert.ok(serifReq.text.includes('早') && serifReq.text.includes('控') && serifReq.text.includes('9') && serifReq.text.includes('2'));
-  assert.ok(serifReq.text.includes('内') && serifReq.text.includes('（'), '原题溢出的汉字与全角标点回补进思源宋体');
+  assert.ok(serifReq.text.includes('\u3000') && !serifReq.text.includes('\t'), '保留参与排版的全角空格 U+3000(093 分片),过滤控制字符');
+  assert.ok(serifReq.text.includes('ệ') && serifReq.text.includes('内') && serifReq.text.includes('（'), '斜体原题中缺失的 ệ 与汉字全角标点回补进思源宋体');
   assert.ok(serifReq.text.includes('模') && !serifReq.text.includes('重'), '头条被抽出后空板块名不重复请求');
-  assert.ok(italicReq.text.includes('C') && italicReq.text.includes('M') && !italicReq.text.includes('内'));
+  assert.ok(italicReq.text.includes('V') && italicReq.text.includes(' ') && italicReq.text.includes('M') && !italicReq.text.includes('ệ') && !italicReq.text.includes('内'));
 
-  // 移动档:只保留头条原题,板块卡片不渲染 .bp-item-orig(故第二条原题里的 'M' 不进入斜体请求)
+  // 移动档:只保留头条原题,板块卡片不渲染 .bp-item-orig
   const mobileZh = collectBriefFontRequests(edition, { preferChinese: true, mobile: true });
   const mobileItalic = mobileZh.find((r) => r.descriptor.startsWith('italic 400'));
   assert.ok(mobileItalic);
-  assert.ok(mobileItalic.text.includes('C') && !mobileItalic.text.includes('M'));
+  assert.ok(mobileItalic.text.includes('V') && !mobileItalic.text.includes('M'));
 
-  // 关闭优先中文:英文原题升为主标题(lang="en" 走正体 600 西文衬线),不再有斜体副题
+  // 关闭优先中文:英文原题升为主标题(lang="en" 走正体 600 西文衬线),其中的 ệ 同样必须溢出回补进思源宋体
   const desktopOrig = collectBriefFontRequests(edition, { preferChinese: false, mobile: false });
-  assert.ok(desktopOrig.some((r) => r.family === LATIN_SERIF_FAMILY && r.descriptor.startsWith('600 ')));
+  const origRoman = desktopOrig.find((r) => r.family === LATIN_SERIF_FAMILY && r.descriptor.startsWith('600 '));
+  const origSerif = desktopOrig.find((r) => r.family === SERIF_FAMILY);
+  assert.ok(origRoman && origSerif);
+  assert.ok(origRoman.text.includes('V') && origRoman.text.includes(' ') && !origRoman.text.includes('ệ'));
+  assert.ok(origSerif.text.includes('ệ'));
   assert.ok(!desktopOrig.some((r) => r.descriptor.startsWith('italic 400')));
+});
 
-  assert.notEqual(
-    editionFontKeyOf(edition, { preferChinese: true, mobile: false }),
-    editionFontKeyOf(edition, { preferChinese: false, mobile: false }),
+test('F1:同版删项保持相同锁键不翻转;同版锁思源宋体期间补入未就绪 title_zh 时暂扣译题直至分片就绪', async () => {
+  const baseEdition = {
+    id: 108,
+    report_date: '2026-12-14',
+    revision: 1,
+    status: 'ready',
+    items: [
+      {
+        id: 1,
+        article_id: 501,
+        position: 1,
+        section: '重大事件',
+        selection_lane: 'breaking',
+        quality_score: 9.1,
+        snapshot: { title: 'Frontier model launch', title_zh: null },
+      },
+      {
+        id: 2,
+        article_id: 502,
+        position: 2,
+        section: '模型发布',
+        selection_lane: 'quality',
+        quality_score: 8.4,
+        snapshot: { title: 'Inference kernel release', title_zh: null },
+      },
+    ],
+  };
+
+  // 同版因来源可见性变化少了一条:editionFontKeyOf 不变,已锁回退的页面不会解除回退锁
+  const trimmedEdition = { ...baseEdition, items: [baseEdition.items[0]] };
+  assert.equal(
+    editionFontKeyOf(baseEdition, { preferChinese: true, mobile: false }),
+    editionFontKeyOf(trimmedEdition, { preferChinese: true, mobile: false }),
+  );
+
+  // 同版已锁思源宋体(fallback=false),轮询同时补入两条 title_zh:
+  // 第一条「前沿模型」分片已在内存就绪,第二条含生僻未载字符「推理内核」尚未就绪(或斜体原题首次出现尚未就绪)
+  const loadedGlyphs = new Set([...'早报本期编排重大事件模型发布9.18.4Frontier model launchInference kernel release前沿模型']);
+  let italicReady = true;
+  const fontSet = createMockFontSet({
+    initialReady: (descriptor, text) => {
+      if (descriptor.startsWith('italic 400')) return italicReady;
+      if (descriptor.includes(`"${SERIF_FAMILY}"`)) return [...text].every((ch) => loadedGlyphs.has(ch));
+      return true;
+    },
+    loadImpl: (_descriptor, text) => {
+      for (const ch of text) loadedGlyphs.add(ch);
+      italicReady = true;
+      return Promise.resolve([]);
+    },
+  });
+
+  const backfilledEdition = {
+    ...baseEdition,
+    items: [
+      { ...baseEdition.items[0], snapshot: { ...baseEdition.items[0].snapshot, title_zh: '前沿模型' } },
+      { ...baseEdition.items[1], snapshot: { ...baseEdition.items[1].snapshot, title_zh: '推理内核' } },
+    ],
+  };
+  assert.equal(
+    editionFontKeyOf(baseEdition, { preferChinese: true, mobile: false }),
+    editionFontKeyOf(backfilledEdition, { preferChinese: true, mobile: false }),
+  );
+
+  const held = projectReadyBriefEdition(baseEdition, backfilledEdition, {
+    preferChinese: true,
+    mobile: false,
+    fontSet,
+  });
+  assert.equal(held.items[0].snapshot.title_zh, '前沿模型', '分片已就绪的译题立即放行');
+  assert.equal(held.items[1].snapshot.title_zh, null, '分片未就绪的译题暂扣为原题,绝不裸触发 swap 换字');
+
+  // 即使汉字已就绪但首次从英文主标题退为斜体副题时斜体字重尚未进内存,同样先暂扣
+  italicReady = false;
+  const heldForItalic = projectReadyBriefEdition(baseEdition, backfilledEdition, {
+    preferChinese: true,
+    mobile: false,
+    fontSet,
+  });
+  assert.equal(heldForItalic.items[0].snapshot.title_zh, null);
+
+  // 后台 warmBriefFonts 拉齐新分片后,projectReadyBriefEdition 原样放行完整译题版面
+  const fullReqs = collectBriefFontRequests(backfilledEdition, { preferChinese: true, mobile: false });
+  assert.equal(await warmBriefFonts(fullReqs, fontSet), true);
+  const released = projectReadyBriefEdition(baseEdition, backfilledEdition, {
+    preferChinese: true,
+    mobile: false,
+    fontSet,
+  });
+  assert.equal(released, backfilledEdition);
+  assert.equal(released.items[1].snapshot.title_zh, '推理内核');
+});
+
+test('F5:错误态与空版/降级版与 JSX 共享精确单句文案,错误态不漏片、空版不多拉未显示分片', () => {
+  const font600Slices = parseCssSlices(read('../public/fonts/dorami-serif-v1/dorami-serif-600.css'));
+
+  // 1. 首次加载失败(edition 为 null 且 error 非空):优先级高于 !hasEdition,检查真实错误句而非「这一天没有早报」
+  const errTitle = resolveBriefStaticTitle({
+    loading: false,
+    error: '加载今日早报失败，请重试',
+    isToday: true,
+    hasEdition: false,
+  });
+  assert.equal(errTitle, '加载今日早报失败，请重试');
+  const errReqs = collectStaticBriefFontRequests(errTitle, { mobile: false, showCredits: false });
+  const errUrls = matchingSliceUrls(font600Slices, errReqs[0].text);
+  for (const needed of ['./dorami-serif-600-089.woff2', './dorami-serif-600-092.woff2', './dorami-serif-600-093.woff2']) {
+    assert.ok(errUrls.includes(needed), `默认错误文案须覆盖分片 ${needed}`);
+  }
+
+  // 2. 登录用户今日零条目降级版:页面走 emptyEditionTitleOf 分支(不渲染降级头条与游客空态),不拉多余分片
+  const emptyToday = {
+    id: 7,
+    report_date: '2026-12-14',
+    revision: 1,
+    status: 'degraded',
+    degraded_reason: 'no_qualified_items',
+    expected_source_ids: ['src_a'],
+    items: [],
+  };
+  const emptyTitle = emptyEditionTitleOf({ interestOnly: false, isToday: true, guest: false });
+  assert.equal(emptyTitle, '你的订阅源今天还没有可展示的更新');
+  const emptyReqs = collectBriefFontRequests(emptyToday, { preferChinese: true, mobile: false, isToday: true, guest: false });
+  assert.equal(emptyReqs.length, 1);
+  const exactExpectedUrls = matchingSliceUrls(font600Slices, `早报本期编排${emptyTitle}`);
+  const actualEmptyUrls = matchingSliceUrls(font600Slices, emptyReqs[0].text);
+  assert.deepEqual(actualEmptyUrls, exactExpectedUrls, '登录用户今日空版不得多拉游客/往期/降级说明的未显示分片');
+
+  // 3. 非空降级版只请求当屏那一句降级头条
+  assert.equal(
+    degradedHeadlineTitleOf({ interestOnly: false, ratioUnfillable: false, isToday: true }),
+    '今天没有达到入选标准的内容',
   );
 });
 
-test('areBriefFontsReady:拦截 W3C 未注册字体族 check()===true 陷阱', () => {
-  const reqs = collectStaticBriefFontRequests('早报编排中…');
-  // 模拟字体样式表 404 或尚未注册进 document.fonts:即使底层 check() 返 true 也必须判为未就绪
-  const missingSheetSet = createMockFontSet({ families: [], initialReady: true });
-  assert.equal(areBriefFontsReady(reqs, missingSheetSet), false);
+test('F6 & F8:英文头条 + 数字评分只命中 100 分片不拉 096;历史未排序重大事件与页面选出同一条头条', () => {
+  const font600Slices = parseCssSlices(read('../public/fonts/dorami-serif-v1/dorami-serif-600.css'));
 
-  const unloadedSet = createMockFontSet({ initialReady: false });
-  assert.equal(areBriefFontsReady(reqs, unloadedSet), false);
+  // F6:英文头条(preferChinese=false) + 8.2 分(手机档无桌面「早报」眉标,且拆开单看评分字符)
+  const englishEdition = {
+    id: 55,
+    report_date: '2026-12-14',
+    revision: 1,
+    status: 'ready',
+    items: [
+      {
+        section: 'Tech',
+        selection_lane: 'breaking',
+        quality_score: 8.2,
+        snapshot: { title: 'OpenAI unveils new reasoning stack' },
+      },
+    ],
+  };
+  const reqs = collectBriefFontRequests(englishEdition, { preferChinese: false, mobile: false });
+  const serifReq = reqs.find((r) => r.family === SERIF_FAMILY);
+  assert.ok(serifReq);
+  const hitUrls = matchingSliceUrls(font600Slices, serifReq.text);
+  assert.ok(hitUrls.includes('./dorami-serif-600-100.woff2'));
+  assert.ok(!hitUrls.includes('./dorami-serif-600-096.woff2'), '8.2 分不得误拉 117KiB 的 096 分片');
 
-  unloadedSet.setReady(true);
-  assert.equal(areBriefFontsReady(reqs, unloadedSet), true);
+  // F8:历史快照中同一板块两条重大事件依次为 7.5 分与 9.0 分,页面排序后以 9.0 分为头条;移动档只为真正上屏的 9.0 分头条预热斜体原题
+  const unsortedHistory = {
+    id: 12,
+    report_date: '2026-10-01',
+    revision: 1,
+    status: 'ready',
+    items: [
+      {
+        id: 1,
+        section: '重大事件',
+        selection_lane: 'breaking',
+        quality_score: 7.5,
+        snapshot: { title: 'Lower score breaking item', title_zh: '低分重大事件' },
+      },
+      {
+        id: 2,
+        section: '重大事件',
+        selection_lane: 'breaking',
+        quality_score: 9.0,
+        snapshot: { title: 'Việt Nam flagship breakthrough', title_zh: '高分重大事件' },
+      },
+    ],
+  };
+  const { headline } = groupBriefEdition(unsortedHistory);
+  assert.equal(headline?.id, 2);
+  const mobileReqs = collectBriefFontRequests(unsortedHistory, { preferChinese: true, mobile: true, isToday: false });
+  const mobileItalic = mobileReqs.find((r) => r.descriptor.startsWith('italic 400'));
+  const mobileSerif = mobileReqs.find((r) => r.family === SERIF_FAMILY);
+  assert.ok(mobileItalic && mobileSerif);
+  assert.ok(mobileItalic.text.includes('V') && !mobileItalic.text.includes('L'), '移动头条斜体必须对应排序后的 9.0 分头条');
+  assert.ok(mobileSerif.text.includes('ệ'), '排序后 9.0 分头条原题里的 ệ 溢出字符同步纳入思源宋体预热');
 });
 
-test('settleBriefFonts:内存就绪零定时器直出;预算内完成清定时器返 ready;超时返 fallback 且后台继续暖缓存', async () => {
-  const reqs = collectStaticBriefFontRequests('今日头条');
+test('areBriefFontsReady / warmBriefFonts / settleBriefFonts:未注册陷阱、部分缺族继续预热(F9)与可取消预算定时器', async () => {
+  const mixedEdition = {
+    id: 9,
+    report_date: '2026-12-14',
+    revision: 1,
+    status: 'ready',
+    items: [
+      {
+        section: '模型发布',
+        selection_lane: 'breaking',
+        quality_score: 8.8,
+        snapshot: { title: 'Claude 5 released', title_zh: '今日头条发布' },
+      },
+    ],
+  };
+  const mixedReqs = collectBriefFontRequests(mixedEdition, { preferChinese: true, mobile: false });
+  assert.equal(mixedReqs.length, 2);
 
-  // 1. 内存已就绪:不注册定时器、不发 load
+  // 1. 字体样式表全部缺失:拦截 W3C check()===true 陷阱,立即返 fallback
+  const missingSheetSet = createMockFontSet({ families: [], initialReady: true });
+  assert.equal(areBriefFontsReady(mixedReqs, missingSheetSet), false);
+
+  // 2. F9:仅西文 CSS 缺失、思源宋体已注册时,settleBriefFonts 立即返 fallback 不空挂 300ms,且思源宋体照常启动后台 load 预热
+  let timerStarted = false;
+  const partialSet = createMockFontSet({ families: [SERIF_FAMILY], initialReady: false });
+  const partialMode = await settleBriefFonts(mixedReqs, {
+    fontSet: partialSet,
+    budgetMs: 300,
+    setTimer: () => { timerStarted = true; return 1; },
+  });
+  assert.equal(partialMode, 'fallback');
+  assert.equal(timerStarted, false, '存在未注册必需字体族时不挂起 300ms 骨架屏');
+  assert.equal(partialSet.loadCalls.length, 1, '已注册的 Dorami Serif 仍须启动后台预热');
+  assert.match(partialSet.loadCalls[0].descriptor, /Dorami Serif/);
+  assert.equal(await warmBriefFonts(mixedReqs, partialSet), false, '整页就绪结果仍因缺西文族返 false');
+
+  // 3. 内存已就绪:零定时器、零 load
   let timersCreated = 0;
   const readySet = createMockFontSet({ initialReady: true });
-  const fast = await settleBriefFonts(reqs, {
+  assert.equal(await settleBriefFonts(mixedReqs, {
     fontSet: readySet,
     setTimer: () => { timersCreated += 1; return 1; },
-  });
-  assert.equal(fast, 'ready');
+  }), 'ready');
   assert.equal(timersCreated, 0);
   assert.equal(readySet.loadCalls.length, 0);
 
-  // 2. 磁盘缓存命中(预算内异步完成):返 ready 并清理预算定时器
+  // 4. 磁盘缓存命中(20ms 内完成):返 ready 并清理定时器(覆盖 F3 切换语言偏好 / 缓存往期预算)
   let clearedId = null;
-  let resolveDisk;
+  const diskResolvers = [];
   const diskSet = createMockFontSet({
     initialReady: false,
     loadImpl: (_desc, _text, setReady) => new Promise((res) => {
-      resolveDisk = () => { setReady(true); res([]); };
+      diskResolvers.push(() => { setReady(true); res([]); });
     }),
   });
-  const pendingDisk = settleBriefFonts(reqs, {
+  const pendingDisk = settleBriefFonts(mixedReqs, {
     fontSet: diskSet,
     budgetMs: 300,
     setTimer: () => 77,
     clearTimer: (id) => { clearedId = id; },
   });
-  resolveDisk();
+  diskResolvers.forEach((fn) => fn());
   assert.equal(await pendingDisk, 'ready');
   assert.equal(clearedId, 77);
 
-  // 3. 慢网冷缓存超时:到点立即返 fallback 不阻塞阅读,后台 load 完成后字体集转为 ready(供下次进入直出)
-  let fireTimeout;
-  let finishNetwork;
-  const slowSet = createMockFontSet({
+  // 5. AbortSignal 取消(F2 往期切换 / StrictMode 卸载重挂):立即清定时器并收敛
+  let abortedTimer = null;
+  const neverResolvers = [];
+  const controller = new AbortController();
+  const neverSet = createMockFontSet({
     initialReady: false,
-    loadImpl: (_desc, _text, setReady) => new Promise((res) => {
-      finishNetwork = () => { setReady(true); res([]); };
-    }),
+    loadImpl: () => new Promise((res) => { neverResolvers.push(res); }),
   });
-  const pendingSlow = settleBriefFonts(reqs, {
-    fontSet: slowSet,
+  const pendingAbort = settleBriefFonts(mixedReqs, {
+    fontSet: neverSet,
     budgetMs: 300,
-    setTimer: (fn) => { fireTimeout = fn; return 88; },
-    clearTimer: () => {},
+    signal: controller.signal,
+    setTimer: () => 88,
+    clearTimer: (id) => { abortedTimer = id; },
   });
-  fireTimeout();
-  assert.equal(await pendingSlow, 'fallback');
-  assert.equal(areBriefFontsReady(reqs, slowSet), false, '超时当下仍未下完');
-  finishNetwork();
-  await Promise.resolve();
-  assert.equal(areBriefFontsReady(reqs, slowSet), true, '后台静默下载完成后缓存已暖好');
-
-  // 4. 字体样式表缺失时 warmBriefFonts 立即返 false,不挂死整个 300ms 预算
-  let missingCleared = false;
-  const missingSet = createMockFontSet({ families: [], initialReady: false });
-  const missingMode = await settleBriefFonts(reqs, {
-    fontSet: missingSet,
-    budgetMs: 300,
-    setTimer: () => 99,
-    clearTimer: (id) => { if (id === 99) missingCleared = true; },
-  });
-  assert.equal(missingMode, 'fallback');
-  assert.equal(missingCleared, true);
-  assert.equal(await warmBriefFonts(reqs, missingSet), false);
+  controller.abort();
+  assert.equal(await pendingAbort, 'fallback');
+  assert.equal(abortedTimer, 88);
+  neverResolvers.forEach((res) => res([]));
 });
 
-test('样式与组件接线护栏:is-font-fallback 切断自托管字体引用且跳过 useTitleFit 字体重测', () => {
+test('样式与组件接线护栏(F2 / F3 / F7):is-font-fallback、显式字体模式依赖与统一门控链路在位', () => {
   const css = read('../src/index.css');
   const match = /:is\(\.bp-sheet,\s*\.bp-peek\)\.is-font-fallback\s*\{([^}]+)\}/.exec(css);
   assert.ok(match, 'index.css 须为 .bp-sheet 与 .bp-peek 定义 .is-font-fallback 回退栈');
@@ -185,11 +429,24 @@ test('样式与组件接线护栏:is-font-fallback 切断自托管字体引用�
   assert.match(match[1], /--font-score:/);
   assert.match(match[1], /--font-serif-latin:/);
 
+  // F7:useTitleFit 必须带显式依赖数组 [refit, fontMode],不得退回无依赖 useLayoutEffect 导致每次无关重渲染强制同步布局
   const hook = read('../src/hooks/useTitleFit.js');
-  assert.match(hook, /closest\?\.\('\.is-font-fallback'\)/, 'useTitleFit 在回退锁定容器内跳过 loadingdone 重测');
-  assert.match(hook, /kwStyle\.fontFamily/, 'useTitleFit 把 fontFamily 纳入缓存键,离开回退态切回思源宋体时同标题也会按新字宽重排');
+  assert.match(hook, /export const TitleFontModeContext = createContext\('ready'\)/);
+  assert.match(hook, /useLayoutEffect\(\(\) => \{ refit\(\); \}, \[refit, fontMode\]\);/);
+  assert.doesNotMatch(hook, /useLayoutEffect\(\(\) => \{ refit\(\); \}\);/);
+  assert.match(hook, /fontModeRef\.current === 'fallback'/);
+  assert.match(hook, /closest\?\.\('\.is-font-fallback'\)/);
+  assert.match(hook, /kwStyle\.fontFamily/);
 
+  // F2 / F3 / F7:PersonalBriefPage 后台请求只调 warmBriefFonts、统一经 fontSettling effect 走 settleBriefFonts、透传 shownPreferChinese 与 TitleFontModeContext
   const page = read('../src/components/PersonalBriefPage.jsx');
-  assert.match(page, /is-font-fallback/);
-  assert.match(page, /<BriefPeek[^>]*fontFallback=\{fontFallback\}/);
+  assert.doesNotMatch(page, /stageEditionFonts/, '旧暂存表 staged 已退役,杜绝后台预热或取消请求残留 fallback');
+  assert.match(page, /if \(!selShowsToday \|\| willHold \|\| sameAsCurrent\) \{\s*\n\s*[^\n]*\n\s*warmBriefFonts\(reqs\);/);
+  assert.match(page, /if \(!order\.adopt\(seq\)\) return data;[\s\S]*if \(timedOutLockKey && stillShowsToday\) setPreSettledKey\(timedOutLockKey\);/);
+  assert.match(page, /projectReadyBriefEdition\(gate\.edition, rawEdition/);
+  assert.match(page, /<TitleFontModeContext\.Provider value=\{fontFallback \? 'fallback' : 'ready'\}>/);
+  assert.match(page, /<BriefPeek[^>]*fontFallback=\{fontFallback\}[^>]*preferChinese=\{shownPreferChinese\}/);
+  assert.match(page, /<Headline[\s\S]*?preferChinese=\{shownPreferChinese\}/);
+  assert.match(page, /<MobileHeadline[\s\S]*?preferChinese=\{shownPreferChinese\}/);
+  assert.match(page, /<BriefItem[\s\S]*?preferChinese=\{shownPreferChinese\}/);
 });

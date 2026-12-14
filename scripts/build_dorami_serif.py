@@ -79,10 +79,68 @@ def parse_range(text: str) -> set[int]:
     return codepoints
 
 
+def format_range(codepoints: set[int]) -> str:
+    ordered = sorted(codepoints)
+    if not ordered:
+        return ""
+    parts: list[str] = []
+    start = end = ordered[0]
+    for cp in ordered[1:]:
+        if cp == end + 1:
+            end = cp
+        else:
+            parts.append(f"U+{start:X}" if start == end else f"U+{start:X}-{end:X}")
+            start = end = cp
+    parts.append(f"U+{start:X}" if start == end else f"U+{start:X}-{end:X}")
+    return ",".join(parts)
+
+
+def build_disjoint_600_faces(ranges: list[str], slice_effective_cmaps: list[set[int]]) -> list[str]:
+    """按 CSS 逆序声明优先级与各分片有效 cmap 生成两两互不重叠的 600 @font-face 规则(issue #367 Codex R1 F6)。
+
+    原始 Google Fonts 分片表存在 371 个跨片重叠码位(如 '8.2 ' 同时声明在 096[117KB] 与 100[46KB],075/076 被后片完全遮蔽):
+    常规排版按逆序命中 100,而 FontFaceSet.check/load 会匹配所有声明区间相交的分片并额外拉取 096。
+    逆序扣减已由后片承接的码位后,每个字符命中的分片与原表排版完全一致,且 FontFaceSet.load 零多余下载。
+    """
+    claimed: set[int] = set()
+    disjoint: list[set[int]] = [set() for _ in ranges]
+    for index in range(len(ranges) - 1, -1, -1):
+        effective = slice_effective_cmaps[index] - claimed
+        disjoint[index] = effective
+        claimed |= slice_effective_cmaps[index]
+
+    rules: list[str] = []
+    for index, effective in enumerate(disjoint):
+        if not effective:
+            continue
+        name = f"{SLUG}-600-{index:03d}.woff2"
+        rules.append(
+            f'@font-face{{font-family:"{FAMILY}";font-style:normal;font-weight:600;font-display:swap;'
+            f'src:url("./{name}") format("woff2");unicode-range:{format_range(effective)};}}'
+        )
+    return rules
+
+
+def write_css_600(ranges: list[str], faces_600_disjoint: list[str]) -> None:
+    header_600 = [
+        "/* 自动生成,勿手改:scripts/build_dorami_serif.py(issue #184 / #367)。",
+        f"   {FAMILY} = 思源宋体 Noto Serif SC 2.003(SIL OFL 1.1,许可见同目录 OFL.txt),",
+        f"   来源 google/fonts@{SOURCE_COMMIT[:12]},sha256 {SOURCE_SHA256[:16]}…;",
+        f"   静态字重 600,自 {len(ranges)} 组字频分片按逆序声明优先级与有效 cmap 消重为 {len(faces_600_disjoint)} 条互不重叠规则(issue #367)。",
+        "   同源发出、不请求外部字体域名;浏览器与 FontFaceSet.load 只下载页面实际用到的分片。 */",
+    ]
+    CSS_600_FILE.write_text("\n".join(header_600 + faces_600_disjoint) + "\n", encoding="utf-8")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--source", type=Path, help="本地的思源宋体可变字体;缺省时下载固定提交并校验 sha256")
-    parser.add_argument("--weights", default=",".join(str(w) for w in DEFAULT_WEIGHTS), help="逗号分隔的静态字重")
+    parser.add_argument("--weights", default=",".join(str(w) for w in DEFAULT_WEIGHTS), help="逗号分隔的静态字重(须至少包含 600,900)")
+    parser.add_argument(
+        "--css-600-only",
+        action="store_true",
+        help="仅根据现有 600 .woff2 分片与字频表重生成互不重叠的 dorami-serif-600.css(不改动二进制分片与兼容样式表)",
+    )
     args = parser.parse_args()
 
     try:
@@ -91,6 +149,34 @@ def main() -> int:
         from fontTools.varLib import instancer
     except ImportError:
         print("需要 fontTools 与 brotli:uv run --with fonttools --with brotli python scripts/build_dorami_serif.py", file=sys.stderr)
+        return 2
+
+    ranges = json.loads(RANGES_FILE.read_text(encoding="utf-8"))["ranges"]
+    if args.css_600_only:
+        slice_effective_cmaps: list[set[int]] = []
+        for index, text in enumerate(ranges):
+            woff_path = OUT_DIR / f"{SLUG}-600-{index:03d}.woff2"
+            if not woff_path.exists():
+                print(f"缺少现有分片:{woff_path.relative_to(ROOT)}", file=sys.stderr)
+                return 1
+            slice_effective_cmaps.append(parse_range(text) & set(TTFont(woff_path).getBestCmap()))
+        faces_600 = build_disjoint_600_faces(ranges, slice_effective_cmaps)
+        write_css_600(ranges, faces_600)
+        print(f"写出 {CSS_600_FILE.relative_to(ROOT)}({len(faces_600)} 条互不重叠规则)")
+        return 0
+
+    try:
+        weights = [int(w) for w in args.weights.split(",") if w.strip()]
+    except ValueError:
+        print(f"非法 --weights 参数:{args.weights!r}", file=sys.stderr)
+        return 2
+    required_weights = set(DEFAULT_WEIGHTS)
+    if not required_weights.issubset(weights):
+        missing = ", ".join(str(w) for w in sorted(required_weights - set(weights)))
+        print(
+            f"正式产物目录 {OUT_DIR.relative_to(ROOT)} 必须同时包含 600(线上入口)与 900(旧页/回滚兼容),缺少:{missing}",
+            file=sys.stderr,
+        )
         return 2
 
     source = args.source
@@ -104,9 +190,6 @@ def main() -> int:
         print(f"源字体 sha256 不符:{actual}(期望 {SOURCE_SHA256})", file=sys.stderr)
         return 1
 
-    weights = [int(w) for w in args.weights.split(",") if w.strip()]
-    ranges = json.loads(RANGES_FILE.read_text(encoding="utf-8"))["ranges"]
-
     if OUT_DIR.exists():
         shutil.rmtree(OUT_DIR)
     OUT_DIR.mkdir(parents=True)
@@ -115,6 +198,7 @@ def main() -> int:
 
     faces: list[str] = []
     faces_by_weight: dict[int, list[str]] = {weight: [] for weight in weights}
+    slice_effective_600: list[set[int]] = [set() for _ in ranges]
     totals: dict[int, tuple[int, int]] = {weight: (0, 0) for weight in weights}
     static_fonts: dict[int, tuple[Path, set[int]]] = {}
     for weight in weights:
@@ -131,9 +215,12 @@ def main() -> int:
     for index, text in enumerate(ranges):
         for weight in weights:
             static_path, cmap = static_fonts[weight]
-            unicodes = sorted(parse_range(text) & cmap)
+            unicodes_set = parse_range(text) & cmap
+            unicodes = sorted(unicodes_set)
             if not unicodes:
                 continue
+            if weight == 600:
+                slice_effective_600[index] = unicodes_set
             options = subset.Options()
             options.flavor = "woff2"
             options.layout_features = ["*"]
@@ -166,15 +253,7 @@ def main() -> int:
     CSS_FILE.write_text("\n".join(header + faces) + "\n", encoding="utf-8")
     legacy_faces = [rule for weight in weights for rule in faces_by_weight[weight]]
     LEGACY_CSS_FILE.write_text("\n".join(header + legacy_faces) + "\n", encoding="utf-8")
-    if 600 in faces_by_weight:
-        header_600 = [
-            "/* 自动生成,勿手改:scripts/build_dorami_serif.py(issue #184 / #367)。",
-            f"   {FAMILY} = 思源宋体 Noto Serif SC 2.003(SIL OFL 1.1,许可见同目录 OFL.txt),",
-            f"   来源 google/fonts@{SOURCE_COMMIT[:12]},sha256 {SOURCE_SHA256[:16]}…;",
-            f"   静态字重 600,按字频切 {len(ranges)} 组 unicode-range,覆盖全部字符(issue #367 全站标题统一 600,不再引 900)。",
-            "   同源发出、不请求外部字体域名;浏览器只下载页面实际用到的分片。 */",
-        ]
-        CSS_600_FILE.write_text("\n".join(header_600 + faces_by_weight[600]) + "\n", encoding="utf-8")
+    write_css_600(ranges, build_disjoint_600_faces(ranges, slice_effective_600))
     for weight, (count, size) in totals.items():
         print(f"{weight}: {count} 片,{size / 1024 / 1024:.2f} MB")
     print(f"写出 {CSS_600_FILE.relative_to(ROOT)}、{CSS_FILE.relative_to(ROOT)} 与 {LEGACY_CSS_FILE.relative_to(ROOT)}")

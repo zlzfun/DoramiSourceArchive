@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { bondAfter, pickBreaks, stopAfter } from '../utils/titleFit';
+
+export const TitleFontModeContext = createContext('ready');
 
 // 标题挑折行点的显示层一半(issue #279 第五批补):量宽度、定行宽、行宽或字号变了重算。算法在 utils/titleFit。
 //
@@ -71,7 +73,11 @@ function measure(kw, box) {
  * @param units utils/titleFit 的 titleUnits(同一标题同一数组);.ts-kw 里每片一个 .ts-w,顺序一致
  * @returns 各行(第一行除外)的起始片下标;null = 不指定,由浏览器折
  */
-export function useTitleFit(ref, units) {
+export function useTitleFit(ref, units, fontModeOverride = undefined) {
+  const ctxFontMode = useContext(TitleFontModeContext);
+  const fontMode = fontModeOverride ?? ctxFontMode;
+  const fontModeRef = useRef(fontMode);
+  useLayoutEffect(() => { fontModeRef.current = fontMode; }, [fontMode]);
   const [fit, setFit] = useState(null);          // { units, heads }
   const seen = useRef({ units: null, font: '', limit: 0 });
   const marks = useMemo(() => ({
@@ -106,8 +112,8 @@ export function useTitleFit(ref, units) {
     });
   }, [ref, units, marks]);
 
-  // 换标题或祖先切换字体栈(.is-font-fallback 解锁换回思源宋体):画出来之前按当前字体族与字号定好;没变时 refit 早退不克隆 DOM
-  useLayoutEffect(() => { refit(); });
+  // 只在标题文本(units → refit)或显式字体模式(ready ↔ fallback)变化时于绘制前测量,避免无关重渲染反复切换 .is-probe 触发同步布局(Codex R1 F7)
+  useLayoutEffect(() => { refit(); }, [refit, fontMode]);
 
   // 行宽、字号变了(窗口、栏宽、阅读字号),以及字体到位之后:重算
   useEffect(() => {
@@ -120,7 +126,7 @@ export function useTitleFit(ref, units) {
     const anchor = blockAnchorOf(box);
     if (anchor !== box) observer?.observe(anchor);
     const onFonts = () => {
-      if (!alive || ref.current?.closest?.('.is-font-fallback')) return;
+      if (!alive || fontModeRef.current === 'fallback' || ref.current?.closest?.('.is-font-fallback')) return;
       refit(true);
     };
     const fonts = document.fonts;

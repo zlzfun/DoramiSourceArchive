@@ -97,8 +97,8 @@
 
 - **Dorami Serif = 自托管思源宋体**(Noto Serif SC 2.003,OFL),线上只引用 **600** 一个静态字重(issue #367 起早报海报头条由 900 收敛至 600,全站标题共享同一套 600 分片):
   `scripts/build_dorami_serif.py` 从固定提交的可变字体实例化并按 101 组字频 unicode-range 切 WOFF2,产物在
-  `frontend/public/fonts/dorami-serif-v1/`,随构建**同源发出**(`index.html` 引仅含 600 声明的 `dorami-serif-600.css`;同目录原位保留含 900 的 `dorami-serif-v2.css` / `dorami-serif.css` 及分片供已开旧页、回滚与设计样页兼容),nginx 两版 `/fonts/` `expires 1y`。
-  **慢网早报整页防跳(issue #367)**:外网 1 Mbps 管道冷缓存下 101 片各自 `swap` 会在数秒内逐片换字并触发 `useTitleFit` 二次折行重排(裸改 `font-display: optional` 又会导致跨日部分分片命中缓存时同一标题混排两种字体),故 `PersonalBriefPage` 经 `utils/briefFontGate` 按当期文本做整页门控——内存已就绪 `0ms` 直出,`300ms` 内(含磁盘缓存命中)一步成稿上屏;超时本屏挂 `.is-font-fallback` 锁定本地回退栈全程不换字不重排,后台静默把分片拉进 1 年缓存供下次首帧直出。
+  `frontend/public/fonts/dorami-serif-v1/`,随构建**同源发出**(`index.html` 引仅含 600 且按逆序声明优先级与有效 `cmap` 消重为 99 条互不重叠规则的 `dorami-serif-600.css`;同目录原位保留含 900 的 `dorami-serif-v2.css` / `dorami-serif.css` 及分片供已开旧页、回滚与设计样页兼容),nginx 两版 `/fonts/` `expires 1y`。
+  **慢网早报整页防跳(issue #367)**:外网 1 Mbps 管道冷缓存下多片各自 `swap` 会在数秒内逐片换字并触发 `useTitleFit` 二次折行重排(裸改 `font-display: optional` 又会导致跨日部分分片命中缓存时同一标题混排两种字体),故 `PersonalBriefPage` 经 `utils/briefFontGate` 按当期文本做统一整页门控——内存已就绪同步 `0ms` 直出,否则所有首次上屏的新键(含偏好切换、缓存往期、回到今天)统一走 `300ms` 预算等待(磁盘缓存命中一步成稿上屏);超时本屏挂 `.is-font-fallback` 锁定本地回退栈全程不换字不重排,后台静默把分片拉进 1 年缓存供下次首帧直出;同版已锁思源宋体期间后台补入未就绪 `title_zh` 时先暂扣新译题直至分片就绪。
   **不得引外部字体域名**(公司内网访问不到 Google Fonts 等)。换字体或字重:改脚本里的 `FONT_VERSION` 换目录名,别原地覆盖。
   回退顺序刻意避开中易宋体(SimSun 没有粗体,600 会被伪粗或落成细字)。
 - **Dorami Latin Serif = 自托管 Source Serif 4**(4.004,OFL;原字体声明保留字体名「Source」,实例化 / 子集化后的改动版按 OFL 第 3 条改名),
@@ -772,7 +772,7 @@ Markdown / KaTeX 只经 `components/ReaderMarkdown`(轻入口,按阅读意图拉
 
 **字号刻度**:手机壳只用 8 档——`--m-fs-xs` 12 元信息 · `--m-fs-sm` 13 次要 / 胶囊 / 眉头 · `--m-fs-md` 14 摘要 ·
 `--m-fs-base` 15 列表行 · `--m-fs-lg` 16 卡片标题 / 菜单 / 输入 · `--m-fs-read` 17 正文 · `--m-fs-xl` 20 页头 / 底页标题 / 小节 ·
-`--m-fs-display` 29 正文页宋体标题;分数身份线(§3)与早报头条的展示字号不在此列。字重 400 / 600(早报头条 900),
+`--m-fs-display` 29 正文页宋体标题;分数身份线(§3)与早报头条的展示字号不在此列。字重只用 400 / 600(早报头条自 issue #367 起一并收敛至 600),
 字体栈只用 `--font-sans` / `--font-serif`(英文 `--font-serif-latin`)。存量 22 档随各页批次收进刻度。
 
 **动效**:全部受 `<html data-motion>`(§7);层的进出场与拖拽回弹走 CSS,减少动效时全局兜底压到 1ms;弹簧是 §7 的具名例外;

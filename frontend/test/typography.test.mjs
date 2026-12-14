@@ -4,7 +4,7 @@
 // 豁免:登录与品牌演出(.auth-* / .app-arrive*)、@font-face 描述符、来源字母徽标(.logo-mark*)、▸ / 排序箭头这类图形字符。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const SHEETS = { 'index.css': read('../src/index.css'), 'mobile.css': read('../src/mobile.css') };
@@ -111,10 +111,24 @@ function weightViolations(sheets) {
   return bad;
 }
 
-test('字重只用 400 / 600(含早报海报头条,反向对照确认 900 被拦)', () => {
+function headlineWeightViolations(css) {
+  const weights = declarations(css).filter((decl) => (
+    decl.kind === 'weight'
+    && splitSelectors(decl.selector).includes('.bp-title')
+  ));
+  if (weights.length === 0) return ['.bp-title 缺少显式 font-weight: 600'];
+  return weights
+    .filter((decl) => decl.value !== 600)
+    .map((decl) => `${decl.line} ${decl.selector} → ${decl.value}`);
+}
+
+test('字重只用 400 / 600,且早报海报头条 .bp-title 显式锁死 600(反向对照确认 900 与 400 均被拦)', () => {
   assert.deepEqual(weightViolations(SHEETS), []);
-  // 反向对照:海报头条若回退到 900 会立即被本护栏捕获(issue #367)
+  assert.deepEqual(headlineWeightViolations(SHEETS['index.css']), []);
+  // 反向对照:海报头条回退到 900、退化到 400 或漏写显式字重都会被本护栏立即捕获(issue #367,Codex R1 F11)
   assert.deepEqual(weightViolations({ 'index.css': '.bp-title { font-weight: 900; }' }), ['index.css:1 .bp-title → 900']);
+  assert.deepEqual(headlineWeightViolations('.bp-title { font-weight: 400; }'), ['1 .bp-title → 400']);
+  assert.deepEqual(headlineWeightViolations('.bp-title { font-size: 73px; }'), ['.bp-title 缺少显式 font-weight: 600']);
 });
 
 test('字号不小于 12px', () => {
@@ -212,7 +226,22 @@ test('未分层的 button / input { font: inherit } 不回潮', () => {
   assert.doesNotMatch(SHEETS['index.css'], /^button,\s*\ninput,\s*\nselect,\s*\ntextarea\s*\{\s*\n\s*font:\s*inherit;/m);
 });
 
-test('字体随构建同源发出:不引外部字体域名,宋体样式表与 nginx 长缓存在位', () => {
+function parseUnicodeRange(text) {
+  const cps = [];
+  for (const raw of text.split(',')) {
+    const part = raw.trim().toUpperCase().replace(/^U\+/, '');
+    if (!part) continue;
+    if (part.includes('-')) {
+      const [s, e] = part.split('-', 2).map((h) => Number.parseInt(h, 16));
+      for (let cp = s; cp <= e; cp += 1) cps.push(cp);
+    } else {
+      cps.push(Number.parseInt(part, 16));
+    }
+  }
+  return cps;
+}
+
+test('字体随构建同源发出:不引外部字体域名,600 宋体样式表互不重叠且兼容样式表与 nginx 长缓存在位', () => {
   const html = read('../index.html');
   const css = SHEETS['index.css'];
   for (const text of [html, css]) {
@@ -223,12 +252,29 @@ test('字体随构建同源发出:不引外部字体域名,宋体样式表与 ng
   assert.match(font600Css, /font-family:\s*"Dorami Serif"/);
   assert.match(font600Css, /font-weight:\s*600/);
   assert.doesNotMatch(font600Css, /font-weight:\s*900/);
-  const urls600 = [...font600Css.matchAll(/url\(([^)]+)\)/g)].map((m) => m[1].replace(/["']/g, ''));
-  assert.equal(urls600.length, 101);
-  for (let i = 0; i < urls600.length; i += 1) {
-    assert.equal(urls600[i], `./dorami-serif-600-${String(i).padStart(3, '0')}.woff2`);
+  const faces600 = [...font600Css.matchAll(/@font-face\{([^}]*)\}/g)].map((m) => m[1]);
+  assert.equal(faces600.length, 99, '逆序消重后完全被遮蔽的 075/076 不再输出,共 99 条互不重叠规则(Codex R1 F6)');
+  const seenCodepoints = new Map();
+  for (const face of faces600) {
+    const relUrl = /url\("([^"]+)"\)/.exec(face)?.[1];
+    assert.ok(relUrl && /^\.\/dorami-serif-600-\d{3}\.woff2$/.test(relUrl), `非法分片路径: ${relUrl}`);
+    assert.equal(existsSync(new URL(`../public/fonts/dorami-serif-v1/${relUrl.slice(2)}`, import.meta.url)), true, `缺少分片文件: ${relUrl}`);
+    const rangeText = /unicode-range:([^;]+)/.exec(face)?.[1] || '';
+    const cps = parseUnicodeRange(rangeText);
+    assert.ok(cps.length > 0);
+    for (const cp of cps) {
+      assert.equal(seenCodepoints.has(cp), false, `码位 U+${cp.toString(16).toUpperCase()} 在 ${seenCodepoints.get(cp)} 与 ${relUrl} 重复声明`);
+      seenCodepoints.set(cp, relUrl);
+    }
   }
-  // 兼容旧标签页、回滚与设计样页的 dorami-serif-v2.css / dorami-serif.css 原位保留,且生成脚本同步写出三份样式表
+  // ASCII 分数与空格只命中 100(不拖下 117KB 的 096),越南语 ệ 只命中 098,全角空格 U+3000 命中 093
+  for (const ch of ['8', '.', '2', ' ']) {
+    assert.equal(seenCodepoints.get(ch.codePointAt(0)), './dorami-serif-600-100.woff2');
+  }
+  assert.equal(seenCodepoints.get('ệ'.codePointAt(0)), './dorami-serif-600-098.woff2');
+  assert.equal(seenCodepoints.get('\u3000'.codePointAt(0)), './dorami-serif-600-093.woff2');
+
+  // 兼容旧标签页、回滚与设计样页的 dorami-serif-v2.css / dorami-serif.css 原位保留,且生成脚本在清空目录前校验必需字重
   const fontV2Css = read('../public/fonts/dorami-serif-v1/dorami-serif-v2.css');
   assert.match(fontV2Css, /font-family:\s*"Dorami Serif"/);
   const urls = [...fontV2Css.matchAll(/url\(([^)]+)\)/g)].map((m) => m[1].replace(/["']/g, ''));
@@ -243,9 +289,12 @@ test('字体随构建同源发出:不引外部字体域名,宋体样式表与 ng
   assert.ok(legacyFontCss.includes('font-family:"Dorami Serif"'));
   const buildScript = read('../../scripts/build_dorami_serif.py');
   assert.match(buildScript, /CSS_600_FILE = OUT_DIR \/ f"\{SLUG\}-600\.css"/);
-  assert.match(buildScript, /CSS_600_FILE\.write_text\(/);
+  assert.match(buildScript, /write_css_600\(/);
   assert.match(buildScript, /LEGACY_CSS_FILE = OUT_DIR \/ f"\{SLUG\}\.css"/);
   assert.match(buildScript, /LEGACY_CSS_FILE\.write_text\(/);
+  const checkPos = buildScript.indexOf('required_weights.issubset(weights)');
+  const rmtreePos = buildScript.indexOf('shutil.rmtree(OUT_DIR)');
+  assert.ok(checkPos > 0 && rmtreePos > checkPos, '清空正式目录前须先校验 600 与 900 字重齐全(Codex R1 F10)');
   for (const conf of ['../../docker/nginx.conf', '../../deploy.sh']) {
     // deploy.sh 在 heredoc 里写 nginx 配置,$uri 转义成 \$uri
     assert.match(read(conf), /location \/fonts\/ \{\s*\n\s*expires 1y;\s*\n\s*try_files \\?\$uri =404;/);
