@@ -84,9 +84,10 @@ export function useTitleFit(ref, units) {
     const kw = ref.current;
     const box = kw && lineBoxOf(kw);
     if (!box) return;
-    const font = getComputedStyle(kw).fontSize;
+    const kwStyle = getComputedStyle(kw);
+    const font = `${kwStyle.fontWeight} ${kwStyle.fontSize} ${kwStyle.fontFamily}`;
     const limit = availableWidth(kw, box);
-    const em = parseFloat(font);
+    const em = parseFloat(kwStyle.fontSize);
     if (!(limit > 0) || !(em > 0)) return;       // 还没排版(藏着的面板):等它有了宽度再算
     const last = seen.current;
     // 行宽、字号、标题都没变:不动
@@ -105,8 +106,8 @@ export function useTitleFit(ref, units) {
     });
   }, [ref, units, marks]);
 
-  // 换标题:画出来之前就定好
-  useLayoutEffect(() => { refit(); }, [refit]);
+  // 换标题或祖先切换字体栈(.is-font-fallback 解锁换回思源宋体):画出来之前按当前字体族与字号定好;没变时 refit 早退不克隆 DOM
+  useLayoutEffect(() => { refit(); });
 
   // 行宽、字号变了(窗口、栏宽、阅读字号),以及字体到位之后:重算
   useEffect(() => {
@@ -118,7 +119,10 @@ export function useTitleFit(ref, units) {
     observer?.observe(box);
     const anchor = blockAnchorOf(box);
     if (anchor !== box) observer?.observe(anchor);
-    const onFonts = () => { if (alive) refit(true); };
+    const onFonts = () => {
+      if (!alive || ref.current?.closest?.('.is-font-fallback')) return;
+      refit(true);
+    };
     const fonts = document.fonts;
     fonts?.addEventListener?.('loadingdone', onFonts);
     if (fonts?.status === 'loading') fonts.ready.then(onFonts).catch(() => {});   // 挂上来时字体还在路上:到位后按真字宽再算一遍

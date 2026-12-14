@@ -43,6 +43,7 @@ FONT_VERSION = "v1"
 DEFAULT_WEIGHTS = (600, 900)
 RANGES_FILE = ROOT / "scripts" / "fonts" / "noto_serif_sc_ranges.json"
 OUT_DIR = ROOT / "frontend" / "public" / "fonts" / f"{SLUG}-{FONT_VERSION}"
+CSS_600_FILE = OUT_DIR / f"{SLUG}-600.css"
 CSS_FILE = OUT_DIR / f"{SLUG}-v2.css"
 LEGACY_CSS_FILE = OUT_DIR / f"{SLUG}.css"
 CACHE_DIR = Path(tempfile.gettempdir()) / "dorami-font-build"
@@ -165,9 +166,18 @@ def main() -> int:
     CSS_FILE.write_text("\n".join(header + faces) + "\n", encoding="utf-8")
     legacy_faces = [rule for weight in weights for rule in faces_by_weight[weight]]
     LEGACY_CSS_FILE.write_text("\n".join(header + legacy_faces) + "\n", encoding="utf-8")
+    if 600 in faces_by_weight:
+        header_600 = [
+            "/* 自动生成,勿手改:scripts/build_dorami_serif.py(issue #184 / #367)。",
+            f"   {FAMILY} = 思源宋体 Noto Serif SC 2.003(SIL OFL 1.1,许可见同目录 OFL.txt),",
+            f"   来源 google/fonts@{SOURCE_COMMIT[:12]},sha256 {SOURCE_SHA256[:16]}…;",
+            f"   静态字重 600,按字频切 {len(ranges)} 组 unicode-range,覆盖全部字符(issue #367 全站标题统一 600,不再引 900)。",
+            "   同源发出、不请求外部字体域名;浏览器只下载页面实际用到的分片。 */",
+        ]
+        CSS_600_FILE.write_text("\n".join(header_600 + faces_by_weight[600]) + "\n", encoding="utf-8")
     for weight, (count, size) in totals.items():
         print(f"{weight}: {count} 片,{size / 1024 / 1024:.2f} MB")
-    print(f"写出 {CSS_FILE.relative_to(ROOT)} 与 {LEGACY_CSS_FILE.relative_to(ROOT)}")
+    print(f"写出 {CSS_600_FILE.relative_to(ROOT)}、{CSS_FILE.relative_to(ROOT)} 与 {LEGACY_CSS_FILE.relative_to(ROOT)}")
     return 0
 
 

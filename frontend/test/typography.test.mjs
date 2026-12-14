@@ -1,4 +1,4 @@
-// 字体地基护栏(issue #184 / #176 W0a):样式表里的字重只用 400 / 600(宋体海报头条 900),字号不小于 12px;
+// 字体地基护栏(issue #184 / #176 W0a / #367):样式表里的字重只用 400 / 600(早报海报头条自 #367 起一并收敛至 600),字号不小于 12px;
 // 未分层的 button / input { font: inherit } 不得回潮(它会压过层内对按钮、输入框写的字号字重);
 // 字体随构建同源发出,不引外部字体域名(公司内网访问不到 Google Fonts)。
 // 豁免:登录与品牌演出(.auth-* / .app-arrive*)、@font-face 描述符、来源字母徽标(.logo-mark*)、▸ / 排序箭头这类图形字符。
@@ -100,16 +100,21 @@ test('扫描器自检:选择器列表、同行多规则、font 简写、嵌套�
   assert.deepEqual(pick('.logo-mark-img { font-size: 9px; }'), ['size:9:exempt']);
 });
 
-test('字重只用 400 / 600(宋体海报头条 900)', () => {
+function weightViolations(sheets) {
   const bad = [];
-  for (const [name, css] of Object.entries(SHEETS)) {
+  for (const [name, css] of Object.entries(sheets)) {
     for (const decl of declarations(css)) {
       if (decl.kind !== 'weight' || decl.exempt) continue;
-      if (decl.value === 900 && /\.bp-title/.test(decl.selector)) continue;
       if (decl.value !== 400 && decl.value !== 600) bad.push(`${name}:${decl.line} ${decl.selector} → ${decl.value}`);
     }
   }
-  assert.deepEqual(bad, []);
+  return bad;
+}
+
+test('字重只用 400 / 600(含早报海报头条,反向对照确认 900 被拦)', () => {
+  assert.deepEqual(weightViolations(SHEETS), []);
+  // 反向对照:海报头条若回退到 900 会立即被本护栏捕获(issue #367)
+  assert.deepEqual(weightViolations({ 'index.css': '.bp-title { font-weight: 900; }' }), ['index.css:1 .bp-title → 900']);
 });
 
 test('字号不小于 12px', () => {
@@ -213,14 +218,20 @@ test('字体随构建同源发出:不引外部字体域名,宋体样式表与 ng
   for (const text of [html, css]) {
     assert.doesNotMatch(text, /fonts\.(googleapis|gstatic)\.com|fonts\.loli\.net|cdn\.jsdelivr\.net\/[^"']*font/);
   }
-  assert.match(html, /href="\/fonts\/dorami-serif-v1\/dorami-serif-v2\.css"/);
-  const fontCss = read('../public/fonts/dorami-serif-v1/dorami-serif-v2.css');
-  assert.match(fontCss, /font-family:\s*"Dorami Serif"/);
-  assert.match(fontCss, /font-weight:\s*600/);
-  assert.match(fontCss, /font-weight:\s*900/);
-  // 分片一律同目录相对引用(./dorami-serif-<字重>-<序号>.woff2),没有任何外部地址;
-  // 同一分片的 (600, 900) 相邻输出以命中 DEFLATE 32 KiB 窗口(issue #358 Wave P1)
-  const urls = [...fontCss.matchAll(/url\(([^)]+)\)/g)].map((m) => m[1].replace(/["']/g, ''));
+  assert.match(html, /href="\/fonts\/dorami-serif-v1\/dorami-serif-600\.css"/);
+  const font600Css = read('../public/fonts/dorami-serif-v1/dorami-serif-600.css');
+  assert.match(font600Css, /font-family:\s*"Dorami Serif"/);
+  assert.match(font600Css, /font-weight:\s*600/);
+  assert.doesNotMatch(font600Css, /font-weight:\s*900/);
+  const urls600 = [...font600Css.matchAll(/url\(([^)]+)\)/g)].map((m) => m[1].replace(/["']/g, ''));
+  assert.equal(urls600.length, 101);
+  for (let i = 0; i < urls600.length; i += 1) {
+    assert.equal(urls600[i], `./dorami-serif-600-${String(i).padStart(3, '0')}.woff2`);
+  }
+  // 兼容旧标签页、回滚与设计样页的 dorami-serif-v2.css / dorami-serif.css 原位保留,且生成脚本同步写出三份样式表
+  const fontV2Css = read('../public/fonts/dorami-serif-v1/dorami-serif-v2.css');
+  assert.match(fontV2Css, /font-family:\s*"Dorami Serif"/);
+  const urls = [...fontV2Css.matchAll(/url\(([^)]+)\)/g)].map((m) => m[1].replace(/["']/g, ''));
   assert.ok(urls.length >= 200);
   assert.deepEqual(urls.filter((url) => !/^\.\/dorami-serif-(600|900)-\d{3}\.woff2$/.test(url)), []);
   for (let i = 0; i + 1 < urls.length; i += 2) {
@@ -228,10 +239,11 @@ test('字体随构建同源发出:不引外部字体域名,宋体样式表与 ng
     assert.equal(urls[i], `./dorami-serif-600-${slice}.woff2`);
     assert.equal(urls[i + 1], `./dorami-serif-900-${slice}.woff2`);
   }
-  // 兼容旧标签页与预览页的 dorami-serif.css 保留在位,且重跑生成脚本会一并重建两份样式表(Codex P2-5)
   const legacyFontCss = read('../public/fonts/dorami-serif-v1/dorami-serif.css');
   assert.ok(legacyFontCss.includes('font-family:"Dorami Serif"'));
   const buildScript = read('../../scripts/build_dorami_serif.py');
+  assert.match(buildScript, /CSS_600_FILE = OUT_DIR \/ f"\{SLUG\}-600\.css"/);
+  assert.match(buildScript, /CSS_600_FILE\.write_text\(/);
   assert.match(buildScript, /LEGACY_CSS_FILE = OUT_DIR \/ f"\{SLUG\}\.css"/);
   assert.match(buildScript, /LEGACY_CSS_FILE\.write_text\(/);
   for (const conf of ['../../docker/nginx.conf', '../../deploy.sh']) {

@@ -14222,11 +14222,18 @@ input[type="radio"] {
 /* ── 我的早报 · 夜航版式(issue #184;样页 docs/design/visual-refine-final/brief.html)──
    占「源栏 + 条目列 + 阅读窗」整幅(grid-column 2 / -1,日期中栏已撤),整页可滚,版心 1200 居中、两侧 48。
    海报(眉头 · 头条 · 评分栏,背后一层 AI 渐变环境光)→ 板块(左 sticky 板块名 + 右条目)→ 本期编排。
-   字:头条宋体 900(Dorami Serif 只有这一处用 900),板块名 / 条目标题宋体 600,其余界面黑体 400 / 600;
+   字:头条、板块名、条目标题统一宋体 600(issue #367 头条由 900 收敛至 600,共享同一组字重分片),其余界面黑体 400 / 600;
    英文原标题走西文衬线斜体(Dorami Latin Serif),未译的英文标题标 lang="en" 换西文衬线;
    字号与留白对回原「夜航」样页(目检返修:定稿样页曾整体收小一档,头条 60 / 条目 21 / 原标题黑体 13,不够「夜航」);
    分数是身份线(宋体齐线数字 + AI 渐变分档,与条目列、速读卡同一种)。
    容器窄于 960 时板块名移到条目上方,窄于 680(移动壳)时评分栏落到摘要下方。 ── */
+/* 慢网冷缓存下早报未在短预算内拉齐本页字体分片(issue #367):本屏锁定本地回退栈,压住 20+ 片 @font-face 的逐片 swap 与断行重排,
+   同时后台静默完成分片缓存,下次进入即首帧直出思源宋体;移动端长按预览卡(.bp-peek,portal 到 body)同步跟随。 */
+:is(.bp-sheet, .bp-peek).is-font-fallback {
+  --font-serif: "Songti SC", "Microsoft YaHei UI", "Microsoft YaHei", serif;
+  --font-score: "Songti SC", "Times New Roman", serif;
+  --font-serif-latin: Georgia, "Songti SC", "Microsoft YaHei UI", "Microsoft YaHei", serif;
+}
 .bp-sheet {
   grid-column: 2 / -1;
   position: relative;
@@ -14342,7 +14349,7 @@ input[type="radio"] {
   font-family: var(--font-serif);
   /* 原「夜航」:版心内容宽的 6.6%(1200 版心 → 约 73px)。容器是整张 .bp-sheet,减去两侧 48px 留白折回版心宽 */
   font-size: clamp(36px, calc((min(100cqi, 1200px) - 96px) * 0.066), 84px);
-  font-weight: 900;
+  font-weight: 600;
   line-height: 1.13;
   letter-spacing: 0;
   color: var(--dorami-ink);

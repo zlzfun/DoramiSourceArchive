@@ -1,5 +1,6 @@
 # 决策总表(ADR-lite)
 
+- 决策(2026-12-14,#367):个人早报海报头条 `.bp-title` 字重由全站孤例 `900` 收敛为 `600`(全站正文字体与标题字重统一只用 `400 / 600`),`index.html` 切换引用仅含 `600` 的 `dorami-serif-600.css`(保留既有 `dorami-serif-v2.css` / `dorami-serif.css` 与 `.woff2` 原位兼容旧页、回滚与设计样页,零新增仓库二进制体积、冷载直减 `~450 KB` 并消除跨日头条独占字重漏片);早报渲染前经 `utils/briefFontGate` 按当期实际衬线字符集做 `300ms` 短窗口门控——内存/磁盘缓存或快网在预算内齐备则直出思源宋体一步成稿,超时则本屏早报(含移动端 `BriefPeek`)锁定 `.is-font-fallback` 本地回退字体栈全程不中途换字、不触发 `useTitleFit` 二次折行重排,同时后台静默完成 `FontFaceSet.load` 写入 1 年缓存供下次进入首帧直出;不做:在 101 片 `@font-face` 上裸改 `font-display: optional`(会导致跨日部分命中缓存时同一标题永久混排两种字体)、不在本次重切新版本 `.woff2` 目录增加仓库二进制体积;触发:未来换字体版本升级 `FONT_VERSION` 重跑生成脚本时,再一并收敛 `layout_features` OpenType 闭包体积。详见[方案](plans/issue-367-brief-font-stability.md)。
 - 决策(2026-12-10,#362):对外 MCP 与技能包按「服务端输出已落库结构化智能投影(双评分/AI摘要/译题/规范标签/热点事件/纯只读个人早报/跨公开源兴趣命中/公共精选/播客已发布原稿受限片段/只读收藏夹)、客户端桌面/编码 Agent(Claude Code / Claude Desktop / Cursor / Codex)自行承担推理编排」分三批升级;底层 `browse_articles` 与 `/api/public/feed/articles` 维持严格订阅域契约不变,新增个人早报与兴趣命中工具对齐站内早报/兴趣透镜覆盖全站公开可见源且全链路剥离含签名凭证私有源(`external_ai_allowed_source_ids`);`dfeed_` 维持 100% 纯只读且全部 13 个只读工具声明 `ToolAnnotations(readOnlyHint=True)`,技能包同步开放免 Cookie 公开下载端点 `/api/public/skill/daily-brief`;不做:通过 `dfeed_` 写订阅或兴趣、MCP 读工具触发个人早报 `_ensure` 生成或标题翻译、MCP 服务端触发额外 LLM 规划或付费 ASR/TTS、播客整篇逐字稿全文裸导出、首期低代码平台 OpenAPI Schema 导出;触发:出现真实多智能体写偏好需求或非 MCP 低代码平台(Dify/Coze/GPTs)规模化接入诉求时再分别评估细粒度写权限令牌开关与公开精简 OpenAPI 端点。详见[归档方案](archive/issue-362-mcp-skills-v2.md)。
 - 决策(2026-12-09,#358):零新购服务器加速按「减公网字节 + 去重复请求 + 长缓存」分三波(P0 构建期 `.gz` 预压与内层 Nginx 压缩/`/assets/` 1 年缓存/边缘 HTTP/2 → P1 前端去重、字体表重排与按意图分包 → P2 `/api/runtime` 能力协商的 `variant=reader-v1` 独立 `derived/` 有界 WebP 派生图、首访未就绪 `private, no-store` 防缓存污染与详情 `run_in_threadpool` 单 `Session` 化)推进,翻译 SSE 与 `/mcp` 逐跳关闭压缩与代理缓冲,同步媒体/音频流关闭压缩保持 identity 原字节与 `Content-Length`;不做:原图 `X-Accel-Redirect`、跨会话 `IndexedDB` 私有早报缓存、1.6GB 机拆双 Python 进程、1Mbps 限速链路盲拉 `initcwnd=64` 或强开 HTTP/3、`0-RTT`、共享压缩字典;触发:P0–P2 实测后冷启动 CSS、session/runtime 串行 RTT 或并发大图下 p95 仍显著时再分别评估拆分 `index.css`、session 可选附带 runtime 与宿主机 `BBR` 单变量 A/B。详见[归档方案](archive/issue-358-cross-border-acceleration.md)。
 - 决策（2026-11-26，#298）：列表和早报只提示“有你感兴趣的内容”；详情按用户最终截图分为“文章标签”和“我的兴趣点”，两组标签同样式，兴趣项仅显示名称，点击展开对应原因与原文依据。窄屏同步分组，不改匹配与选篇规则。
@@ -730,7 +731,7 @@
 
 - 落地:开发版 3.65.0-alpha(2026-10-13 拍板、10-15 目检通过、合入 origin/main 91b641a;PR/CI 与 Windows 矩阵待做)
 - 关联 issue:#184(含 #176 W0a / W0b)
-- 决策:界面系统黑体(西文在前);标题与分数自托管思源宋体 Dorami Serif 600/900;字重只用 400/600(海报头条 900);字号下限 12px — §2 / §3.2
+- 决策:界面系统黑体(西文在前);标题与分数自托管思源宋体 Dorami Serif 600/900;字重只用 400/600(海报头条 900);字号下限 12px — §2 / §3.2 → 海报头条 `900` 例外已被 2026-12-14 / issue #367 取代(统一为 `600`,配早报慢网 `300ms` 整页防跳门控)
 - 决策:所有字体随构建打包同源发出(内网无 Google Fonts),/fonts/ 长缓存,目录带版本号换字体即加一;回退不落中易宋体 — §2 / §3.1
 - 决策:英文文本经 latinLang 标 lang="en" 换西文衬线 Dorami Latin Serif(Source Serif 4 按 OFL 改名);宋体排西文撇号成全角 — §3.3
 - 决策:三套中性色瓷/墨/宣设置可选;AI 渐变只作身份色(✦/分数/头条环境光)不铺满速读卡;早报夜航版式撤日期中栏、往期月历、降级日无头条 — §2 / §5.1

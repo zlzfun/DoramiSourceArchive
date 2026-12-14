@@ -25,6 +25,15 @@ import { formatDateTime, formatRelativeTime } from '../utils/datetime';
 import { fmtDayKey, WEEKDAY_CHARS } from '../utils/readerTime';
 import { latinLang } from '../utils/readerText';
 import { titleView } from '../utils/titleDisplay';
+import {
+  areBriefFontsReady,
+  BRIEF_FONT_BUDGET_MS,
+  collectBriefFontRequests,
+  collectStaticBriefFontRequests,
+  editionFontKeyOf,
+  settleBriefFonts,
+  warmBriefFonts,
+} from '../utils/briefFontGate';
 import { useTitlePreference } from '../hooks/useTitlePreference';
 import { scrollBehavior } from '../motion';
 import DisplayTitle from './DisplayTitle';
@@ -332,12 +341,12 @@ function MobileHeadline({ item, kicker, source, flash, onOpen, onSubscribeSource
 
 // 长按动作单上方的预览卡(issue #230 批 3b,样页拍板 5「长按写清对象 = 抬起预览卡」):与板块条目同一张卡面(标题 · 两行摘要 · 来源 · 时间 · 分数),
 // 只读、不可点(aria-hidden,读屏由动作单名「「标题」的操作」说清对象)
-export function BriefPeek({ item, source = null }) {
+export function BriefPeek({ item, source = null, fontFallback = false }) {
   const { preferChinese } = useTitlePreference();
   const view = viewOf(item, source, preferChinese);
   const { snapshot } = view;
   return (
-    <div className="bp-peek">
+    <div className={`bp-peek${fontFallback ? ' is-font-fallback' : ''}`}>
       <p className="bp-peek-title" lang={latinLang(view.title)}>{view.title}</p>
       {view.summary && <p className="bp-peek-sum">{view.summary}</p>}
       <div className="bp-peek-meta">
@@ -459,6 +468,36 @@ export default function PersonalBriefPage({
 }) {
   const interestProps = { guest };
   const guideProps = { guest, showToast };
+  const { preferChinese } = useTitlePreference();
+  const preferChineseRef = useRef(preferChinese);
+  const mobileRef = useRef(mobile);
+  useEffect(() => {
+    preferChineseRef.current = preferChinese;
+    mobileRef.current = mobile;
+  }, [preferChinese, mobile]);
+  // 整页字体防跳门控(issue #367):同一版面展示期间锁定字体栈(ready 或 fallback)不中途翻转;
+  // 异步取数返回后在预算窗口内预检/等待分片并暂存到 fontLock.staged,渲染期按 activeLockKey 派生锁定态。
+  const [fontLock, setFontLock] = useState(() => ({ currentKey: '', fallback: false, staged: {} }));
+  const activeLockRef = useRef({ key: '', fallback: false });
+  const stageEditionFonts = useCallback(async (targetEdition, { wait = true } = {}) => {
+    if (!targetEdition || !TERMINAL.has(targetEdition.status)) return 'ready';
+    const opts = { preferChinese: preferChineseRef.current, mobile: mobileRef.current };
+    const fKey = editionFontKeyOf(targetEdition, opts);
+    if (!fKey) return 'ready';
+    const lockKey = `ed:${fKey}`;
+    if (activeLockRef.current.key === lockKey) {
+      return activeLockRef.current.fallback ? 'fallback' : 'ready';
+    }
+    const reqs = collectBriefFontRequests(targetEdition, opts);
+    const mode = await settleBriefFonts(reqs, { budgetMs: wait ? BRIEF_FONT_BUDGET_MS : 0 });
+    const isFallback = mode === 'fallback';
+    setFontLock((prev) => (
+      prev.currentKey === lockKey
+        ? prev
+        : { ...prev, staged: { ...prev.staged, [fKey]: isFallback } }
+    ));
+    return mode;
+  }, []);
   const restoreRef = useRef(restore);
   const [flashId, setFlashId] = useState(null);
   const [history, setHistory] = useState([]);
@@ -468,6 +507,8 @@ export default function PersonalBriefPage({
   const [sel, setSel] = useState(() => (
     restore ? { date: restore.date, revision: restore.revision ?? null } : { date: null, revision: null }
   )); // date=null → 今天
+  const selRef = useRef(sel);
+  useEffect(() => { selRef.current = sel; });
   const [detail, setDetail] = useState({ key: '', edition: null, loading: false, error: '' });
   const [histOpen, setHistOpen] = useState(false);
   // 手机往期底页每次打开都是新实例(月份、版次回到正在看的那天),关的时候不立刻卸载、留给 Sheet 播退场(审计 M-33,批 4a)
@@ -595,6 +636,15 @@ export default function PersonalBriefPage({
     if (!quiet) setError('');
     try {
       const data = ensure ? await ensurePersonalBrief() : await fetchTodayPersonalBrief();
+      if (!order.current(seq)) return data;
+      const todayEd = data?.edition;
+      if (todayEd && TERMINAL.has(data?.status || todayEd.status)) {
+        const activeSel = selRef.current;
+        const targetDate = todayEd.report_date || fmtDayKey(new Date());
+        const willDisplayToday = (!activeSel?.date || activeSel.date === targetDate)
+          && (activeSel?.revision == null || activeSel.revision === todayEd.revision);
+        await stageEditionFonts(todayEd, { wait: willDisplayToday });
+      }
       if (!order.adopt(seq)) return data;
       setError('');   // 取到了:先前那次载入失败留下的错误不该再盖着版面(后台再取成功也算)
       if (!force && readingRef.current && isBriefSwap(todayRef.current, data)) heldTodayRef.current = data;
@@ -604,7 +654,7 @@ export default function PersonalBriefPage({
       if (!quiet && order.current(seq)) setError(err.message || '加载今日早报失败，请重试');
       return null;
     }
-  }, [order, showToday]);
+  }, [order, showToday, stageEditionFonts]);
 
   // 挂载时取走另一种版式交过来的位置。它比外出上下文(restore)新:交接器只在真跨 1024 卸载时存、下一次挂载即取走,
   // 而父级的 restore 是从正文返回那次留下的、之后没清——正文返回 → 换日期 / 版次 → 跨版式时,以交接的这份为准
@@ -618,7 +668,9 @@ export default function PersonalBriefPage({
   useEffect(() => {
     setLoading(true);
     const r = restoreRef.current;
-    setSel(r ? { date: r.date, revision: r.revision ?? null } : { date: null, revision: null });
+    const nextSel = r ? { date: r.date, revision: r.revision ?? null } : { date: null, revision: null };
+    selRef.current = nextSel;
+    setSel(nextSel);
     setHistOpen(false);
     loadToday({ ensure: true, force: true }).finally(() => setLoading(false));
     loadHistory();
@@ -699,16 +751,20 @@ export default function PersonalBriefPage({
     let cancelled = false;
     setDetail({ key: viewKey, edition: null, loading: true, error: '' });
     fetchPersonalBrief(selDate, selRevision)
-      .then((edition) => {
+      .then(async (fetchedEdition) => {
         if (cancelled) return;
-        if (TERMINAL.has(edition?.status)) cacheRef.current.set(viewKey, edition);
-        setDetail({ key: viewKey, edition, loading: false, error: '' });
+        if (TERMINAL.has(fetchedEdition?.status)) {
+          cacheRef.current.set(viewKey, fetchedEdition);
+          await stageEditionFonts(fetchedEdition, { wait: true });
+          if (cancelled) return;
+        }
+        setDetail({ key: viewKey, edition: fetchedEdition, loading: false, error: '' });
       })
       .catch((err) => {
         if (!cancelled) setDetail({ key: viewKey, edition: null, loading: false, error: err.message || '加载早报失败，请重试' });
       });
     return () => { cancelled = true; };
-  }, [usesToday, viewKey, selDate, selRevision]);
+  }, [usesToday, viewKey, selDate, selRevision, stageEditionFonts]);
 
   // 换期回顶
   useEffect(() => {
@@ -761,8 +817,6 @@ export default function PersonalBriefPage({
   // 换版式卸载时交出位置(审计 M-36):读到的比例在滚动时记下——浏览器会先按新宽度重排旧视图、把滚动位置夹没,
   // 卸载那一刻再量就晚了,所以只认版式还没翻过去时的滚动(与 ReaderWorkspace 的列表 / 正文位置同一条规矩);
   // 媒体查询已经翻过去(compactLayoutMatches() 与本页的 mobile 不一致)才算换版式,这时交出 {date, revision, progress}
-  const selRef = useRef(sel);
-  useEffect(() => { selRef.current = sel; });
   const progressRef = useRef(0);
   const recordProgress = (event) => {
     const allowed = typeof placeKeeper?.canRecordScroll === 'function'
@@ -909,18 +963,6 @@ export default function PersonalBriefPage({
     openExternal(snapshot);
   };
 
-  // 手机档长按 → 文章动作单(MobileReader 复用 buildArticleMenuItems);没有 article_id 的条目不出
-  const anchorKeyOf = (item) => `brief:${item.id ?? item.position}`;
-  const openItemMenu = (item) => {
-    const source = sourceMap[item.snapshot?.source_id];
-    const article = briefMenuArticle(item, source);
-    if (!article || !onItemMenu) return;
-    onItemMenu(article, { anchorKey: anchorKeyOf(item), preview: <BriefPeek item={item} source={source} /> });
-  };
-  const pressBind = useLongPress(openItemMenu);
-  const pressOf = (item) => (mobile && onItemMenu && item.article_id ? pressBind(item) : null);
-  const anchoredOf = (item) => mobile && menuAnchorKey != null && menuAnchorKey === anchorKeyOf(item);
-
   // 重大事件与深度阅读 / 播客精选额外于精选之上(前者可能来自订阅外),「N 篇精选」只数用户自己那份新闻精选;
   // v3.54 选篇统计编排时一次写入(历史版本无值则事实句省略「M 篇里」)。全部取正在看的这一期自己的快照(utils/briefStats)
   const {
@@ -932,6 +974,70 @@ export default function PersonalBriefPage({
   const showEdition = !loading && !detailLoading && !live && !(error && isToday)
     && !(isToday && todayStatus === 'empty_subscriptions') && !(!usesToday && detail.error)
     && status !== 'failed' && !!edition;
+
+  // 渲染期纯读取当前版面的字体栈决策(React 19 并发双遍渲染幂等),提交期再锁定到 activeFontDecisionRef:
+  // 同版阅读期间(滚动、收藏、展开另见、同版后台轮询)恒定不变,杜绝慢网分片晚到引发拼图跳字与断行重排。
+  const fontKey = showEdition ? editionFontKeyOf(edition, { preferChinese, mobile }) : '';
+  const fontReqs = useMemo(
+    () => (showEdition ? collectBriefFontRequests(edition, { preferChinese, mobile }) : []),
+    [showEdition, edition, preferChinese, mobile],
+  );
+  const staticStateKey = !showEdition
+    ? `static:${viewKey}:${loading ? '1' : '0'}:${detailLoading ? '1' : '0'}:${live ? '1' : '0'}:${status || ''}:${(isToday ? error : detail.error) || ''}`
+    : '';
+  const staticFontReqs = useMemo(() => {
+    if (showEdition) return [];
+    const stateText = live
+      ? '早报编排中…'
+      : (isToday && todayStatus === 'empty_subscriptions')
+        ? '还没有订阅来源，也没有设置兴趣'
+        : status === 'failed'
+          ? '今日早报没有完成这一版没有完成'
+          : (!loading && !detailLoading && !edition)
+            ? '这一天没有早报'
+            : ((isToday ? error : detail.error) || '');
+    return collectStaticBriefFontRequests(stateText);
+  }, [showEdition, live, isToday, todayStatus, status, loading, detailLoading, edition, error, detail.error]);
+
+  const activeLockKey = showEdition ? `ed:${fontKey}` : `st:${staticStateKey}`;
+  let fontFallback = fontLock.fallback;
+  if (fontLock.currentKey !== activeLockKey) {
+    if (showEdition && Object.hasOwn(fontLock.staged, fontKey)) {
+      fontFallback = fontLock.staged[fontKey];
+    } else {
+      fontFallback = !areBriefFontsReady(showEdition ? fontReqs : staticFontReqs);
+    }
+    const nextStaged = showEdition && Object.hasOwn(fontLock.staged, fontKey)
+      ? Object.fromEntries(Object.entries(fontLock.staged).filter(([k]) => k !== fontKey))
+      : fontLock.staged;
+    setFontLock({
+      currentKey: activeLockKey,
+      fallback: fontFallback,
+      staged: nextStaged,
+    });
+  }
+
+  useEffect(() => {
+    activeLockRef.current = { key: activeLockKey, fallback: fontFallback };
+  }, [activeLockKey, fontFallback]);
+
+  useEffect(() => {
+    if (!fontFallback) return;
+    const reqs = showEdition ? fontReqs : staticFontReqs;
+    if (reqs.length > 0) warmBriefFonts(reqs);
+  }, [fontFallback, showEdition, fontReqs, staticFontReqs]);
+
+  // 手机档长按 → 文章动作单(MobileReader 复用 buildArticleMenuItems);没有 article_id 的条目不出
+  const anchorKeyOf = (item) => `brief:${item.id ?? item.position}`;
+  const openItemMenu = (item) => {
+    const source = sourceMap[item.snapshot?.source_id];
+    const article = briefMenuArticle(item, source);
+    if (!article || !onItemMenu) return;
+    onItemMenu(article, { anchorKey: anchorKeyOf(item), preview: <BriefPeek item={item} source={source} fontFallback={fontFallback} /> });
+  };
+  const pressBind = useLongPress(openItemMenu);
+  const pressOf = (item) => (mobile && onItemMenu && item.article_id ? pressBind(item) : null);
+  const anchoredOf = (item) => mobile && menuAnchorKey != null && menuAnchorKey === anchorKeyOf(item);
   // 带着旧版本号回到今天(从正文返回时留的位置),而那一版已经被换下:照旧显示、位置不动,读者在页首(或回到页首)时换成当前这一版。
   // 「被换下」按今天的事实判(utils/briefSwap.isReplacedView),不看那一版详情里的状态——详情可能是它被换下之前取的
   const replacedView = isReplacedView({ isToday, usesToday, todayStatus, revision: sel.revision });
@@ -1319,7 +1425,7 @@ export default function PersonalBriefPage({
     <>
     {mobileHead}
     <section
-      className={`bp-sheet ${mobile ? 'is-mobile' : ''}`}
+      className={`bp-sheet ${mobile ? 'is-mobile' : ''}${fontFallback ? ' is-font-fallback' : ''}`}
       aria-label="我的早报"
       ref={sheetRef}
       onScroll={mobile
