@@ -64,3 +64,148 @@ test('宿主表:每个宿主都有选中项选择器、滑法与外观;滚动容
   assert.ok(GLIDE_HOSTS.filter((h) => h.scroll).every((h) => /scroll/.test(h.host)));
   assert.equal(GLIDE_HOSTS.find((h) => h.host === '.reader-vrail').front, true);
 });
+
+// ── 宿主内容换了尺寸却没有 DOM 变化时重摆(issue #373)──
+// 列表行带 content-visibility: auto,刚挂上时量到的是占位高度,浏览器随后才按真实高度排好:不改 DOM、不改外壳尺寸。
+// 用一份最小的假 DOM 走 mountGlideIndicators:只实现它碰到的那几个接口,选择器按表查,不做解析。
+class FakeEl {
+  constructor(cls = '', rect = { x: 0, y: 0, w: 0, h: 0 }) {
+    this.nodeType = 1;
+    this.cls = new Set(cls.split(' ').filter(Boolean));
+    this.classList = { contains: (c) => this.cls.has(c), add: (c) => this.cls.add(c), remove: (c) => this.cls.delete(c) };
+    this.children = [];
+    this.parentElement = null;
+    this.rect = rect;
+    this.style = {};
+    this.clientLeft = 0; this.clientTop = 0; this.scrollLeft = 0; this.scrollTop = 0;
+  }
+  set className(v) { this.cls = new Set(v.split(' ').filter(Boolean)); }
+  get isConnected() { return this.connected ?? (this.parentElement ? this.parentElement.isConnected : false); }
+  getBoundingClientRect() { return { left: this.rect.x, top: this.rect.y, width: this.rect.w, height: this.rect.h }; }
+  getClientRects() { return [this.getBoundingClientRect()]; }
+  getAnimations() { return []; }
+  setAttribute() {}
+  appendChild(c) { c.parentElement = this; this.children.push(c); return c; }
+  prepend(c) { c.parentElement = this; this.children.unshift(c); }
+  replaceChild(next, prev) { this.children[this.children.indexOf(prev)] = next; next.parentElement = this; prev.parentElement = null; }
+  remove() { const p = this.parentElement; if (p) p.children.splice(p.children.indexOf(this), 1); this.parentElement = null; }
+}
+
+function fakeReader() {
+  const saved = {
+    document: globalThis.document, getComputedStyle: globalThis.getComputedStyle, MutationObserver: globalThis.MutationObserver,
+    ResizeObserver: globalThis.ResizeObserver, requestAnimationFrame: globalThis.requestAnimationFrame, cancelAnimationFrame: globalThis.cancelAnimationFrame,
+  };
+  const mos = [];
+  const ros = [];
+  let frames = [];
+  globalThis.requestAnimationFrame = (fn) => { frames.push(fn); return frames.length; };
+  globalThis.cancelAnimationFrame = () => { frames = []; };
+  const nextFrame = () => { const run = frames; frames = []; for (const fn of run) fn(); };
+  globalThis.document = { createElement: () => new FakeEl() };
+  globalThis.getComputedStyle = () => ({ borderRadius: '8px' });
+  globalThis.MutationObserver = class { constructor(cb) { this.cb = cb; mos.push(this); } observe() {} disconnect() { this.off = true; } };
+  globalThis.ResizeObserver = class {
+    constructor(cb) { this.cb = cb; this.seen = new Set(); ros.push(this); }
+    observe(el) { this.seen.add(el); }
+    unobserve(el) { this.seen.delete(el); }
+    disconnect() { this.seen.clear(); this.off = true; }
+  };
+  const root = new FakeEl('reader-shell');
+  root.connected = true;
+  const host = new FakeEl('reader-list-scroll', { x: 0, y: 0, w: 320, h: 600 });
+  // 刚挂上:选中行和它上面的行都还是占位高度,量到 top 245 / 高 130
+  const row = new FakeEl('reader-entry is-active', { x: 6, y: 245, w: 308, h: 130 });
+  let wrap = new FakeEl('reader-list-enter', { x: 6, y: 0, w: 308, h: 2000 });
+  wrap.appendChild(row);
+  host.appendChild(wrap);
+  root.appendChild(host);
+  root.querySelectorAll = (sel) => (sel === '.reader-list-scroll' ? [host] : []);
+  host.querySelector = (sel) => (sel === '.reader-entry.is-active' && row.parentElement?.parentElement === host ? row : null);
+  host.closest = (sel) => (sel.includes('.reader-list-scroll') ? host : null);
+  const ind = () => host.children.find((n) => n.classList.contains('reader-ind'));
+  const contentRo = () => ros.find((ro) => [...ro.seen].some((el) => el !== root));
+  const remountWrap = () => {
+    const next = new FakeEl('reader-list-enter', { x: 6, y: 0, w: 308, h: 2000 });
+    row.remove();
+    next.appendChild(row);
+    host.replaceChild(next, wrap);
+    const prev = wrap;
+    wrap = next;
+    mos[0].cb([{ type: 'childList', target: host, addedNodes: [next], removedNodes: [prev] }]);
+    return prev;
+  };
+  const restore = () => { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete globalThis[k]; else globalThis[k] = v; } };
+  return { root, host, row, ind, ros, contentRo, wrap: () => wrap, remountWrap, nextFrame, pending: () => frames.length, restore };
+}
+
+test('#373 列表刚挂上(按占位高度量的):盯上的宿主内容头一回报尺寸时当场按真实高度重摆,不等下一帧', async () => {
+  const { mountGlideIndicators } = await import('../src/utils/glideIndicators.js');
+  const f = fakeReader();
+  try {
+    const unmount = mountGlideIndicators(f.root);
+    assert.equal(f.ind().style.top, '245.00px');
+    assert.equal(f.ind().style.height, '130.00px');
+    // 盯的是宿主的直接子元素(列表的 .reader-list-enter),不盯指示器自己
+    const ro = f.contentRo();
+    assert.ok(ro, '应有一只 ResizeObserver 盯着宿主内容');
+    assert.ok(ro.seen.has(f.wrap()));
+    assert.ok(!ro.seen.has(f.ind()));
+    // 浏览器把屏幕内的行按真实高度排好(选中行上移、变矮),随后报盯上以来的第一次尺寸:当场重摆
+    f.row.rect = { x: 6, y: 174, w: 308, h: 102 };
+    ro.cb([{ target: f.wrap() }]);
+    assert.equal(f.ind().style.top, '174.00px');
+    assert.equal(f.ind().style.height, '102.00px');
+    assert.equal(f.pending(), 0);
+    unmount();
+    assert.equal(ro.off, true);
+    assert.equal(f.ind(), undefined);
+  } finally {
+    f.restore();
+  }
+});
+
+test('#373 盯着的宿主内容后来变了尺寸(往上翻时行头一回排版):推到下一帧再量,不在回调里读布局', async () => {
+  const { mountGlideIndicators } = await import('../src/utils/glideIndicators.js');
+  const f = fakeReader();
+  try {
+    const unmount = mountGlideIndicators(f.root);
+    const ro = f.contentRo();
+    ro.cb([{ target: f.wrap() }]);              // 盯上以来的第一次
+    f.row.rect = { x: 6, y: 520, w: 308, h: 102 };
+    ro.cb([{ target: f.wrap() }]);              // 之后的变化:这一刻不动
+    assert.equal(f.ind().style.top, '245.00px');
+    ro.cb([{ target: f.wrap() }]);              // 同一帧里再报一次,也只排一次
+    assert.equal(f.pending(), 1);
+    f.nextFrame();
+    assert.equal(f.ind().style.top, '520.00px');
+    // 卸载时没跑的那一帧一并撤掉
+    f.row.rect = { x: 6, y: 600, w: 308, h: 102 };
+    ro.cb([{ target: f.wrap() }]);
+    unmount();
+    assert.equal(f.pending(), 0);
+  } finally {
+    f.restore();
+  }
+});
+
+test('#373 列表整块重挂(换源 / 换筛选时 .reader-list-enter 换了一个):旧的不再盯、新的接着盯;选中项消失时整宿主不再盯', async () => {
+  const { mountGlideIndicators } = await import('../src/utils/glideIndicators.js');
+  const f = fakeReader();
+  try {
+    const unmount = mountGlideIndicators(f.root);
+    const ro = f.contentRo();
+    const prev = f.remountWrap();
+    assert.ok(!ro.seen.has(prev), '换下来的旧列表不再盯');
+    assert.ok(ro.seen.has(f.wrap()), '新挂上的列表接着盯');
+    // 选中项没了(打开的文章不在这份列表里):指示器撤掉,宿主里的东西也不再盯
+    f.row.remove();
+    ro.cb([{ target: f.wrap() }]);
+    f.nextFrame();
+    assert.equal(f.ind(), undefined);
+    assert.equal(ro.seen.size, 0);
+    unmount();
+  } finally {
+    f.restore();
+  }
+});

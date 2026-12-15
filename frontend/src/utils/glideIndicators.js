@@ -1,7 +1,8 @@
 // 滑动指示器(issue #301 第三批,conventions §7「连续」):选中项的底色 / 底线不再各画各的,而是每个宿主里一块会滑动的指示器。
 //
-// 做法是独立的一层:挂在桌面读者面的根上(ReaderTab 的 .reader-shell),用 MutationObserver 盯 class 与子节点变化,
-// 每次变化之后(微任务里、绘制之前)对下面这张宿主表各量一次——选中项在哪,指示器就摆到哪;选中项换了且是指针触发的,
+// 做法是独立的一层:挂在桌面读者面的根上(ReaderTab 的 .reader-shell),用 MutationObserver 盯 class 与子节点变化、
+// ResizeObserver 盯外壳与各宿主内容的尺寸变化,
+// 每次变化之后(绘制之前)对下面这张宿主表各量一次——选中项在哪,指示器就摆到哪;选中项换了且是指针触发的,
 // 就从上一个位置滑过去。各页面的组件不用知道它的存在(榜单、发现页自己重渲染时这里照样跟得上),
 // 手机壳与管理面不挂这一层。指示器在场时宿主带 .has-ind,样式表据此把选中项自己的底色 / 底线让出来;
 // 这一层没挂上或被卸掉时,各项照旧自己着色。
@@ -131,14 +132,42 @@ function place(ind, rect, radius) {
  */
 export function mountGlideIndicators(root) {
   if (!root || typeof MutationObserver === 'undefined') return () => {};
-  const states = new Map();   // host → { ind, target, rect, anim }
+  const states = new Map();   // host → { ind, target, rect, anim, kids }
   let resettle = 0;           // 等「带着 transform 的那几段」跑完再重摆一次的凭据
+
+  // 宿主里面的内容换了尺寸、却没有 DOM 变化,选中项就跟着挪了位,上面那只 MutationObserver 看不见:
+  // 列表行带 content-visibility: auto,刚挂上时量到的是占位高度(contain-intrinsic-size),浏览器随后才按真实高度排好;
+  // 往上翻时上面从没排过版的行头一回渲染;字体晚到;译文换掉标题文字(issue #373)。
+  // 所以盯住每个宿主的直接子元素(列表的 .reader-list-enter、来源栏的分组、分段的各钮),分两种时机重摆:
+  // - 刚盯上的元素报的第一次(列表刚挂上):回调落在浏览器定下哪些行要排版之后、绘制之前,当场重摆,第一帧就对;
+  // - 盯着的元素后来变了尺寸(往上翻时行头一回排版等):推到下一帧再量。在回调里当场读布局,WebKit 会让正在进入视口的行
+  //   再报一批尺寸变化,抛 "ResizeObserver loop completed with undelivered notifications"(#346 同一现象);晚一帧对齐发生在滚动途中,看不出来。
+  const fresh = new Set();   // 盯上以后还没报过的
+  let frame = 0;
+  const settleNextFrame = () => {
+    if (typeof requestAnimationFrame === 'undefined') { sync(true); return; }
+    if (!frame) frame = requestAnimationFrame(() => { frame = 0; sync(true); });
+  };
+  const contentResize = typeof ResizeObserver !== 'undefined'
+    ? new ResizeObserver((entries) => {
+      const first = entries.some((e) => fresh.has(e.target));
+      for (const e of entries) fresh.delete(e.target);
+      if (first) sync(true); else settleNextFrame();
+    })
+    : null;
+  const watchKids = (host, kids) => {
+    if (!contentResize) return;
+    const now = new Set([...host.children].filter((n) => !n.classList.contains('reader-ind')));
+    for (const kid of kids) if (!now.has(kid)) { contentResize.unobserve(kid); kids.delete(kid); fresh.delete(kid); }
+    for (const kid of now) if (!kids.has(kid)) { contentResize.observe(kid); kids.add(kid); fresh.add(kid); }
+  };
 
   const drop = (host) => {
     const st = states.get(host);
     if (!st) return;
     st.anim?.cancel();
     st.ind.remove();
+    for (const kid of st.kids) { contentResize?.unobserve(kid); fresh.delete(kid); }
     host.classList.remove('has-ind');
     states.delete(host);
   };
@@ -165,9 +194,12 @@ export function mountGlideIndicators(root) {
       ind.setAttribute('aria-hidden', 'true');
       place(ind, rect, radius);
       if (cfg.front) host.prepend(ind); else host.appendChild(ind);
-      states.set(host, { ind, target, rect, anim: null });
+      const kids = st?.kids ?? new Set();
+      states.set(host, { ind, target, rect, anim: null, kids });
+      watchKids(host, kids);
       return;
     }
+    watchKids(host, st.kids);
     if (st.target === target && same(st.rect, rect)) return;
     // 选中项换了、上一个还在文档里(同一份列表里挪了位置)、且是指针触发:滑过去;其余情况(尺寸变了、列表重拉、键盘、减少动效)直接落位
     const glide = !settle && st.target !== target && st.target.isConnected && pointerMotion() === 'full';
@@ -218,7 +250,7 @@ export function mountGlideIndicators(root) {
   };
   const observer = new MutationObserver((records) => { if (records.some(relevant)) sync(); });
   observer.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ['class'] });
-  // 尺寸变了(窗口、来源栏收放、字体晚到):重摆,不滑
+  // 外壳尺寸变了(窗口、来源栏收放):重摆,不滑。宿主里面的尺寸变化归上面的 contentResize
   const resize = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => sync(true)) : null;
   resize?.observe(root);
   sync(true);
@@ -226,6 +258,8 @@ export function mountGlideIndicators(root) {
   return () => {
     observer.disconnect();
     resize?.disconnect();
+    contentResize?.disconnect();
+    if (frame) cancelAnimationFrame(frame);
     for (const host of [...states.keys()]) drop(host);
   };
 }
