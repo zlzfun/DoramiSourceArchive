@@ -197,8 +197,8 @@
 - **来由**:用户在外网 v3.71.0 上从个人早报点进一篇文章,中栏选中行的灰底整体偏下约 40px、也更高,上沿切过标题,中间一段被下一个吸顶日期头挡住,看起来像两块灰底。
 - **根因**:条目行带 `content-visibility: auto` + `contain-intrinsic-size`(104 / 58px)。滑动指示器在 MutationObserver 的微任务里量选中项,列表刚挂上时屏幕内的行还没排版,量到的是占位几何;随后行按真实高度排好,不改 DOM、不改外壳尺寸,指示器停在原处。截图按占位尺寸推算的位置与实测相差 2px。自 v3.69.0(PR #304)起存在。
 - **做了什么**:`utils/glideIndicators.js` 再挂一只 ResizeObserver 盯每个宿主的直接子元素(随每次同步对齐 `host.children`,宿主撤指示器时一并不再盯)。刚盯上那次报尺寸时当场重摆(回调在浏览器定下哪些行要排版之后、绘制之前);之后的尺寸变化推到下一帧,同一帧只排一次,卸载时撤掉。
-- **过程中发现**:首版所有回调都当场重摆,WebKit 在长列表滚动时报一次 `ResizeObserver loop completed with undelivered notifications`(三轮各 1 次),与 #346 同一现象;改成只有「刚盯上那次」当场读后三轮零报错。
-- **自测**:单测 3 例(假 DOM),反向对照三组(原版 / 每次当场 / 每次推迟)各自变红;`npm test` 627 passed,lint、build 通过。沙箱(本机库副本)从早报点进 5 篇:修复前顶差 48–68px,修复后全 0(Chromium 亮 / 暗、WebKit);逐帧零错位;滚完 210 行新回调共 0.8ms。
+- **过程中发现**:首版所有回调都当场重摆,WebKit 在长列表滚动时报一次 `ResizeObserver loop completed with undelivered notifications`(三轮各 1 次),与 #346 同一现象;改成只有「刚盯上那次」当场读后三轮零报错。Codex 检视补了两处:新旧元素混在同一批时整批推迟(只有整批都是首次才当场读);卸载后动画落定的补摆不再跑。
+- **自测**:单测 6 例(假 DOM),反向对照七组各自变红;`npm test` 627 passed,lint、build 通过。沙箱(本机库副本)从早报点进 5 篇:修复前顶差 48–68px,修复后全 0(Chromium 亮 / 暗、WebKit);逐帧零错位;滚完 210 行新回调共 0.8ms。
 - **没做**(见 backlog):筛选后行滑到新位置(`utils/listFlip.js`)同样按占位高度量新行,只影响过渡起点。
 
 ## issue #356 GitHub 本周精选:周刊化重构与去 AI 腔打磨(分支 `feat/issue-356-trending-picks-polish`,开发版 3.70.5-alpha)

@@ -134,14 +134,16 @@ export function mountGlideIndicators(root) {
   if (!root || typeof MutationObserver === 'undefined') return () => {};
   const states = new Map();   // host → { ind, target, rect, anim, kids }
   let resettle = 0;           // 等「带着 transform 的那几段」跑完再重摆一次的凭据
+  let disposed = false;       // 卸载之后,还挂着的异步入口(动画落定、下一帧)一律不再动手
 
   // 宿主里面的内容换了尺寸、却没有 DOM 变化,选中项就跟着挪了位,上面那只 MutationObserver 看不见:
   // 列表行带 content-visibility: auto,刚挂上时量到的是占位高度(contain-intrinsic-size),浏览器随后才按真实高度排好;
   // 往上翻时上面从没排过版的行头一回渲染;字体晚到;译文换掉标题文字(issue #373)。
   // 所以盯住每个宿主的直接子元素(列表的 .reader-list-enter、来源栏的分组、分段的各钮),分两种时机重摆:
-  // - 刚盯上的元素报的第一次(列表刚挂上):回调落在浏览器定下哪些行要排版之后、绘制之前,当场重摆,第一帧就对;
-  // - 盯着的元素后来变了尺寸(往上翻时行头一回排版等):推到下一帧再量。在回调里当场读布局,WebKit 会让正在进入视口的行
-  //   再报一批尺寸变化,抛 "ResizeObserver loop completed with undelivered notifications"(#346 同一现象);晚一帧对齐发生在滚动途中,看不出来。
+  // - 这一批全是刚盯上的元素报的第一次(列表刚挂上):回调落在浏览器定下哪些行要排版之后、绘制之前,当场重摆,第一帧就对;
+  // - 其余(盯着的元素后来变了尺寸,如往上翻时行头一回排版;或者和它们混在同一批):推到下一帧再量。在回调里当场读布局,
+  //   WebKit 会让正在进入视口的行再报一批尺寸变化,抛 "ResizeObserver loop completed with undelivered notifications"
+  //   (#346 同一现象)——读哪个宿主都一样,当场读就会逼出整页重排,所以混进一个就整批推迟;晚一帧对齐发生在滚动途中,看不出来。
   const fresh = new Set();   // 盯上以后还没报过的
   let frame = 0;
   const settleNextFrame = () => {
@@ -150,9 +152,9 @@ export function mountGlideIndicators(root) {
   };
   const contentResize = typeof ResizeObserver !== 'undefined'
     ? new ResizeObserver((entries) => {
-      const first = entries.some((e) => fresh.has(e.target));
+      const allFirst = entries.length > 0 && entries.every((e) => fresh.has(e.target));
       for (const e of entries) fresh.delete(e.target);
-      if (first) sync(true); else settleNextFrame();
+      if (allFirst) sync(true); else settleNextFrame();
     })
     : null;
   const watchKids = (host, kids) => {
@@ -221,6 +223,7 @@ export function mountGlideIndicators(root) {
   };
 
   const sync = (settle = false) => {
+    if (disposed) return;
     const live = new Set();
     for (const cfg of GLIDE_HOSTS) {
       for (const host of root.querySelectorAll(cfg.host)) {
@@ -256,6 +259,8 @@ export function mountGlideIndicators(root) {
   sync(true);
 
   return () => {
+    disposed = true;
+    resettle += 1;
     observer.disconnect();
     resize?.disconnect();
     contentResize?.disconnect();
