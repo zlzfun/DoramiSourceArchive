@@ -12038,7 +12038,7 @@ input[type="radio"] {
     text-decoration: underline;
     text-decoration-color: rgba(var(--dorami-accent-rgb), 0.4);
     text-underline-offset: 3px;
-    word-break: break-all;
+    overflow-wrap: anywhere;   /* 先按词断,一个词比整行还长(裸 URL)才从中间折(issue #375) */
   }
   @media (hover: hover) { .markdown-body a:hover { text-decoration-color: currentColor; } }
   .markdown-body blockquote {
@@ -12100,6 +12100,7 @@ input[type="radio"] {
     word-break: keep-all;
     overflow-wrap: normal;
   }
+  .markdown-body :is(th, td) a { overflow-wrap: inherit; }   /* 单元格里的链接同样不逐字断 */
   .markdown-body hr {
     margin: 24px 0;
     border: none;
