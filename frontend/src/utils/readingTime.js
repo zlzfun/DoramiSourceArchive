@@ -9,7 +9,7 @@ const WORD = /[\p{L}\p{N}_]+(?:['’.,-][\p{L}\p{N}_]+)*/gu;
 
 // 方括号与圆括号都认一层嵌套。重复项之间总隔着一个括号,扫描遇到配不上的括号就停,不会反复回头。
 const LABEL = String.raw`\[([^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*)\]`;
-const TARGET = String.raw`\((?:<[^<>\n]*>|[^()\s]*(?:\([^()\s]*\)[^()\s]*)*)(?:\s+(?:"[^"]*"|'[^']*'))?\s?\)`;
+const TARGET = String.raw`\(\s{0,4}(?:<[^<>\n]*>|[^()\s]*(?:\([^()\s]*\)[^()\s]*)*)(?:\s+(?:"[^"]*"|'[^']*'))?\s{0,4}\)`;
 const REFERENCE = String.raw`\[[^\[\]\n]*\]`;
 const IMAGE = new RegExp(`!${LABEL}(?:${TARGET}|${REFERENCE})`, 'g');
 const LINK = new RegExp(`${LABEL}(?:${TARGET}|${REFERENCE})`, 'g');
@@ -19,7 +19,7 @@ const BARE_URL = /https?:\/\/[^\s<>()\u0080-\uffff]+/g;
 // 图片与链接不跨空行,逐段处理:一处没闭合的括号最多影响它自己那一段
 function readableText(markdown) {
   return markdown.split(/\n\s*\n/).map((block) => block
-    .replace(/\\[[\]()]/g, ' ')
+    .replace(/\\[[\]()]/g, '\\')   // 转义的括号不参与配对;留个反斜杠,地址不会从这里断开
     .replace(DEFINITION, ' ')
     .replace(IMAGE, ' ')
     .replace(LINK, '$1')

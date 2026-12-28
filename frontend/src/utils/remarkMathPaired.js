@@ -17,7 +17,15 @@ const AMOUNT_FIRST = /^\d[\d,.]*\s?(?:(?:[KMBT]|million|billion|trillion)\b|[-�
 const BRACKETED = /[({][^(){}]*[)}]/g;
 const CJK_TEXT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3001-\u303f\uff01-\uff0c\uff1a-\uff1f]/u;
 const WORDS = /[A-Za-z]{2}\s+[A-Za-z]{2}/;
+const FUNCTIONS = /(?:^|[^A-Za-z])(?:arg|max|min|log|ln|lg|exp|sin|cos|tan|lim|sup|inf|det|dim|mod|gcd|sgn|poly|polylog)(?![A-Za-z])/g;
 const OPENS_NEXT = /[([:/“‘]$|\s["'*_]+$/;
+
+// 去掉成对的括号(含嵌套)后还有中文 = 夹着正文
+function hasLooseCjk(text) {
+  let bare = text;
+  for (let depth = 0; depth < 4 && CJK_TEXT.test(bare); depth += 1) bare = bare.replace(BRACKETED, '');
+  return CJK_TEXT.test(bare);
+}
 
 // text = 两个 `$` 之间的原文;after = 收尾 `$` 之后(跳过空白)的第一个字符;gap = 中间有没有空白
 export function looksLikeMath(text, after, gap) {
@@ -30,9 +38,9 @@ export function looksLikeMath(text, after, gap) {
   if (/^\s|\s$/.test(text) || (digitAfter && !gap)) return false;
   // 金额区间第二个 `$` 后面留了空格(`$350M–$ 1B`)
   if (digitAfter && AMOUNT_FIRST.test(text)) return false;
-  // 夹着正文的不是公式:中文只能出现在括号里(`x_{最大}`、`P(下雨)`),不能有连着的两个英文词,
+  // 夹着正文的不是公式:中文只能出现在括号里(`x_{最大}`、`P(下雨)`),不能有连着的两个英文词(`log` / `max` 这类函数名不算),
   // 也不能停在开括号 / 引号 / 强调号上——那个 `$` 是后面公式的开头
-  return !CJK_TEXT.test(text.replace(BRACKETED, '')) && !WORDS.test(text) && !OPENS_NEXT.test(text);
+  return !hasLooseCjk(text) && !WORDS.test(text.replace(FUNCTIONS, ' ')) && !OPENS_NEXT.test(text);
 }
 
 function tokenizePair(effects, ok, nok) {

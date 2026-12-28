@@ -80,6 +80,16 @@ test('第二个金额前留了空格(含不换行空格)、全角数字、路径
   }
   assert.deepEqual(math('since $2 + 2 = 4$ 2026 and $6N$ 512'), ['2 + 2 = 4', '6N']);
   assert.deepEqual(math('概率 $P(下雨)$ 与 $x_{最大}$'), ['P(下雨)', 'x_{最大}']);
+  assert.deepEqual(math('给定 $P(下雨|x_{t})$ 时'), ['P(下雨|x_{t})']);
+  assert.deepEqual(math('约 $5 (合 36 元，另见$x$)'), ['x']);
+});
+
+test('不写反斜杠的函数名不算英文正文', () => {
+  for (const formula of ['O(n log log n)', 'O(mn log n)', 'x^*=arg max_x p(x)', 'a mod gcd(a, b)']) {
+    assert.deepEqual(math(`takes $${formula}$ time`), [formula]);
+  }
+  assert.deepEqual(math('$O(n log log n)$+$O(n)$'), ['O(n log log n)', 'O(n)']);
+  assert.deepEqual(math('from $5 per million tokens,plus$n$ more'), ['n']);
 });
 
 test('反斜杠按奇偶算:双反斜杠是换行命令,不是转义的 `$`', () => {

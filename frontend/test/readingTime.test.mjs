@@ -31,6 +31,8 @@ test('图片说明整段不计,多长都一样;链接文字照算', () => {
   assert.equal(readingMinutes(`${under}\n\n![${'说明'.repeat(900)}](a.png)`), 1);
   assert.equal(readingMinutes(`${under}\n\n![图][ref]`), 1);
   assert.equal(readingMinutes(`${under}\n\n![图 [一] 说明](a_(01).png "题注")`), 1);
+  assert.equal(readingMinutes(`${under}\n\n![说明]( https://a.test/image.png )`), 1);
+  assert.equal(readingMinutes(`${under}\n\n![说明](https://a.test/Foo_\\(2026\\).png)`), 1);
   assert.equal(readingMinutes(`${under}\n\n[字](https://a.test/x_(1) "题注")`), 2);
   assert.equal(readingMinutes(`${under}\n\n[字][ref]`), 2);
   assert.equal(readingMinutes(`${under}\n\n[^1]: 注`), 2);
