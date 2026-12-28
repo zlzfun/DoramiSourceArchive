@@ -5,6 +5,10 @@
 > `docs/frontend/conventions.md` / `docs/sources/curation_policy.md` 等活跃文档。
 > 按「故事」分组索引;文内常含 ☐/☑ 进度符,均为当时状态。
 
+## 列表选中指示器错位(2026-12,issue #373)
+
+- [issue-373-list-indicator.md](./issue-373-list-indicator.md) — 从早报打开文章时中栏选中底偏下、切过标题:根因与逐像素对数(行带 `content-visibility: auto`,指示器在列表刚挂上时按占位高度量位,行真正排版既不改 DOM 也不改外壳尺寸;§1)、修法(盯各宿主直接子元素的尺寸,整批首次回报当场重摆、其余推到下一帧,卸载后不再补摆;§2)、同类盘点(九个宿主同一路径,listFlip 记 backlog;§3)、为什么分两种时机(WebKit 的 ResizeObserver loop 对照;§4)、有意接受的边界(§5)、自测与两轮检视(§6)。
+
 ## 个人早报海报头条字重统一与慢网字体分片防跳(2026-12,issue #367)
 
 - [issue-367-brief-font-stability.md](./issue-367-brief-font-stability.md) — 外网 `1 Mbps` 小带宽下个人早报字体逐片变化与 `DisplayTitle` / `useTitleFit` 收尾折行跳排的三重根因诊断(§1)、四视图真字形样页拍板(`.bp-title` `900 → 600` + `300ms` 短预算门控与超时锁定回退栈;§2)、双方向回滚与旧 HTML 零 404 兼容设计(§3)、实现清单(99 条互不重叠的 `dorami-serif-600.css`、85 段真实 `cmap` 西文衬线覆盖表、单调选择代次 `choiceEpoch` 与 `projectReadyBriefEdition` 在途补译保护;§4),以及 Codex(`gpt-6.2-astra`)五轮协商式交叉检视闭环记录(§5)。
