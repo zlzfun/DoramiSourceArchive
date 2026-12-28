@@ -60,9 +60,50 @@ test('金额不占掉后面真公式的 `$`,中间的加粗与链接照常解析
   assert.deepEqual(math('costs \\$5 and \\$7, or $5 and \\$7'), []);
 });
 
+test('第二个金额的 `$` 不跟后面真公式的起始 `$` 配对,夹在中间的链接与代码还在', () => {
+  const link = '$350M to $1B [source](https://a.test) ($n=2$).';
+  assert.deepEqual(math(link), ['n=2']);
+  assert.equal(nodes(link, 'link').length, 1);
+  const code = 'Price: $10K–$25K. Run `$HOME`.';
+  assert.deepEqual(math(code), []);
+  assert.deepEqual(nodes(code, 'inlineCode').map((node) => node.value), ['$HOME']);
+  assert.deepEqual(math('价格 $5 / $25，随后以$O(n)$计算。'), ['O(n)']);
+  assert.deepEqual(math('$5 / $25 ($n=2$)'), ['n=2']);
+  assert.deepEqual(math('from $5 to $25, i.e. "$n=2$" or *$k$*'), ['n=2', 'k']);
+  assert.deepEqual(math('若$ x^2 $，则$y$。'), ['y']);
+  assert.deepEqual(math('| 价格 | 复杂度 |\n|---|---|\n| $5 / $25，随后以$O(n)$计算 | $m$ |'), ['O(n)', 'm']);
+});
+
+test('第二个金额前留了空格(含不换行空格)、全角数字、路径变量都不配', () => {
+  for (const line of ['$350M–$ 1B', '$350M–$\u00a01B', 'from $1M to US$ 2M', '输入$5、输出$２５', 'PATH="$HOME/.local/bin:$PATH"']) {
+    assert.deepEqual(math(line), [], line);
+  }
+  assert.deepEqual(math('since $2 + 2 = 4$ 2026 and $6N$ 512'), ['2 + 2 = 4', '6N']);
+  assert.deepEqual(math('概率 $P(下雨)$ 与 $x_{最大}$'), ['P(下雨)', 'x_{最大}']);
+});
+
+test('反斜杠按奇偶算:双反斜杠是换行命令,不是转义的 `$`', () => {
+  assert.deepEqual(math('$x\\\\$ end'), ['x\\\\']);
+  assert.deepEqual(math('$x\\$ end'), []);
+  assert.deepEqual(math('$x\\\\alpha$5'), []);
+  assert.deepEqual(math('$x\\alpha$5'), ['x\\alpha']);
+});
+
+test('重复注册、从已冻结的 processor 派生都不会漏掉判断', () => {
+  const base = unified().use(remarkParse).use(remarkMathPaired).freeze();
+  for (const parser of [base, base(), base().use(remarkMathPaired)]) {
+    const [paragraph] = parser.parse('$5 / $25').children;
+    assert.deepEqual(paragraph.children.map((node) => node.type), ['text']);
+  }
+});
+
 test('正文渲染与图片探测两条管线都用这一套,不再直接引 remark-math', () => {
   const view = readFileSync(new URL('../src/components/ReaderMarkdownView.jsx', import.meta.url), 'utf8');
   assert.match(view, /MARKDOWN_PLUGINS = \[[^\]]*\bremarkMathPaired\b/);
   assert.match(view, /\.use\(remarkMathPaired\)/);
   assert.doesNotMatch(view, /from 'remark-math'/);
+  // 论文渲染的验收脚本要与产品同一套,不然会误报通过
+  const script = readFileSync(new URL('../../scripts/validate_paper_render.mjs', import.meta.url), 'utf8');
+  assert.match(script, /remarkMathPaired\.js'/);
+  assert.doesNotMatch(script, /'remark-math'/);
 });

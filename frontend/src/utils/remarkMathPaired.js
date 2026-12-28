@@ -1,26 +1,45 @@
 // remark-math + 更严的单 `$` 配对(issue #375)。
 //
 // remark-math 把同一段里任意两个 `$` 配成一段行内公式,`$1.50 per million … $7.50`、`$5 / $25`、`$VAR and $EDITOR`
-// 都会被排成斜体公式。这里在配对那一刻先往前看一遍:不像公式就不配,`$` 留作普通字符,中间的加粗 / 链接照常解析,
-// 后面真公式的 `$` 也不会被占掉。规则同 Pandoc:起始 `$` 右边、收尾 `$` 左边不能是空白,收尾 `$` 后面不能紧跟数字。
-// 含 LaTeX 命令(`\alpha`)的放宽:后面可以是数字(`$\sim$10`),两侧可以留空(论文提取器会写出 `$\vert x\vert $`);
-// 只剩「左边空、右边紧跟数字」这种金额写法不配。
+// 都会被排成斜体公式。这里在配对那一刻先往前看一遍,由 `looksLikeMath` 判断:不像公式就不配,`$` 留作普通字符,
+// 中间的加粗 / 链接照常解析,后面真公式的 `$` 也不会被占掉。
 // `$$…$$` 不经这里判断,行为与 remark-math 相同。
 import remarkMath from 'remark-math';
 
 const DOLLAR = 36;
-const BACKSLASH = 92;
-// micromark 的字符码:null = 结尾,负数 = 换行 / 制表符,32 = 空格
-const isBlank = (code) => code === null || code < 0 || code === 32;
-const isDigit = (code) => code >= 48 && code <= 57;
-const isLatin = (code) => (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+const isBlank = (code) => code !== null && (code < 0 || /\s/.test(String.fromCharCode(code)));
+
+const COMMAND = /(?:^|[^\\])(?:\\\\)*\\[A-Za-z]/;
+const ESCAPED_END = /(?:^|[^\\])(?:\\\\)*\\$/;
+const LINK_OR_CODE = /`|\]\((?:https?:|\/|#)/i;
+const DIGIT_FIRST = /^\p{Nd}/u;
+const AMOUNT_FIRST = /^\d[\d,.]*\s?(?:(?:[KMBT]|million|billion|trillion)\b|[-–—~]\s*$)/i;
+const BRACKETED = /[({][^(){}]*[)}]/g;
+const CJK_TEXT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3001-\u303f\uff01-\uff0c\uff1a-\uff1f]/u;
+const WORDS = /[A-Za-z]{2}\s+[A-Za-z]{2}/;
+const OPENS_NEXT = /[([:/“‘]$|\s["'*_]+$/;
+
+// text = 两个 `$` 之间的原文;after = 收尾 `$` 之后(跳过空白)的第一个字符;gap = 中间有没有空白
+export function looksLikeMath(text, after, gap) {
+  if (ESCAPED_END.test(text) || LINK_OR_CODE.test(text)) return false;
+  const digitAfter = DIGIT_FIRST.test(after);
+  // 含 LaTeX 命令的放宽:后面可以是数字(`$\sim$10`),两侧可以留空(论文提取器会写出 `$\vert x\vert $`);
+  // 只剩「左边空、右边紧跟数字」这种金额写法不配
+  if (COMMAND.test(text)) return !(/\s$/.test(text) && digitAfter && !gap);
+  // 其余同 Pandoc:内侧不留空白,收尾后不紧跟数字
+  if (/^\s|\s$/.test(text) || (digitAfter && !gap)) return false;
+  // 金额区间第二个 `$` 后面留了空格(`$350M–$ 1B`)
+  if (digitAfter && AMOUNT_FIRST.test(text)) return false;
+  // 夹着正文的不是公式:中文只能出现在括号里(`x_{最大}`、`P(下雨)`),不能有连着的两个英文词,
+  // 也不能停在开括号 / 引号 / 强调号上——那个 `$` 是后面公式的开头
+  return !CJK_TEXT.test(text.replace(BRACKETED, '')) && !WORDS.test(text) && !OPENS_NEXT.test(text);
+}
 
 function tokenizePair(effects, ok, nok) {
   let opening = 0;
   let closing = 0;
-  let first = null;
-  let last = null;
-  let hasCommand = false;
+  let text = '';
+  let gap = false;
   return start;
 
   function start(code) {
@@ -34,9 +53,7 @@ function tokenizePair(effects, ok, nok) {
       opening += 1;
       return open;
     }
-    if (opening > 1) return accept(code);
-    first = code;
-    return inside(code);
+    return opening > 1 ? accept(code) : inside(code);
   }
 
   function inside(code) {
@@ -46,8 +63,7 @@ function tokenizePair(effects, ok, nok) {
       closing = 1;
       return close;
     }
-    if (last === BACKSLASH && isLatin(code)) hasCommand = true;
-    last = code;
+    text += code < 0 ? ' ' : String.fromCharCode(code);   // 负数 = 换行 / 制表符
     effects.consume(code);
     return inside;
   }
@@ -60,14 +76,19 @@ function tokenizePair(effects, ok, nok) {
     }
     // 与 remark-math 一致:连续几个 `$` 与起始个数不等时是内容,不是收尾
     if (closing > 1) {
-      last = DOLLAR;
+      text += '$'.repeat(closing);
       return inside(code);
     }
-    if (last === BACKSLASH) return nok(code);   // `\$` 是转义的美元号
-    const paired = hasCommand
-      ? !(isBlank(last) && isDigit(code))
-      : !isBlank(first) && !isBlank(last) && !isDigit(code);
-    return paired ? accept(code) : nok(code);
+    return beyond(code);
+  }
+
+  function beyond(code) {
+    if (isBlank(code)) {
+      effects.consume(code);
+      gap = true;
+      return beyond;
+    }
+    return looksLikeMath(text, code === null ? '' : String.fromCharCode(code), gap) ? accept(code) : nok(code);
   }
 
   function accept(code) {
@@ -79,8 +100,10 @@ function tokenizePair(effects, ok, nok) {
 const PAIR = { partial: true, tokenize: tokenizePair };
 
 export default function remarkMathPaired(options) {
+  const registered = this.data().micromarkExtensions?.length ?? 0;
   remarkMath.call(this, options);
-  const syntax = this.data().micromarkExtensions.find((extension) => extension?.text?.[DOLLAR]);
+  // 只改这一次注册进来的那份:从已有 processor 派生时,前面的扩展是复制来的
+  const syntax = this.data().micromarkExtensions.slice(registered).find((extension) => extension?.text?.[DOLLAR]);
   const mathText = syntax.text[DOLLAR];
   syntax.text = {
     ...syntax.text,
