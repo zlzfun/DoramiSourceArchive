@@ -84,7 +84,6 @@
 
 ## plans/ —— 活跃方案(☐ 进行中 / 排队中;落地后归档)
 
-- ☐ [plans/issue-373-list-indicator.md](./plans/issue-373-list-indicator.md) — **列表选中指示器错位(issue #373)**:行带 `content-visibility: auto`,指示器在列表刚挂上时按占位高度量位,行真正排版后没人叫它重摆;修法(盯各宿主直接子元素的尺寸,刚盯上那次当场重摆、之后推到下一帧)、WebKit 报错对照与自测。
 - ☐ [plans/issue-298-interest-governance.md](./plans/issue-298-interest-governance.md) — 候选治理、私有条件／话题匹配、审核通知与早报价值优先；持续验证已停止，当前为存量修复与提交整理，工程回归和语义质量分列。
 - ☐ [#313 公共日报跨天去重](plans/issue-313-cross-day-dedup.md) — 逐批取证、双侧事实与盲测验收门槛。
 - ☐ [plans/issue-254-qa-coverage.md](./plans/issue-254-qa-coverage.md) — 问答逐项覆盖、关键 ASR 歧义依据与冻结输入对照评测；语义验收进行中。
