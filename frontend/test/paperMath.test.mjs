@@ -4,7 +4,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import Markdown from 'react-markdown';
 import gfm from 'remark-gfm';
-import math from 'remark-math';
+import math from '../src/utils/remarkMathPaired.js';
 import katex from 'rehype-katex';
 import paperLayout from '../src/utils/remarkPaperLayout.js';
 import { excerptOf } from '../src/utils/readerText.js';

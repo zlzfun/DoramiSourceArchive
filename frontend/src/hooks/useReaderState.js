@@ -3,6 +3,7 @@ import { blockedInterestQuery, canFilterCustomInterests, resolveInterestNavigati
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useArticleTranslation } from './useArticleTranslation';
 import { looksChinese } from '../utils/readerText';
+import { readingMinutes } from '../utils/readingTime';
 import {
   Check,
   CheckCheck,
@@ -1602,12 +1603,10 @@ export function useReaderState({
     [activeArticle?.title, activeBody],
   );
 
-  // 样页 meta:约 N 字 · 阅读 X 分钟(正文到位后计算;中文阅读速率取 ~400 字/分)
+  // 署名行「阅读约 N 分钟」(正文到位后才算;口径见 utils/readingTime.js)
   const bodyStats = useMemo(() => {
-    if (!activeBody) return null;
-    const chars = activeBody.replace(/\s/g, '').length;
-    if (chars < 100) return null;
-    return { chars, minutes: Math.max(1, Math.round(chars / 400)) };
+    const minutes = readingMinutes(activeBody);
+    return minutes ? { minutes } : null;
   }, [activeBody]);
 
   // 三谓词面板下列表统一按到货序(收藏不再按收藏时间另排),日期分组恒开

@@ -7,11 +7,11 @@ import remarkParse from 'remark-parse';
 import remarkRehype from 'remark-rehype';
 import remarkGfm from 'remark-gfm';
 import remarkBreaks from 'remark-breaks';
-import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css';
 import { mediaProxyUrl, readerMediaProxyUrl } from '../api';
 import { latinLang } from '../utils/readerText';
+import remarkMathPaired from '../utils/remarkMathPaired';
 import remarkPaperLayout from '../utils/remarkPaperLayout';
 import remarkArticleImages from '../utils/remarkArticleImages';
 import { useLayer } from './layer/useLayer';
@@ -19,47 +19,15 @@ import { useCompactLayout } from '../hooks/useCompactLayout';
 import { distance, midpoint, pinchTransform, settleTransform } from '../utils/pinchZoom';
 
 // react-markdown 默认不渲染原始 HTML（无 rehype-raw），无 XSS 风险
-// remark-math + KaTeX:渲染正文里的 $...$ / $$...$$ LaTeX(学术型源如 Lil'Log
-// 公式密集，提取侧忠实保留 TeX 源码,渲染在此收口)。商业文章里的金额区间
-// 「$350M ... $1B」会被 remark-math 把两个货币符号误配成一段行内公式；在 AST
-// 里只把“带 M/B/亿等货币量级开头、闭合 $ 后紧跟第二个数字金额”的误配还原
-// 为文本，正常的 $E=mc^2$、$2 + 2 = 4$ 与块级公式继续交给 KaTeX；要求明确
-// 量级也避免把 `$2 + 2 = 4$ 2026` 这种数字公式 + 年份误判为金额区间。
-function remarkCurrencyRangeGuard() {
-  const currencyStart = /^\$\s*\d[\d,.]*\s?(?:[KMBT]\b|million\b|billion\b|trillion\b|万|亿)/i;
-  const secondAmount = /^\s*\d[\d,.]*(?:\s?(?:K|M|B|T|million|billion|trillion|万|亿))?\b/i;
-
-  return (tree, file) => {
-    const source = String(file.value || '');
-    const visit = (node) => {
-      if (!Array.isArray(node?.children)) return;
-      node.children = node.children.map((child) => {
-        if (child.type === 'inlineMath') {
-          const start = child.position?.start?.offset;
-          const end = child.position?.end?.offset;
-          if (Number.isInteger(start) && Number.isInteger(end)) {
-            const raw = source.slice(start, end);
-            if (currencyStart.test(raw) && secondAmount.test(source.slice(end))) {
-              return { type: 'text', value: raw };
-            }
-          }
-        }
-        visit(child);
-        return child;
-      });
-    };
-    visit(tree);
-  };
-}
-
-const MARKDOWN_PLUGINS = [remarkGfm, remarkBreaks, remarkMath, remarkCurrencyRangeGuard, remarkPaperLayout];
+// remarkMathPaired + KaTeX:渲染正文里的 $...$ / $$...$$ LaTeX(学术型源如 Lil'Log 公式密集,提取侧忠实保留
+// TeX 源码,渲染在此收口);金额与 shell 变量的 `$` 不配成公式,规则见 utils/remarkMathPaired.js。
+const MARKDOWN_PLUGINS = [remarkGfm, remarkBreaks, remarkMathPaired, remarkPaperLayout];
 
 const IMAGE_DETECT_PROCESSOR = unified()
   .use(remarkParse)
   .use(remarkGfm)
   .use(remarkBreaks)
-  .use(remarkMath)
-  .use(remarkCurrencyRangeGuard)
+  .use(remarkMathPaired)
   .use(remarkPaperLayout)
   .use(remarkRehype);
 

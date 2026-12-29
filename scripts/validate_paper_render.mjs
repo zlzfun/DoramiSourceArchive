@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
+import math from '../frontend/src/utils/remarkMathPaired.js';
 import paperLayout from '../frontend/src/utils/remarkPaperLayout.js';
 
 const require = createRequire(new URL('../frontend/package.json', import.meta.url));
@@ -13,7 +14,6 @@ const { renderToStaticMarkup } = require('react-dom/server');
 const { default: Markdown } = await import(require.resolve('react-markdown'));
 const { default: gfm } = await import(require.resolve('remark-gfm'));
 const { default: breaks } = await import(require.resolve('remark-breaks'));
-const { default: math } = await import(require.resolve('remark-math'));
 const { default: katex } = await import(require.resolve('rehype-katex'));
 const directory = process.argv[2];
 if (!directory) throw new Error('Provide the sample output directory');
