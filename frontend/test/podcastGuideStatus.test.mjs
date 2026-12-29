@@ -122,3 +122,9 @@ test('tts retry_wait is a warn stamp with the planned retry, apart from failure'
   }, THRESHOLDS);
   assert.equal(undated.tts.retryNote, '');
 });
+
+test('等待音频容量时保留中文导读的阅读入口', () => {
+  const guide = { status: 'retry_wait', audio_notice: '等待容量恢复' };
+  assert.equal(podcastListAvailabilityMeta({ premium_guide: guide }).kind, 'unavailable');
+  assert.equal(podcastListAvailabilityMeta({ premium_guide: { ...guide, blog_ready: true } }).kind, 'text');
+});

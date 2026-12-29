@@ -1048,8 +1048,8 @@ export function confirmOpmlImport(opml, urls) {
 }
 
 // ==================== 我的早报 / 显式兴趣 ====================
-export function fetchInterestCatalog({ q = '', cursor = 0, ...options } = {}) {
-  const query = new URLSearchParams({ q, cursor: String(cursor) });
+export function fetchInterestCatalog({ q = '', cursor = 0, browse = false, ...options } = {}) {
+  const query = new URLSearchParams({ q, cursor: String(cursor), ...(browse ? { browse: 'true' } : {}) });
   return request(`/reader/interests/catalog?${query}`, { ...options, errorMsg: '获取兴趣目录失败' });
 }
 

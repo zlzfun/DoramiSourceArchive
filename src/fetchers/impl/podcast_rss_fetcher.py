@@ -12,7 +12,6 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from xml.etree import ElementTree
 
-import feedparser
 import httpx
 
 from fetchers.impl.rss_fetcher import GenericRssFetcher
@@ -482,7 +481,7 @@ class GenericPodcastRssFetcher(GenericRssFetcher):
             timeout_seconds=settings.podcast.feed_timeout_seconds,
         )
 
-        parsed_feed = feedparser.parse(feed_bytes)
+        parsed_feed = self._parse_feed(feed_bytes)
         if parsed_feed.bozo:
             self.logger.warning(f"Podcast RSS 解析存在异常: {parsed_feed.bozo_exception}")
 

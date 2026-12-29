@@ -1115,7 +1115,7 @@ def load_custom_interest_candidates(
     frozen = {item.custom_interest_id: item for item in interests if item.custom_interest_id is not None}
     if not frozen:
         return []
-    matches = custom_interest_service.current_matches(session, username, condition_ids=frozen)
+    matches = custom_interest_service.current_matches(session, username, condition_ids=frozen, limit=None)
     by_article: dict[str, list] = {}
     for match, condition, article in matches:
         if condition.revision != frozen[condition.id].revision:

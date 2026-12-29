@@ -15,13 +15,14 @@ import datetime
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import case, func, or_
+from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
 from api import deps
 from api.sources import configured_source_content_type, row_shape
 from models.db import ArticleRecord, FetchRunRecord, SourceStateRecord
 from pipeline.progress import get_all_progress
+from services.source_watch import run_source_id, watch_sources
 from services.collection_nodes import source_management_catalog
 
 router = APIRouter(tags=["monitoring"])
@@ -170,6 +171,7 @@ def get_source_health(session: Session = Depends(deps.get_session)):
     for run in runs:
         runs_by_fetcher.setdefault(run.fetcher_id, []).append(run)
 
+    watches = watch_sources(session, fetchers)
     health_items = []
     for fetcher in fetchers:
         if fetcher.get("bound") is False:
@@ -204,6 +206,7 @@ def get_source_health(session: Session = Depends(deps.get_session)):
                 "ai_analysis_enabled", "feed_url", "parameters", "desc",
             ):
                 item[key] = fetcher.get(key)
+        item["watch"] = watches[fetcher["id"]]
         health_items.append(item)
     return sorted(health_items, key=lambda item: item["name"])
 
@@ -253,14 +256,7 @@ def get_fetch_runs(
     if fetcher_id:
         # SourceConfig 节点共用 generic_* 执行器，逻辑 source_id 保存在 params_json；
         # 节点页仍以自身 ID 跳转运行史，因此同时匹配执行器 ID 与逻辑源 ID。
-        # CASE 先守 json_valid，避免历史坏 JSON 让整个列表查询报 malformed JSON。
-        logical_source_id = case(
-            (
-                func.json_valid(FetchRunRecord.params_json) == 1,
-                func.json_extract(FetchRunRecord.params_json, "$.source_id"),
-            ),
-            else_=None,
-        )
+        logical_source_id = run_source_id()
         conditions.append(or_(
             FetchRunRecord.fetcher_id == fetcher_id,
             logical_source_id == fetcher_id,

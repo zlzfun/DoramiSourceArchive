@@ -177,7 +177,9 @@ def unified_filter(session, username, interests, kinds, *, tag_id=None, custom_i
     if 'tag' in kinds and custom_id is None:
         ids = [i for i in interests.followed if tag_id is None or i == tag_id]
         predicates.append(interest_filter_condition(ids))
-    if 'custom' in kinds and tag_id is None:
+    if 'custom' in kinds and tag_id is None and custom.has_active_conditions(session, username):
+        # 无 active 条件即无当前自定义命中(current_matches 对非 active 条件本来就恒空),
+        # 跳过整条 ACL 全源扫描 + 指纹核验;谓词缺省与空 IN 同结果(issue #196)。
         rows = custom.current_matches(session, username, condition_ids=[custom_id] if custom_id is not None else None,
                                       limit=None, snapshot_cache=cache)
         ids = sorted({article.id for _, _, article in rows})
@@ -233,7 +235,8 @@ def annotate_current(session, username, items, tags_by_article, interests, *, ca
     import json
     cache = cache if cache is not None else {}
     ids = [item['id'] for item in items]
-    matches = custom.current_matches(session, username, article_ids=ids, limit=None, snapshot_cache=cache) if username else []
+    matches = (custom.current_matches(session, username, article_ids=ids, limit=None, snapshot_cache=cache)
+               if username and custom.has_active_conditions(session, username) else [])
     custom_by_id = {}
     for match, condition, article in matches:
         raw = json.loads(match.evidence_json)

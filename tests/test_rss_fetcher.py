@@ -1192,3 +1192,21 @@ def test_openai_rendered_detail_preserves_interactive_demo_images():
             "https://openai.com/_next/static/immutable/media/neutral.webp",
             "https://openai.com/_next/static/immutable/media/thinking-bulb.webp",
         ]
+
+
+def test_http_200_challenge_is_not_a_successful_empty_feed():
+    import pytest
+    fetcher = ImportAiRssFetcher()
+    async def reply(*args, **kwargs):
+        return DummyResponse('<html><title>Just a moment</title><body>Access denied</body></html>')
+    fetcher._safe_get = reply
+    with pytest.raises(ValueError, match='解析失败'):
+        asyncio.run(fetcher._fetch_parsed_feed(None, fetcher.feed_url))
+
+
+def test_valid_empty_feed_remains_a_successful_observation():
+    fetcher = ImportAiRssFetcher()
+    async def reply(*args, **kwargs):
+        return DummyResponse('<rss version="2.0"><channel><title>Import AI</title></channel></rss>')
+    fetcher._safe_get = reply
+    assert not asyncio.run(fetcher._fetch_parsed_feed(None, fetcher.feed_url)).entries

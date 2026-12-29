@@ -1482,3 +1482,21 @@ def test_staging_handle_is_released_before_rename_and_unlink(monkeypatch, tmp_pa
     finally:
         sink.engine.dispose()
     assert seen["replace"] == 2 and seen["unlink"] >= 1
+
+
+def test_concurrent_outputs_exchange_reservations_for_actual_bytes(monkeypatch, tmp_path):
+    _, _, store = _setup_app(monkeypatch, tmp_path, max_bytes=len(WAV),
+                             total_quota_bytes=2 * len(WAV), minimum_free_bytes=0)
+    # Both workers finish producing distinct audio before either publishes.
+    with store.reserve_audio_output() as first, store.reserve_audio_output() as second:
+        for episode, hold, data in (("episode-1", first, WAV),
+                                    ("episode-2", second, WAV[:-1] + b"\x01")):
+            narration, _ = _narration_script(episode)
+            asset = store.import_bytes(
+                episode_id=episode, kind="digest_audio_zh", data=data, declared_mime="audio/wav",
+                narration_artifact_id=narration.id, narration_content_hash=narration.content_hash,
+                capacity_reservation=hold,
+            )
+            assert not hold.path.exists()
+            assert store.readable_path(asset).read_bytes() == data
+        assert store.reservable_bytes() == 0

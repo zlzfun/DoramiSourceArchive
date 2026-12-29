@@ -13,6 +13,7 @@
 
 ## 年表(一行一波;自 `CLAUDE.md` 迁入 2026-10-21,**新波次在此加一行**,L0 不再逐波改)
 
+- **阅读可用性与个人兴趣（2026-12-29，#196、#82、#373、#352、#298，3.72.0-alpha，PR 检视中）**。组合兴趣查询保留分页校验，播客导读生成前预留容量，来源区分无效响应与正常空源，缩放后选中底色对齐。新增兴趣案例、完整目录浏览和话题候选排序，偏好变化后沿用个人早报换版流程。
 - **列表选中指示器错位修复(issue #373,2026-12-28 用户目检放行、方案归档,开发版 3.72.0-alpha,纯前端)**:从个人早报 / 榜单打开文章时,中栏选中行的灰底(#301 第三批的滑动指示器)整体偏下、也更高,上沿切过标题——条目行带 `content-visibility: auto`,指示器在列表刚挂上时量到的是占位高度,行随后按真实高度排好既不改 DOM 也不改外壳尺寸,没有任何东西叫它重摆;长列表往上翻再翻回能偏出近 2000px。`utils/glideIndicators.js` 加一只 ResizeObserver 盯各宿主的直接子元素:刚盯上那次当场重摆(第一帧就对),之后的尺寸变化推到下一帧(当场读布局 WebKit 会报 ResizeObserver loop,同 #346)。详见下文「issue #373」与[归档方案](archive/issue-373-list-indicator.md)。
 - **MCP & Skill 实测调优:收藏夹多词并集检索、自定义兴趣按名兼容与工具提示词收敛(issue #368,2026-12-14,开发版 3.72.0-alpha,方案归档)**:基于 #362 本地 `deepseek-flash` × Streamable HTTP `/mcp` 8 场景双模端到端实测(裸 MCP 94.0/100、MCP+Skill 97.6/100)暴露的真实 Agent 交互摩擦点落地四项调优:① `list_favorites` 新增 `queries: list[str]` 多词中英并集检索(单串多词严格 `AND` 零命中自动回退子词并集,单 JSON 绑定参数 `json_each` + 确定性 `dorami_fav_searchable_cf` 覆盖归一化标题、经指纹校验的 `title_zh`/`social_zh`、可交付正文、AI 摘要与启用规范标签/别名,对 #41 受限 `fulltext`/`partial` 论文仅检索公开摘要以阻断全文布尔探测)及剔除隐藏源/含凭证源后的未过滤总收藏数 `total_unfiltered`,同步更新 `frontend/src/utils/mcpTools.js` 对账参数列表;② `query_interest_matches` 在 `tag_codes` 精确匹配当前用户启用中的自定义兴趣名称且 `include_custom=True` 时自动按 `condition_ids` 纳入该自定义兴趣并从 `unmatched_tag_codes` 移除,对尚待后台语义核验而暂无 `core` 命中的自定义兴趣输出 `pending_custom_interests` 与 `search_articles` 兜底提示(区分 `min_score` 过滤导致的 0 返回);③ 收敛 `get_my_preferences`(非个性化查询免前置陪跑调用)、`get_personal_brief`(`not_started` 明确每日早晨自动编排、禁据历史时间戳推测出刊时刻)与 `dorami-daily-brief/SKILL.md` 指引。无迁移、零同步流改动。详见下文「issue #368」与[归档方案](archive/issue-368-mcp-eval-polish.md)。
 - **个人早报海报头条改 600 字重与慢网字体分片防跳(issue #367,2026-12-14 用户目检放行、方案归档,开发版 3.72.0-alpha,纯前端)**:修复外网 `1 Mbps` 小带宽下打开个人早报后数秒内标题字体逐片变化与 `DisplayTitle` / `useTitleFit` 二次折行跳排——① 经四视图真字形样页对比拍板,早报海报头条 `.bp-title` 字重由全站唯一的 `900` 收敛为 `600`(全站字重彻底统一为 `400 / 600`,`typography.test.mjs` 移除 `900` 豁免并配反向对照),`index.html` 改引仅含 `600` 互不重叠声明的 `dorami-serif-600.css`(原位保留 `dorami-serif-v2.css` / `dorami-serif.css` 与全部 `.woff2` 兼容旧页、回滚与设计样页),零新增仓库二进制体积、冷载直减 `~450 KB` 字体请求并消除跨日头条独占字重漏片;② 新增 `frontend/src/utils/briefFontGate.js` 与 `PersonalBriefPage` 整页字体门控:按当期可见衬线字符集(含英文标题/原题溢出汉字跨族回补,并核对字体族已注册以防 W3C 未注册字体族 `check()` 恒真陷阱)在取数返回后给予 `300ms` 短等待预算——内存/磁盘缓存或快网预算内到齐则一步以思源宋体与最终折行上屏,超时则本屏早报及移动端长按预览卡 `BriefPeek` 锁定 `.is-font-fallback` 本地回退栈(阅读全程零换字、`useTitleFit` 跳过后台 `loadingdone` 重测零跳排),同时后台静默完成 `FontFaceSet.load` 暖满 1 年缓存供下次进入首帧直出。详见下文「issue #367」与[归档方案](archive/issue-367-brief-font-stability.md)。
@@ -191,6 +192,14 @@
 - **裸机部署回滚(issue #126,2026-09-21,待发布)**:裸机路径改「运行副本版本化」release 形态 + 锁内事务 + 两级健康门告警(不自动回滚)+ `./deploy.sh --rollback`(树外固化执行体,DB 按目标上下文迁移计划分流,`--restore-db` 显式恢复,只回一代)+ 收养 + `--code` / `--status` / `--discard-txn`;extras 钉版 `docker/requirements-crawl4ai.txt`;方案 `docs/archive/baremetal-rollback-plan.md`(codex 四轮设计检视 + §9 实现记录),手册 `docs/ops/deploy-baremetal.md`,桩测试 `tests/test_deploy_baremetal.py`。
 - **Podcast(issue #7 P0–P0.2)**:`source_type=podcast` → `generic_podcast_rss`,单集复用 `ArticleRecord` + `extensions_json`,只解析 enclosure 元数据不下载音频;36 节目策展目录 `services.podcast_catalog` 启动幂等安装、进普通采集任务不设源级开关;边界与后续见 `docs/archive/podcast-wave-plan.md`。
 
+
+## 阅读可用性与个人兴趣（2026-12-29，本地集成）
+
+基于主干 `5ff14d1d`，保留 #374 的尺寸监听。选中底色从视口换回宿主布局坐标，避免 CSS 缩放二次生效。无启用的自定义兴趣时，分页校验只读 ID 和两列时间。有启用条件时仍校验全文证据，复用有序结果分页。未删减分面、计数或访问控制。
+
+导读音频复用文件锁和容量标记，在付费前预留，在登记音频的同一临界区释放。普通 RSS 和播客共用响应有效性判断。管理端按逻辑来源汇总异常，分别核算每个计划的到期时间。操作、恢复和回退见[运行手册](./ops/runbook.md)。
+
+兴趣案例仅填入新草稿。修改、停用、删除后登记早报换版意向，预览和无变化的保存不触发。候选排序、普通用户对照和实测边界见[兴趣方案 §9.23](./plans/issue-298-interest-governance.md)。普通读者及管理员桌面、手机流程已在隔离环境验证。无数据库迁移、依赖变更或版本变更，未部署。
 
 ## issue #373 列表选中指示器按占位尺寸摆位,行真正排版后错位(分支 `feat/issue-373-list-indicator`,开发版 3.72.0-alpha,纯前端)
 

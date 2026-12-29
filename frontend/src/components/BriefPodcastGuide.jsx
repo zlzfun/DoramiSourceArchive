@@ -112,7 +112,7 @@ function GuideButton({ articleId, sourceName, guest, showToast }) {
       aria-label={action.kind === 'play' ? `${action.label}，AI 生成` : action.label}
       aria-pressed={action.kind === 'play' ? playing : undefined}
       aria-disabled={busy || action.kind === 'unavailable' ? true : undefined}
-      title={error || (article?.podcast?.premium_guide?.status === 'failed' ? '上次导读生成未完成，可重新请求' : undefined)}
+      title={error || article?.podcast?.premium_guide?.audio_notice || (article?.podcast?.premium_guide?.status === 'failed' ? '上次导读生成未完成，可重新请求' : undefined)}
       onClick={activate}
       onTouchStart={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.stopPropagation()}

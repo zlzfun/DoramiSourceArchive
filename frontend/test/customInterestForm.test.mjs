@@ -67,3 +67,19 @@ test('orphan or blank example asks for an explicit edit instead of silently drop
   form.requirement = '匹配说明'; form.negativeExamples = [' '];
   assert.throws(() => customInterestBody(form), /填写排除示例/);
 });
+
+test('all seven examples are editable topics and distinguish 3D assets from science models', async () => {
+  const { CUSTOM_INTEREST_EXAMPLES } = await import('../src/utils/customInterestExamples.js');
+  assert.equal(CUSTOM_INTEREST_EXAMPLES.length, 7);
+  for (const example of CUSTOM_INTEREST_EXAMPLES) {
+    const form = { ...customInterestForm(), name: example.name, requirement: example.requirement };
+    const body = customInterestBody(form);
+    assert.equal(body.status, 'active');
+    assert.equal(body.condition.match_mode, 'topic');
+    assert.deepEqual(customInterestBody(customInterestForm({ ...body, id: 7, revision: 1 })).condition, body.condition);
+  }
+  const mesh = CUSTOM_INTEREST_EXAMPLES.find((x) => x.id === '3d').requirement;
+  const science = CUSTOM_INTEREST_EXAMPLES.find((x) => x.id === 'science').requirement;
+  assert.match(mesh, /网格/); assert.match(mesh, /排除.*科学/);
+  assert.match(science, /验证或实验/); assert.match(science, /排除.*网格/);
+});

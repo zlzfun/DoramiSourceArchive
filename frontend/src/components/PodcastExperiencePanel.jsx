@@ -70,6 +70,7 @@ export default function PodcastExperiencePanel({ article, showTranslation = fals
           <span>来源方提供</span>
         </div>
       )}
+      {podcast.premium_guide?.audio_notice && <p role="status" className="tiny-meta">{podcast.premium_guide.audio_notice}</p>}
       {!guideOn && children}
       <div data-ai-translation-excluded="true">
         {/* 键只在导读稿就绪那一次翻转:停留本页时导读稿生成完成,面板重挂载取回新文字(否则正文区是空的) */}

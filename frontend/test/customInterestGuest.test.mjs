@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import React from 'react';
 import { transformWithOxc } from 'vite';
 import { requestLogin, LOGIN_REQUIRED_EVENT } from '../src/utils/loginPrompt.js';
+import { CUSTOM_INTEREST_EXAMPLES } from '../src/utils/customInterestExamples.js';
 import { customInterestBody, customInterestForm } from '../src/utils/customInterestForm.js';
 
 // Exercise actual handlers with inert hooks, without a DOM or network.
@@ -16,7 +17,7 @@ function mount(guest, existing = false) {
   const values = existing ? [[item], item, { ...customInterestForm(), name: item.name, groups: ['Agent'] }, true] : [];
   const api = (name) => async () => { calls.push(name); return { custom_items: [], item, items: [] }; };
   const bindings = {
-    React, Plus: 'i', X: 'i', Modal: 'modal', requestLogin, customInterestBody, customInterestForm,
+    CUSTOM_INTEREST_EXAMPLES, React, Plus: 'i', X: 'i', Modal: 'modal', requestLogin, customInterestBody, customInterestForm,
     useRef: (value) => ({ current: value }),
     useEffect: (effect) => effect(),
     useState: (initial) => {

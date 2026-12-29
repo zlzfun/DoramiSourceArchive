@@ -111,6 +111,9 @@ export default function InterestPage({
   const [saveState, setSaveState] = useState('idle'); // idle | saving | saved | error
   const [query, setQuery] = useState('');
   const [searchCatalog, setSearchCatalog] = useState(null);
+  const [browseCursor, setBrowseCursor] = useState(0);
+  const [browseBusy, setBrowseBusy] = useState(false);
+  const browseRequest = useRef(null);
   const [searchBusy, setSearchBusy] = useState(false);
   const effectiveQuery = externalQuery != null ? externalQuery : query;
   const needle = effectiveQuery.trim();
@@ -138,6 +141,8 @@ export default function InterestPage({
   useEffect(() => {
     const controller = new AbortController();
     setCatalog(null);
+    setBrowseCursor(0);
+    setBrowseBusy(false);
     setError('');
     // 先等在途的保存(含上一实例的卸载冲刷)落定,再读服务端选择集——否则读到冲刷前的旧集
     flushPendingInterestSaves().then(() => Promise.all([
@@ -150,6 +155,7 @@ export default function InterestPage({
       const knownItems = new Map((catalogData.items || []).map((tag) => [keyOf(tag), tag]));
       chosen.forEach((tag) => knownItems.set(keyOf(tag), tag));
       setCatalog({ ...catalogData, items: [...knownItems.values()] });
+      setBrowseCursor(0); setBrowseBusy(false);
       // 只收目录里存在的标签(codex 检视 P2):被管理员下架/取消可选的旧选择目录不再返回,
       // 却仍在 /interests 里;带着它整套替换会被后端整次 400,读者什么都改不了。
       // 目录对已选标签「落榜仍保留」,故不在目录里的只可能是失效项,静默剔除。
@@ -164,7 +170,7 @@ export default function InterestPage({
     }).catch((err) => {
       if (err.name !== 'AbortError') setError(err.message || '加载兴趣设置失败，请重试');
     });
-    return () => controller.abort();
+    return () => { controller.abort(); browseRequest.current?.abort(); };
   }, [reloadKey]);
 
   useEffect(() => {
@@ -187,6 +193,26 @@ export default function InterestPage({
     }, 250);
     return () => { window.clearTimeout(timer); controller.abort(); };
   }, [needle]);
+
+  const loadMoreCatalog = async () => {
+    if (browseBusy || browseCursor === null) return;
+    const controller = new AbortController();
+    browseRequest.current = controller;
+    setBrowseBusy(true);
+    try {
+      const result = await fetchInterestCatalog({ browse: true, cursor: browseCursor, signal: controller.signal });
+      if (controller.signal.aborted) return;
+      setCatalog((previous) => {
+        const merged = new Map((previous?.items || []).map((tag) => [keyOf(tag), tag]));
+        result.items.forEach((tag) => merged.set(keyOf(tag), tag));
+        const items = [...merged.values()];
+        return { ...previous, items, facets: Object.fromEntries(KINDS.map((kind) => [kind, items.filter((tag) => tag.kind === kind)])) };
+      });
+      setBrowseCursor(result.next_cursor);
+      setExpanded(Object.fromEntries(KINDS.map((kind) => [kind, true])));
+    } catch (err) { if (err.name !== 'AbortError') showToastRef.current?.(err.message, 'error'); }
+    finally { if (!controller.signal.aborted) setBrowseBusy(false); }
+  };
 
   const loadMoreSearch = async () => {
     if (!searchCatalog?.next_cursor || searchBusy) return;
@@ -331,7 +357,8 @@ export default function InterestPage({
     return total > visible ? `${visible} / ${total}` : visible;
   };
   const customNode = <CustomInterestPanel guest={guest} onSaved={onSaved} showToast={showToast} />;
-  const searchMoreNode = needle && (searchBusy ? <div className="brief-state" role="status">搜索中…</div>
+  const searchMoreNode = !needle ? (catalog && browseCursor !== null && <button type="button" className="interest-more"
+    disabled={browseBusy} onClick={loadMoreCatalog}>{browseBusy ? '读取中…' : browseCursor === 0 ? '浏览全部兴趣' : '继续浏览兴趣'}</button>) : (searchBusy ? <div className="brief-state" role="status">搜索中…</div>
     : searchCatalog?.next_cursor && <button type="button" className="interest-more" onClick={loadMoreSearch}>加载更多</button>);
   const sectionOf = (kind) => {
     const all = facets[kind] || [];

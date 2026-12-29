@@ -913,6 +913,7 @@ export default function FetchTab({ isActive = true, availableFetchers, showToast
           <span className="board-node-id">
             <span className="board-node-name" title={fetcher.name}>
               <span className="board-node-name-text">{fetcher.name}</span>
+              {health?.watch?.alert && <span className="stamp stamp-warn" title={health.watch.recovery}>{health.watch.label}</span>}
               {/* 信息角色已由所在分组的组头承担,行上不再重复挂胶囊(同一信息画两遍即噪声) */}
               {/* 观察期:新节点批次质量验收转正前的集中观察标记(不进每日自动采集) */}
               {fetcher.admission_status === 'incubating' && (
@@ -1198,6 +1199,14 @@ export default function FetchTab({ isActive = true, availableFetchers, showToast
           </div>
 
           <div className="inspector-body">
+            {health?.watch && <dl className="inspector-facts">
+              <div><dt>来源看护</dt><dd>{health.watch.label}</dd></div>
+              <div><dt>调度状态</dt><dd>{{ scheduled: '已调度', not_scheduled: '未调度', disabled: '已停用', missed_schedule: '应跑未跑', invalid_schedule: '调度无效' }[health.watch.schedule_status] || '—'}</dd></div>
+              <div><dt>连续无新增</dt><dd>{health.watch.empty_streak}</dd></div>
+              <div><dt>最近新增</dt><dd>{health.watch.last_content_at ? formatDateTime(health.watch.last_content_at) : '—'}</dd></div>
+              {health.watch.overdue_jobs.map((job) => <div key={job.job_id}><dt>任务 {job.job_id} 应运行</dt><dd>{formatDateTime(job.due_at)}</dd></div>)}
+              {health.watch.recovery && <div><dt>建议操作</dt><dd>{health.watch.recovery}</dd></div>}
+            </dl>}
             {fetcher.desc && <p className="inspector-desc">{fetcher.desc}</p>}
 
             {/* 系统源:内容由生成流程产出,开关、定时、往期都在「生成流程」页(issue #72) */}
@@ -1299,6 +1308,12 @@ export default function FetchTab({ isActive = true, availableFetchers, showToast
         </div>
 
         <div className="inspector-body">
+          {health?.watch && <dl className="inspector-facts">
+            <div><dt>来源看护</dt><dd>{health.watch.label}</dd></div>
+            <div><dt>连续无新增</dt><dd>{health.watch.empty_streak}</dd></div>
+            <div><dt>最近新增</dt><dd>{health.watch.last_content_at ? formatDateTime(health.watch.last_content_at) : '—'}</dd></div>
+            {health.watch.overdue_jobs.map((job) => <div key={job.job_id}><dt>任务 {job.job_id} 应运行</dt><dd>{formatDateTime(job.due_at)}</dd></div>)}
+          </dl>}
           {fetcher.desc && <p className="inspector-desc">{fetcher.desc}</p>}
 
           {fetcher.base_url && (

@@ -56,6 +56,16 @@ PREMIUM_STAGES = (
 )
 
 
+def _output_store(sink, tmp_path, *, quota=10 * 1024 * 1024, free=100 * 1024 * 1024):
+    return PodcastArtifactStore(
+        sink.engine, tmp_path / 'output', max_bytes=1024 * 1024,
+        total_quota_bytes=quota, minimum_free_bytes=0,
+        staging_ttl_seconds=60, allowed_mime_types=('audio/wav',),
+        disk_usage_provider=lambda _: (free, 0, free),
+        probe_runner=lambda *_a, **_kw: subprocess.CompletedProcess(
+            [], 0, stdout='{"streams":[{"codec_type":"audio","duration":"1"}]}', stderr=''))
+
+
 def _external_config() -> PodcastConfig:
     return PodcastConfig(
         installation="external",
@@ -215,7 +225,7 @@ def test_tts_cache_preflight_blocks_before_text_generation(tmp_path):
 
     with pytest.raises(BailianSpeechError, match="tts_receipt_cache_full"):
         asyncio.run(run_premium_guide(
-            sink.engine, None, episode_id="episode-force", config=_external_config(),
+            sink.engine, _output_store(sink, tmp_path), episode_id="episode-force", config=_external_config(),
             text_provider=NoText(), tts_provider=NoTts(), selection_override=True,
         ))
     with Session(sink.engine) as session:
@@ -251,7 +261,7 @@ def test_tts_cache_is_checked_again_before_the_narration_is_written(tmp_path):
 
     with pytest.raises(BailianSpeechError, match="tts_receipt_cache_full"):
         asyncio.run(run_premium_guide(
-            sink.engine, None, episode_id="episode-force", config=_external_config(),
+            sink.engine, _output_store(sink, tmp_path), episode_id="episode-force", config=_external_config(),
             text_provider=NoNarration(), tts_provider=FullOnSecondCheck(), selection_override=True,
         ))
     assert len(checks) == 2
@@ -296,7 +306,7 @@ def test_only_capacity_and_monthly_budget_errors_enter_retry_wait(tmp_path, code
 
     with pytest.raises(BailianSpeechError, match=code):
         asyncio.run(run_premium_guide(
-            sink.engine, None, episode_id="episode-force", config=_external_config(),
+            sink.engine, _output_store(sink, tmp_path), episode_id="episode-force", config=_external_config(),
             text_provider=TextProvider(), tts_provider=Boom(),
             budget_wait=True,  # 巡检拉起的自动运行
         ))
@@ -930,7 +940,7 @@ def test_explicit_runs_fail_for_good_on_an_exhausted_budget_instead_of_waiting(t
 
     with pytest.raises(BailianSpeechError, match="tts_monthly_budget_exceeded"):
         asyncio.run(run_premium_guide(
-            sink.engine, None, episode_id="episode-force", config=config,
+            sink.engine, _output_store(sink, tmp_path), episode_id="episode-force", config=config,
             text_provider=TextProvider(), tts_provider=OutOfBudget(),
             selection_override=forced,
         ))
@@ -2222,3 +2232,80 @@ def test_authority_probe_survives_a_missing_index(tmp_path, monkeypatch, capture
             tails = guides._artifact_tails(session, ["transcript-force"])
     assert tails["transcript-force"].authority_id == "test-authority"
     assert any("no_such_index" in record.getMessage() for record in logged)
+
+
+@pytest.mark.parametrize('shortage,code', [('quota', 'podcast_audio_quota_full'), ('disk', 'podcast_audio_disk_full')])
+def test_output_capacity_blocks_all_paid_work_and_recovers_one_episode(tmp_path, shortage, code):
+    from services.podcast_artifacts import PodcastArtifactStorageFull
+    sink = DatabaseStorage(f"sqlite:///{tmp_path / 'output-preflight.db'}")
+    _seed_force_candidate(sink)
+    store = _output_store(sink, tmp_path, quota=1 if shortage == 'quota' else 10 * 1024 * 1024,
+                          free=1 if shortage == 'disk' else 100 * 1024 * 1024)
+
+    class CountingText(TextProvider):
+        calls = 0
+        async def create_blog(self, **kwargs):
+            self.calls += 1
+            return await super().create_blog(**kwargs)
+    class CountingTts(TtsProvider):
+        calls = 0
+        async def synthesize(self, text):
+            self.calls += 1
+            return await super().synthesize(text)
+    text, tts = CountingText(), CountingTts()
+    args = dict(episode_id='episode-force', config=_external_config(), text_provider=text,
+                tts_provider=tts, selection_override=True)
+    with pytest.raises(PodcastArtifactStorageFull):
+        asyncio.run(run_premium_guide(sink.engine, store, **args))
+    assert (text.calls, tts.calls) == (0, 0)
+    assert _force_guide(sink)['error_code'] == code
+    assert list((store.root / '.incoming').glob('*.reserve')) == []
+    store.total_quota_bytes = 10 * 1024 * 1024
+    store._disk_usage_provider = lambda _: (100 * 1024 * 1024, 0, 100 * 1024 * 1024)
+    result = asyncio.run(run_premium_guide(sink.engine, store, **args))
+    audio = store.get(result['audio_artifact_id'])
+    assert audio.status == 'published' and store.is_intact(audio)
+    assert (text.calls, tts.calls) == (1, 1)
+    assert _force_guide(sink)['failure_history'][-1]['code'] == code
+    # Full storage must never disable a usable existing publication.
+    store.total_quota_bytes = 1
+    assert asyncio.run(run_premium_guide(sink.engine, store, **args))['audio_artifact_id'] == audio.id
+    assert (text.calls, tts.calls) == (1, 1)
+
+
+def test_output_capacity_reservations_are_shared_across_store_instances(tmp_path):
+    from services.podcast_artifacts import PodcastArtifactStorageFull
+    sink = DatabaseStorage(f"sqlite:///{tmp_path / 'reservations.db'}")
+    first = _output_store(sink, tmp_path, quota=1024 * 1024)
+    second = _output_store(sink, tmp_path, quota=1024 * 1024)
+    with first.reserve_audio_output() as ticket:
+        assert ticket.path.exists()
+        with pytest.raises(PodcastArtifactStorageFull):
+            with second.reserve_audio_output():
+                pytest.fail('two suppliers cannot spend the same headroom')
+    with second.reserve_audio_output() as ticket:
+        assert ticket.path.exists()
+    assert second.reservable_bytes() == 1024 * 1024
+
+
+def test_reader_capacity_notice_never_exposes_diagnostics():
+    from api.articles_view import _podcast_projection
+    extensions = {'audio_url': 'https://example.test/original.mp3', 'premium_guide': {
+        'status': 'retry_wait', 'error_code': 'podcast_audio_quota_full',
+        'error': '/private/path supplier secret', 'failure_history': [{'message': 'private'}]}}
+    result = _podcast_projection(extensions, published_text_kinds={'digest_blog_zh'})
+    assert result['audio_url'] == extensions['audio_url']
+    assert result['premium_guide']['blog_ready'] and not result['premium_guide']['audio_ready']
+    assert '容量恢复' in result['premium_guide']['audio_notice']
+    assert 'private' not in json.dumps(result)
+
+
+def test_reader_notice_does_not_promise_missing_audio_or_hide_retryable_failures():
+    from api.articles_view import _podcast_projection
+    guide = {"status": "failed", "error_code": "http_400:InvalidParameter"}
+    projection = _podcast_projection({"premium_guide": guide})
+    assert "配置待修复" in projection["premium_guide"]["audio_notice"]
+    assert "原节目" not in projection["premium_guide"]["audio_notice"]
+    assert "阅读中文导读" not in projection["premium_guide"]["audio_notice"]
+    guide["error_code"] = "http_429"
+    assert "audio_notice" not in _podcast_projection({"premium_guide": guide})["premium_guide"]

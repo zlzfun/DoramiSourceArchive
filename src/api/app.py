@@ -4037,10 +4037,10 @@ def classify_error(error: Exception | str | None) -> str:
         return "configuration_error"
     if "timeout" in message or "connect" in message or "network" in message:
         return "network_error"
-    if "http" in message or "status" in message:
-        return "http_error"
     if "parse" in message or "解析" in message:
         return "parse_error"
+    if "http" in message or "status" in message:
+        return "http_error"
     return error.__class__.__name__ if isinstance(error, Exception) else "runtime_error"
 
 

@@ -38,3 +38,11 @@ test('unreadable state offers read-only recovery, never a speculative paid reque
   assert.equal(briefGuideAction({ podcast: { condensed_audio_url: '/old.wav' } }, { error: 'offline' }).kind, 'refresh');
   assert.equal(briefGuideAction({ id: 'no-longer-a-podcast' }).kind, 'unavailable');
 });
+
+test('等待扩容时只检查状态，恢复后可播放，普通失败仍可重试', () => {
+  const podcast = { premium_guide: { status: 'retry_wait', audio_notice: '等待容量恢复' } };
+  assert.equal(briefGuideActive({ podcast }), false);
+  assert.equal(briefGuideAction({ podcast }).kind, 'refresh');
+  assert.equal(briefGuideAction({ podcast: { ...podcast, condensed_audio_url: 'https://example.test/guide.mp3' } }).kind, 'play');
+  assert.equal(briefGuideAction({ podcast: { premium_guide: { status: 'failed' } } }).kind, 'request');
+});

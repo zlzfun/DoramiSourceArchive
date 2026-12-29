@@ -8,10 +8,25 @@
 .custom-interest-editor .form-input { width: 100%; min-height: 44px; font-size: 1rem; }
 .custom-interest-group { display: flex; align-items: end; gap: .5rem; }
 .custom-interest-group label { flex: 1; min-width: 0; }
-.custom-interest-actions { display: flex; justify-content: flex-end; gap: .5rem; }
+.custom-interest-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; align-items: center; gap: .5rem; }
 .custom-interest-actions button, .custom-interest-editor .icon-button { min-height: 44px; min-width: 44px; }
 .custom-interest-preview { display: flex; flex-direction: column; gap: .75rem; }
 .custom-interest-preview > div:not(.brief-sec-head) { display: flex; justify-content: space-between; gap: 1rem; color: var(--dorami-ink-2); }
 .custom-interest-preview strong { flex-shrink: 0; font-weight: 600; }
 
 .custom-interest-entry { display: flex; align-items: center; gap: .5rem; max-width: 100%; flex-wrap: wrap; }
+
+.custom-interest-advanced { display: flex; flex-direction: column; gap: 1rem; padding-top: 1rem; }
+.custom-interest-editor summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; }
+/* 长预览和多组规则都在弹窗内滚动，提交操作始终可达。 */
+.custom-interest-editor > .custom-interest-actions:last-child {
+  position: sticky;
+  bottom: -1.25rem;
+  padding-block: .75rem 1.25rem;
+  margin-bottom: -1.25rem;
+  background: var(--dorami-surface);
+}
+.custom-interest-editor { scroll-padding-block-end: 5rem; }
+.custom-interest-editor summary::before { content: '▸'; margin-inline-end: .5rem; }
+.custom-interest-editor details[open] > summary::before { content: '▾'; }
+.custom-interest-preview span { overflow-wrap: anywhere; }

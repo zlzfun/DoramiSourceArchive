@@ -576,6 +576,11 @@ def _serialize_state(state: _EpisodeState, *, threshold: float) -> dict[str, Any
         "tts_status": guide_status,
         "tts_status_label": TTS_STATUS_LABELS[guide_status],
         "tts_error": guide_error,
+        "tts_error_code": str(guide.get("error_code") or ""),
+        "tts_failure_history": [
+            {key: str(event.get(key) or "")[:120] for key in ("at", "stage", "code")}
+            for event in (guide.get("failure_history") or [])[-8:] if isinstance(event, dict)
+        ] if isinstance(guide.get("failure_history"), list) else [],
         "tts_next_retry_at": str(guide.get("next_retry_at") or ""),
         "tts_failed_stage": str(guide.get("failed_stage") or ""),
         "tts_forced": tts_forced,

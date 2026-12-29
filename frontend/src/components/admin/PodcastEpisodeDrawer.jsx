@@ -192,6 +192,13 @@ export default function PodcastEpisodeDrawer({
                       );
                     })}
                     {meta.tts.retryNote && <span className="tiny-meta drawer-line">{meta.tts.retryNote}</span>}
+                    {item.tts_error_code && <span className="tiny-meta drawer-line">{item.tts_error_code}</span>}
+                    {item.tts_failure_history?.length > 0 && <details>
+                      <summary>最近失败记录</summary>
+                      {item.tts_failure_history.map((failure, index) => <div key={`${failure.at}-${index}`} className="tiny-meta">
+                        {formatStamp(failure.at)} · {failure.stage || '导读'} · {failure.code || '未分类'}
+                      </div>)}
+                    </details>}
                     {meta.tts.error && <span className="tiny-meta drawer-line" title={meta.tts.error}>{meta.tts.error}</span>}
                   </dd>
                 </dl>

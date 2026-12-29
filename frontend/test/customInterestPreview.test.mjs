@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import React from 'react';
 import { transformWithOxc } from 'vite';
+import { CUSTOM_INTEREST_EXAMPLES } from '../src/utils/customInterestExamples.js';
 import { customInterestBody, customInterestForm } from '../src/utils/customInterestForm.js';
 import { canFilterCustomInterests } from '../src/utils/readerInterestQuery.js';
 
@@ -24,7 +25,7 @@ function text(element) {
 function harness(props = {}, item = saved) {
   const states = [[item]], refs = [], pending = [], saves = [], effects = [];
   let stateIndex = 0, refIndex = 0, mounted = false;
-  const bindings = { React, Plus: 'i', X: 'i', Modal: 'modal', customInterestBody, customInterestForm, canFilterCustomInterests,
+  const bindings = { CUSTOM_INTEREST_EXAMPLES, React, Plus: 'i', X: 'i', Modal: 'modal', customInterestBody, customInterestForm, canFilterCustomInterests,
     requestLogin: () => { throw new Error('unexpected guest'); },
     useState: (initial) => {
       const slot = stateIndex++;
@@ -59,10 +60,10 @@ test('semantic preview shows candidates awaiting verification, including an empt
   const request = h.button('预览').props.onClick();
   assert.deepEqual(h.pending[0].body.condition.semantic_intent, saved.condition.semantic_intent);
   h.pending[0].resolve(semantic('科研文章')); await request;
-  assert.match(text(h.render()), /待语义核验/); assert.match(text(h.render()), /词组候选/);
+  assert.match(text(h.render()), /候选内容 · 尚未确认命中/); assert.match(text(h.render()), /词组候选/);
   assert.doesNotMatch(text(h.render()), /核心议题|仅提及|暂无匹配内容/);
   const empty = h.button('预览').props.onClick(); h.pending[1].resolve(semantic()); await empty;
-  assert.match(text(h.render()), /待语义核验/); assert.doesNotMatch(text(h.render()), /暂无匹配内容/);
+  assert.match(text(h.render()), /候选内容 · 尚未确认命中/); assert.doesNotMatch(text(h.render()), /暂无匹配内容/);
 });
 
 test('editing clears preview and ignores an older response without unlocking a newer request', async () => {
@@ -76,7 +77,7 @@ test('editing clears preview and ignores an older response without unlocking a n
   h.pending[1].resolve(semantic('新结果')); await current;
   assert.match(text(h.render()), /新结果/);
   h.field('排除词组').props.onChange({ target: { value: '招聘' } });
-  assert.doesNotMatch(text(h.render()), /新结果|待语义核验/);
+  assert.doesNotMatch(text(h.render()), /新结果|候选内容 · 尚未确认命中/);
 });
 
 test('closed or reopened editor ignores obsolete preview failures', async () => {
@@ -85,7 +86,7 @@ test('closed or reopened editor ignores obsolete preview failures', async () => 
   h.button('添加').props.onClick();
   h.pending[0].reject(new Error('obsolete failure')); await request;
   assert.doesNotMatch(text(h.render()), /obsolete failure/);
-  assert.equal(h.field('显示名称').props.value, '');
+  assert.equal(h.field('兴趣名称').props.value, '');
 });
 
 test('legacy preview remains core/mention; save keeps old description and revision with new intent', async () => {
@@ -105,4 +106,24 @@ test('editor exposes bounded distinct semantic and literal inputs; complete exam
   for (let index = 1; index < 6; index += 1) h.button('添加排除示例').props.onClick();
   assert.equal(h.button('添加排除示例'), undefined);
   assert.equal(nodes(h.render()).filter((node) => node.type === 'textarea').length, 7);
+});
+
+test('新建时切换案例可保留草稿，明确替换后才重置，编辑已有兴趣不提供覆盖入口', () => {
+  const h = harness();
+  assert.doesNotMatch(text(h.render()), /从案例开始/);
+  h.button('取消').props.onClick();
+  h.button('添加').props.onClick();
+  const select = (value) => h.field('从案例开始').props.onChange({ target: { value } });
+  select('enterprise');
+  h.field('感兴趣的话题范围').props.onChange({ target: { value: '只看内网审计' } });
+  select('science');
+  assert.equal(h.field('感兴趣的话题范围').props.value, '只看内网审计');
+  h.button('保留编辑').props.onClick();
+  assert.equal(h.field('从案例开始').props.value, 'enterprise');
+  select('3d');
+  h.button('替换当前草稿').props.onClick();
+  assert.equal(h.field('兴趣名称').props.value, 'AI 3D 建模');
+  select('');
+  assert.equal(h.field('兴趣名称').props.value, '');
+  assert.equal(h.saves.length, 0);
 });

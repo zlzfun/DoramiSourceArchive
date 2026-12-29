@@ -76,6 +76,7 @@ export function podcastListAvailabilityMeta(podcast = {}) {
     // 文字已可读时，音频失败/重试不掩盖阅读能力；brief_zh 也不暗示会有音频。
     return { label: '中文导读', kind: 'text' };
   }
+  if (guide.audio_notice) return { label: '音频暂不可用', kind: 'unavailable' };
   if (GENERATING_WITHOUT_TEXT.has(status)) {
     return { label: '导读生成中…', kind: 'generating' };
   }
