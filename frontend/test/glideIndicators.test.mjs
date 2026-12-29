@@ -265,3 +265,17 @@ test('#373 选中项还带着位移动画时卸载:动画落定后不再补摆�
   assert.equal(f.ind(), undefined, '卸载后的动画落定不该把指示器补回来');
   assert.equal(ro.seen.size, 0, '卸载后不该再盯任何元素');
 }));
+
+test('CSS 缩放下选中底色使用宿主坐标，滚动量和边框不重复缩放', () => withReader(async (f, mount) => {
+  f.host.currentCSSZoom = 1.15;
+  f.host.clientTop = 2;
+  f.host.scrollTop = 180;
+  f.host.rect.y = 30;
+  f.row.rect = { x: 6.9, y: 145, w: 345, h: 115 };
+  const unmount = mount();
+  assert.equal(f.ind().style.top, '278.00px');
+  assert.equal(f.ind().style.left, '6.00px');
+  assert.equal(f.ind().style.width, '300.00px');
+  assert.equal(f.ind().style.height, '100.00px');
+  unmount();
+}));

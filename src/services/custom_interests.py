@@ -228,6 +228,16 @@ def list_conditions(session: Session, username: str, *, active_only=False):
     return session.exec(query.order_by(Condition.id)).all()
 
 
+def has_active_conditions(session: Session, username: str) -> bool:
+    """无启用的自定义兴趣时，列表可以跳过正文和证据核验。"""
+    username = (username or '').strip()
+    if not username:
+        return False
+    row = session.exec(select(Condition.id).where(
+        Condition.owner_username == username, Condition.status == 'active').limit(1)).first()
+    return row is not None
+
+
 def payload(row: Condition):
     return {'id': row.id, 'name': row.name, 'description': row.description,
             'condition': json.loads(row.condition_json), 'revision': row.revision,

@@ -559,25 +559,50 @@ def get_articles(
         prefix = (score_order,) if sort_value in {"score", "quality"} else ()
         query = query.order_by(*article_recency_order(*prefix))
     page_token = None
+    complete = None
     if interest_only and ('custom' in projection_kinds or pagination_token is not None):
-        complete = session.exec(query).all()
         from services import custom_interests as custom_projection
-        pending = [a for a in complete if (a.id, 2) not in match_cache]
-        assets = custom_projection.evidence_assets(session, pending)
-        for article in pending:
-            custom_projection.bound_evidence_snapshot(session, article, {'evidence_binding_version': 2},
-                cache=match_cache, assets=assets)
+        # #196:无 active 自定义兴趣时不可能有当前命中——分页令牌退到列级投影
+        # (不取正文、不算逐篇证据指纹,页 1/页 2 同规则可复算);令牌 state 里的
+        # conditions / public_interests / readable_sources 不变,条件一出现或 ACL 一变
+        # 即令旧令牌失效,「兴趣或可见内容已变化」的失效契约不受影响。
+        custom_engaged = bool(username) and custom_projection.has_active_conditions(session, username)
+        if custom_engaged:
+            complete = session.exec(query).all()
+            pending = [a for a in complete if (a.id, 2) not in match_cache]
+            assets = custom_projection.evidence_assets(session, pending)
+            for article in pending:
+                custom_projection.bound_evidence_snapshot(session, article, {'evidence_binding_version': 2},
+                    cache=match_cache, assets=assets)
+            token_results = [(a.id, a.publish_date, a.fetched_date, match_cache[(a.id, 2)][0]) for a in complete]
+            validated_matches = None
+        else:
+            token_rows = session.execute(query.with_only_columns(
+                ArticleRecord.id, ArticleRecord.publish_date, ArticleRecord.fetched_date)).all()
+            token_results = [(row[0], row[1], row[2], '') for row in token_rows]
+            validated_matches = []
         query_identity = dict(request.query_params)
         for key in ('skip', 'limit', 'pagination_token'):
             query_identity.pop(key, None)
         query_identity.update(interest_scope=interest_scope, interest_kinds=sorted(projection_kinds),
                               interest_tag_id=interest_tag_id, custom_interest_id=custom_interest_id, sort=sort_value)
         page_token = reader_interests_service.pagination_token(session, username, query=query_identity,
-            results=[(a.id, a.publish_date, a.fetched_date, match_cache[(a.id, 2)][0]) for a in complete], cache=match_cache)
+            results=token_results, validated_matches=validated_matches, cache=match_cache)
         reader_interests_service.validate_page_token(pagination_token, page_token,
             required=safe_skip > 0 and interest_kinds is not None and 'custom' in projection_kinds)
-    total = int(session.exec(count_query).one() or 0) if include_total else None
-    records = session.exec(query.offset(safe_skip).limit(safe_limit)).all()
+    total = None
+    if include_total:
+        if page_token is not None:
+            total = len(token_results)
+        elif kind_facets and not requested_kinds:
+            # 分面 GROUP BY 数的就是「除 kind 外」的同一范围(kind 过滤在分面之后才套),
+            # 直接求和省掉紧随其后的第二次全量 COUNT 扫描(issue #196)。
+            total = int(sum(int(value or 0) for value in counts.values()))
+        else:
+            total = int(session.exec(count_query).one() or 0)
+    # 自定义兴趣已为令牌取过完整有序结果，直接复用同一快照。
+    records = (complete[safe_skip:safe_skip + safe_limit] if complete is not None
+               else session.exec(query.offset(safe_skip).limit(safe_limit)).all())
     article_ids = [record.id for record in records]
     podcast_ids = [
         record.id for record in records if record.content_type == "podcast_episode"

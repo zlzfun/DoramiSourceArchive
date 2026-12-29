@@ -78,11 +78,13 @@ const same = (a, b) => a && b && Math.abs(a.x - b.x) < 0.5 && Math.abs(a.y - b.y
 function visualBox(host, el, cfg) {
   const h = host.getBoundingClientRect();
   const t = el.getBoundingClientRect();
+  // 视口矩形已经带上祖先的 CSS zoom，滚动量和定位样式用的仍是宿主布局坐标。
+  const zoom = host.currentCSSZoom || 1;
   return {
-    x: t.left - h.left - host.clientLeft + (cfg.scroll ? host.scrollLeft : 0),
-    y: t.top - h.top - host.clientTop + (cfg.scroll ? host.scrollTop : 0),
-    w: t.width,
-    h: t.height,
+    x: (t.left - h.left) / zoom - host.clientLeft + (cfg.scroll ? host.scrollLeft : 0),
+    y: (t.top - h.top) / zoom - host.clientTop + (cfg.scroll ? host.scrollTop : 0),
+    w: t.width / zoom,
+    h: t.height / zoom,
   };
 }
 
