@@ -134,6 +134,25 @@ def _podcast_projection(
     else:
         effective_guide_status = ""
 
+    # Reader-safe recovery copy, never raw supplier errors or storage paths.
+    audio_notice = ""
+    code = str(premium_guide.get("error_code") or "")
+    if digest_audio is None and guide_status in {"failed", "retry_wait"}:
+        if code in {"podcast_audio_quota_full", "podcast_audio_disk_full", "tts_receipt_cache_full", "tts_receipt_disk_full"}:
+            audio_notice = "导读音频等待容量恢复，请联系管理员。"
+        elif "InvalidParameter" in code or "InvalidModel" in code or code.startswith("http_400"):
+            audio_notice = "导读音频配置待修复，请联系管理员。"
+        elif code.startswith(("transport_error", "invalid_response", "http_5", "http_408", "http_409")):
+            audio_notice = "导读音频生成结果待核对，请联系管理员。"
+        if audio_notice:
+            alternatives = []
+            if "digest_blog_zh" in published_text_kinds:
+                alternatives.append("阅读中文导读")
+            if extensions.get("audio_url"):
+                alternatives.append("收听原节目")
+            if alternatives:
+                audio_notice += "可先" + "或".join(alternatives) + "。"
+
     projected = {
         "show_title": str(extensions.get("show_title") or ""),
         "audio_url": str(extensions.get("audio_url") or ""),
@@ -164,6 +183,7 @@ def _podcast_projection(
         "premium_guide": {
             "status": effective_guide_status,
             "audio_ready": digest_audio is not None,
+            **({"audio_notice": audio_notice} if audio_notice else {}),
             "blog_ready": "digest_blog_zh" in published_text_kinds,
             "script_ready": "narration_script_zh" in published_text_kinds,
             "mode": str(premium_guide.get("mode") or ""),

@@ -17,6 +17,7 @@ import threading
 import uuid
 import weakref
 from collections import OrderedDict
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, Iterable, Protocol
 
@@ -38,6 +39,7 @@ from models.db import (
 )
 from services.podcast_artifacts import (
     PodcastArtifactStore,
+    PodcastArtifactStorageFull,
     withdraw_digest_audio_for_script_change,
 )
 from services.podcast_stage_policy import PodcastStagePolicy
@@ -209,6 +211,8 @@ def _now() -> str:
 # Delays are 5 min, 30 min, 2 h, then 6 h. This is independent of the ASR
 # knob ``podcast_worker.fallback_retry_seconds`` (that one stays at ~30s).
 CAPACITY_RETRY_CODES = {
+    "podcast_audio_quota_full": "中文音频存储配额不足；管理员恢复容量后可重试单集，原音频和已有文本仍可使用",
+    "podcast_audio_disk_full": "中文音频磁盘空间不足；管理员恢复磁盘空间后可重试单集，原音频和已有文本仍可使用",
     "tts_receipt_cache_full": "TTS 回执缓存不足，请在播客管理台检查缺口并安全归档已完成回执",
     "tts_receipt_disk_full": "TTS 回执所在磁盘空间不足，请在播客管理台检查磁盘缺口",
 }
@@ -521,6 +525,16 @@ def _set_episode_status(
             guide.pop("error_code", None)
             if status == "ready":
                 guide.pop("retry_attempts", None)
+        if status in {"failed", "retry_wait"} and error:
+            history = guide.get("failure_history")
+            # Do not archive raw exception text, provider responses or paths.
+            history = [item for item in history if isinstance(item, dict)] if isinstance(history, list) else []
+            event = {"at": guide["updated_at"], "code": error_code[:120],
+                     "stage": guide.get("failed_stage", "")}
+            if (not history or previous_status not in {"failed", "retry_wait"}
+                    or history[-1].get("code") != event["code"]
+                    or history[-1].get("stage") != event["stage"]):
+                guide["failure_history"] = [*history[-7:], event]
         if error:
             guide["error"] = error[:300]
         else:
@@ -553,7 +567,9 @@ def fail_premium_guide(
     Every other error is terminal.
     """
 
-    code = error.code if isinstance(error, BailianSpeechError) else ""
+    code = str(error.code) if isinstance(error, (BailianSpeechError, PodcastArtifactStorageFull)) else ""
+    if isinstance(error, PodcastArtifactStorageFull) and not failed_stage:
+        failed_stage = "synthesizing"
     if budget_wait and code in BUDGET_WAIT_CODES:
         with Session(engine) as session:
             episode = session.get(ArticleRecord, episode_id)
@@ -616,11 +632,19 @@ def fail_premium_guide(
         )
         return
     message = str(error).strip() or type(error).__name__
+    if isinstance(error, BailianSpeechError):
+        if error.unknown:
+            message = "供应商处理结果待核对；请检查回执后恢复，勿重复合成"
+        elif "InvalidParameter" in code or "InvalidModel" in code or code.startswith("http_400"):
+            message = "供应商参数错误；请检查模型、音色与参数后单集重试"
+        elif code.startswith("http_429"):
+            message = "供应商限流；稍后可单集重试"
     _set_episode_status(
         engine,
         episode_id,
         "failed",
         error=message,
+        error_code=code,
         failed_stage=failed_stage,
     )
 
@@ -907,6 +931,7 @@ async def _synthesize_or_rebind(
     text: str,
     narration_id: str,
     narration_hash: str,
+    capacity_reservation=None,
 ) -> PodcastArtifactRecord:
     """Synthesize one narration and register its audio as a ``ready`` artifact.
 
@@ -944,6 +969,7 @@ async def _synthesize_or_rebind(
         authority_id="",
         narration_artifact_id=narration_id,
         narration_content_hash=narration_hash,
+        capacity_reservation=capacity_reservation,
     )
 
 
@@ -961,6 +987,8 @@ async def run_premium_guide(
 ) -> dict:
     """Publish a guide using, but never replacing, the authoritative assessment."""
 
+    capacity_hold = ExitStack()
+    capacity_reservation = None
     try:
         policy = PodcastStagePolicy(config)
         for stage in (
@@ -1045,6 +1073,26 @@ async def run_premium_guide(
                 config.text_pipeline_version,
                 eligibility.mode,
             )
+        def existing_publication(narration):
+            with Session(engine) as session:
+                published = _reusable_published_audio(
+                    session, store, episode_id=episode_id, narration=narration,
+                )
+            if published is None:
+                return None
+            _set_episode_status(engine, episode_id, "ready", audio=published, guide_metadata=guide_metadata)
+            return {
+                "episode_id": episode_id, "is_premium": score >= effective_threshold,
+                "selection_override": selection_override, "score": score, "mode": eligibility.mode,
+                "audio_artifact_id": published.id, "duration_seconds": published.duration_seconds,
+            }
+
+        # An existing publication is still usable when there is no space for a new one.
+        if should_synthesize_audio and reusable_narration is not None:
+            if result := existing_publication(reusable_narration):
+                return result
+        if should_synthesize_audio:
+            capacity_reservation = capacity_hold.enter_context(store.reserve_audio_output())
         if blog_artifact is None:
             # Capacity is checked before any paid text generation. The provider
             # performs the locked final check immediately before TTS submission.
@@ -1138,30 +1186,9 @@ async def run_premium_guide(
         narration_hash = reusable_narration.content_hash
         narration_text = reusable_narration.inline_text
 
-        with Session(engine) as session:
-            published_audio = _reusable_published_audio(
-                session,
-                store,
-                episode_id=episode_id,
-                narration=reusable_narration,
-            )
-        if published_audio is not None:
-            _set_episode_status(
-                engine,
-                episode_id,
-                "ready",
-                audio=published_audio,
-                guide_metadata=guide_metadata,
-            )
-            return {
-                "episode_id": episode_id,
-                "is_premium": score >= effective_threshold,
-                "selection_override": selection_override,
-                "score": score,
-                "mode": eligibility.mode,
-                "audio_artifact_id": published_audio.id,
-                "duration_seconds": published_audio.duration_seconds,
-            }
+        # Another worker may have published while this worker generated the text.
+        if result := existing_publication(reusable_narration):
+            return result
 
         _set_episode_status(
             engine, episode_id, "synthesizing", guide_metadata=guide_metadata
@@ -1174,6 +1201,7 @@ async def run_premium_guide(
             text=narration_text,
             narration_id=narration_id,
             narration_hash=narration_hash,
+            capacity_reservation=capacity_reservation,
         )
         actual_duration = float(audio.duration_seconds or 0.0)
         tier_limit_seconds = plan.max_audio_minutes * 60
@@ -1183,7 +1211,11 @@ async def run_premium_guide(
             or actual_duration > hard_limit_seconds
         )
         if exceeded:
+            # The first output now occupies durable bytes. Re-reserve before
+            # paying for a shorter replacement; do not count the old hold twice.
             await asyncio.to_thread(store.withdraw, audio.id)
+            capacity_hold.close()
+            capacity_reservation = capacity_hold.enter_context(store.reserve_audio_output())
             shorter_chars = min(int(plan.target_chars * 0.8), plan.min_chars)
             retry_narration = await text_provider.create_narration(
                 title=title,
@@ -1223,6 +1255,7 @@ async def run_premium_guide(
                 text=retry_text,
                 narration_id=retry_id,
                 narration_hash=retry_hash,
+                capacity_reservation=capacity_reservation,
             )
             actual_duration2 = float(audio2.duration_seconds or 0.0)
             if (
@@ -1257,6 +1290,8 @@ async def run_premium_guide(
     except Exception as exc:
         fail_premium_guide(engine, episode_id, exc, budget_wait=budget_wait)
         raise
+    finally:
+        capacity_hold.close()
 
 
 READER_ONDEMAND_REASON = "读者点播精品导读音频"

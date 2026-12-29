@@ -13,6 +13,7 @@ import tempfile
 import threading
 import uuid
 from contextlib import contextmanager, ExitStack
+from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterable, Iterator, Optional
@@ -95,7 +96,19 @@ class PodcastArtifactRecoveryConflict(PodcastArtifactConflict):
 class PodcastArtifactStorageFull(PodcastArtifactError):
     """A new unique blob would violate the configured storage guardrails."""
 
-    pass
+    code = "podcast_audio_quota_full"
+
+
+class PodcastArtifactDiskFull(PodcastArtifactStorageFull):
+    code = "podcast_audio_disk_full"
+
+
+@dataclass(frozen=True)
+class _CapacityReservation:
+    """A locked staging marker. Consume only under the store's CAS lock."""
+
+    path: Path
+    consume: Callable[[], None]
 
 
 def _now() -> str:
@@ -363,7 +376,7 @@ class PodcastArtifactStore:
         return reservations
 
     @contextmanager
-    def reserve_validation_download(self, max_download_bytes: int) -> Iterator[None]:
+    def reserve_validation_download(self, max_download_bytes: int) -> Iterator[_CapacityReservation]:
         """Atomically reserve source-validation staging and free-disk capacity.
 
         The marker remains exclusively locked for the whole download. A crashed
@@ -379,6 +392,19 @@ class PodcastArtifactStore:
         marker_fd: int | None = None
         marker_path: Path | None = None
         marker_locked = False
+
+        def release():
+            nonlocal marker_fd
+            if marker_fd is not None:
+                try:
+                    if marker_locked:
+                        flock(marker_fd, LOCK_UN)
+                finally:
+                    os.close(marker_fd)
+                    marker_fd = None
+            if marker_path is not None:
+                marker_path.unlink(missing_ok=True)
+
         try:
             with self._cas_lock():
                 blobs = self._durable_blob_bytes()
@@ -396,7 +422,7 @@ class PodcastArtifactStore:
                     )
                 _capacity, _used, free = self._disk_usage()
                 if free - reserved_total - requested < self.minimum_free_bytes:
-                    raise PodcastArtifactStorageFull(
+                    raise PodcastArtifactDiskFull(
                         "Podcast 音频磁盘可用空间不足，拒绝开始下载"
                     )
                 marker_fd, raw = tempfile.mkstemp(
@@ -415,17 +441,28 @@ class PodcastArtifactStore:
                 os.fsync(marker_fd)
                 flock(marker_fd, LOCK_EX | LOCK_NB)
                 marker_locked = True
-            yield
+            yield _CapacityReservation(marker_path, release)
         finally:
             if marker_fd is not None:
-                try:
-                    if marker_locked:
-                        flock(marker_fd, LOCK_UN)
-                finally:
-                    os.close(marker_fd)
-            if marker_path is not None:
                 with self._cas_lock():
-                    marker_path.unlink(missing_ok=True)
+                    release()
+
+    def reserve_audio_output(self):
+        """Hold the maximum accepted output before any paid generation.
+
+        Reuse durable, locked staging reservations; interrupted reservations are
+        reclaimed by the existing TTL reconciliation. This is deliberately an
+        upper bound, not an optimistic estimate from narration length.
+        """
+        return self.reserve_validation_download(self.max_bytes)
+
+    def _other_reserved_bytes(self, reservation: _CapacityReservation | None, size: int) -> int:
+        reservations = dict(self._download_reservations())
+        if reservation is not None:
+            if reservations.get(reservation.path, 0) < size:
+                raise PodcastArtifactConflict("音频容量预留已失效或产物超过预留")
+            reservations.pop(reservation.path)
+        return sum(reservations.values())
 
     def _disk_usage(self) -> tuple[int, int, int]:
         usage = self._disk_usage_provider(self.root)
@@ -554,6 +591,7 @@ class PodcastArtifactStore:
         processing_id: str | None = None,
         producing_attempt_id: str | None = None,
         commit_validator: Callable[[Session, ArticleRecord], None] | None = None,
+        capacity_reservation: _CapacityReservation | None = None,
     ) -> PodcastArtifactRecord:
         if kind not in ARTIFACT_KINDS:
             raise PodcastArtifactError("不支持的 Podcast artifact kind")
@@ -574,7 +612,8 @@ class PodcastArtifactStore:
             already_stored = self.object_storage.location(content_hash, _EXTENSIONS[mime])
             if self.object_storage.enabled and not already_stored and self.total_quota_bytes > 0:
                 added = 0 if target.is_file() else size_bytes
-                if self._durable_blob_bytes() + added > self.total_quota_bytes:
+                if (self._durable_blob_bytes() + added
+                        + self._other_reserved_bytes(capacity_reservation, size_bytes) > self.total_quota_bytes):
                     raise PodcastArtifactStorageFull("Podcast 音频存储配额不足")
             self.object_storage.persist(path, content_hash, _EXTENSIONS[mime], size_bytes, mime)
             if producing_attempt_id:
@@ -719,6 +758,7 @@ class PodcastArtifactStore:
                         raise PodcastArtifactRecoveryConflict(
                             "TTS attempt 已绑定不同输出"
                         )
+                other_reserved = self._other_reserved_bytes(capacity_reservation, size_bytes)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 valid_existing = False
                 replaced_bytes = 0
@@ -734,7 +774,7 @@ class PodcastArtifactStore:
                         projected_blob_bytes = current_blob_bytes
                     if (
                         self.total_quota_bytes > 0
-                        and projected_blob_bytes > self.total_quota_bytes
+                        and projected_blob_bytes + other_reserved > self.total_quota_bytes
                     ):
                         raise PodcastArtifactStorageFull(
                             "Podcast 音频存储配额不足，拒绝写入新的内容 blob"
@@ -744,9 +784,9 @@ class PodcastArtifactStore:
                     # file is already reflected in current free space. Atomic rename
                     # consumes no additional bytes; replacing a corrupt target only
                     # releases that target's previous allocation.
-                    projected_free = free + replaced_bytes
+                    projected_free = free + replaced_bytes - other_reserved
                     if projected_free < self.minimum_free_bytes:
-                        raise PodcastArtifactStorageFull(
+                        raise PodcastArtifactDiskFull(
                             "Podcast 音频磁盘可用空间不足，拒绝写入新的内容 blob"
                         )
                 if not valid_existing:
@@ -784,6 +824,10 @@ class PodcastArtifactStore:
                     session.flush()
                 session.add(record)
                 session.commit()
+                # Exchange the reservation for the durable blob in this same
+                # critical section, before a second writer checks its quota.
+                if capacity_reservation is not None:
+                    capacity_reservation.consume()
                 session.refresh(record)
                 return record
             except IntegrityError as exc:
@@ -802,6 +846,7 @@ class PodcastArtifactStore:
         narration_artifact_id: str | None = None,
         narration_content_hash: str | None = None,
         processing_id: str | None = None,
+        capacity_reservation: _CapacityReservation | None = None,
     ) -> PodcastArtifactRecord:
         """Compatibility helper for trusted callers; HTTP imports use streaming."""
         if status != "ready":
@@ -823,6 +868,7 @@ class PodcastArtifactStore:
                 narration_artifact_id=narration_artifact_id,
                 narration_content_hash=narration_content_hash,
                 processing_id=processing_id,
+                capacity_reservation=capacity_reservation,
             )
         finally:
             path.unlink(missing_ok=True)
