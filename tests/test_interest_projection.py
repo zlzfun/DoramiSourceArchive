@@ -65,6 +65,19 @@ def test_full_validation_before_limit_and_batched_snapshot(store, monkeypatch):
         assert len(calls) == 2005 and len(set(calls)) == 2005
         assert len(statements) < 60  # chunks, not article * interest
         assert len(custom.current_matches(session, 'alice', limit=None)) == 5
+        # A qualifying older match beyond the default 2000-result UI limit must
+        # still enter the digest candidate pool; score/window filters run later.
+        from sqlalchemy import update
+        from models.db import ArticleAnalysisRecord
+        session.exec(update(custom.Match).values(fingerprint='current'))
+        session.add(ArticleAnalysisRecord(article_id='x2004',status='succeeded',tagging_status='succeeded',
+            quality_score=9,content_genre='industry_news',analyzed_at=NOW.isoformat(),
+            created_at=NOW.isoformat(),updated_at=NOW.isoformat()))
+        session.commit()
+        candidates=digest.load_custom_interest_candidates(session,username='alice',
+            interests=digest._load_interests(session,'alice'),subscribed_source_ids=[],
+            cutoff_at=NOW,window_hours=24,min_score=7.8)
+        assert [candidate.article_id for candidate in candidates] == ['x2004']
 
 
 @pytest.mark.parametrize('kw', [
@@ -337,3 +350,48 @@ def test_cached_snapshot_exact_for_multiple_conditions(store, monkeypatch):
         assert len(rows)==2 and calls==['a']
         assert len(items[0]['interest_matches'])==2
         assert len({m['ref']['id'] for m in items[0]['interest_matches']})==2
+
+
+def test_empty_custom_cursor_avoids_body_scan_and_invalidates_on_rule_change(monkeypatch, tmp_path):
+    app, sink = _setup(monkeypatch, tmp_path)
+    from services.custom_interests import ConditionInput, save_condition
+    with TestClient(app.app) as client:
+        _login(client)
+        q = dict(include_total='true', include_content='false', kind_facets='true',
+                 interest_scope='only', interest_kinds='tag,custom', limit=1)
+        # Empty-custom pagination must not call any body snapshot builder.
+        def no_body(*args, **kwargs):
+            pytest.fail('empty custom cursor read article bodies')
+        monkeypatch.setattr(custom, 'bound_evidence_snapshot', no_body)
+        first = client.get('/api/articles', params=q).json()
+        assert first['total'] == 3
+        second = client.get('/api/articles', params={**q, 'skip': 1, 'pagination_token': first['pagination_token']})
+        assert second.status_code == 200 and first['items'][0]['id'] != second.json()['items'][0]['id']
+        with Session(sink.engine) as s:
+            save_condition(s, 'user', ConditionInput(name='new paused rule', status='paused',
+                condition={'all_of': [{'any_of': ['deployment']}]})); s.commit()
+        stale = client.get('/api/articles', params={**q, 'skip': 1, 'pagination_token': first['pagination_token']})
+        assert stale.status_code == 409
+
+
+def test_complete_catalog_browsing_is_paginated_and_keeps_search(monkeypatch, tmp_path):
+    app, sink = _setup(monkeypatch, tmp_path)
+    from tests.test_reader_interests import _seed_tag
+    with Session(sink.engine) as s:
+        s.add(AppSettingRecord(key='personal_digest_enabled', value='true')); s.commit()
+    tags = {_seed_tag(sink.engine, f'longtail-{n:03}', f'长尾兴趣 {n}') for n in range(205)}
+    with TestClient(app.app) as client:
+        _login(client)
+        seen, cursor = set(), 0
+        while True:
+            response = client.get('/api/reader/interests/catalog', params={'browse': 'true', 'cursor': cursor, 'limit': 40})
+            assert response.status_code == 200
+            result = response.json()
+            ids = {item['id'] for item in result['items']}
+            assert not seen & ids
+            seen |= ids
+            cursor = result['next_cursor']
+            if cursor is None: break
+        assert tags <= seen
+        result = client.get('/api/reader/interests/catalog', params={'q': '长尾兴趣 204'}).json()
+        assert len(result['items']) == 1

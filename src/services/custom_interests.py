@@ -11,10 +11,12 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import math
 import re
 import time
 import unicodedata
 import uuid
+from collections import Counter
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -557,6 +559,45 @@ def current_matches(session: Session, username: str, *, condition_ids=None, arti
     return result if limit is None else result[:limit]
 
 
+def _topic_terms(text: str) -> set[str]:
+    """Latin words and overlapping character pairs for unsegmented CJK text."""
+    terms = set(re.findall(r'[a-z0-9][a-z0-9+#-]+', normalize(text)))
+    for phrase in re.findall(r'[\u3400-\u9fff]{2,}', text):
+        terms.update(phrase[i:i+2] for i in range(len(phrase) - 1))
+    return terms
+
+
+def _topic_priorities(condition: ConditionAST, documents) -> dict[str, float]:
+    """Local ordering only. Titles and summaries cannot confirm or reject a hit."""
+    # Exclusion examples are not search hints. Ignore common inline negatives
+    # too, leaving their actual interpretation to the body verifier.
+    positive = re.sub(r'(?:排除|不看|不要|不关注|不包括|不需要|不含|忽略|不感兴趣)[^。！？\n]*',
+                      ' ', condition.semantic_intent.requirement)
+    terms = _topic_terms(positive)
+    overlap = {aid: terms & _topic_terms(f'{title} {summary or ""}'[:2500])
+               for aid, title, summary in documents}
+    # Common words are weak hints. Count each term only once per article.
+    frequency = Counter(term for shared in overlap.values() for term in shared)
+    weight = {term: math.log((1 + len(overlap)) / count) for term, count in frequency.items()}
+    return {aid: math.fsum(weight[term] for term in shared) for aid, shared in overlap.items()}
+
+
+def _prioritize_topic_scans(session, condition, queued, cap):
+    if len(queued) <= 1 or cap < 2:
+        return queued
+    documents = session.exec(select(ArticleRecord.id, ArticleRecord.title, ArticleAnalysisRecord.summary)
+        .outerjoin(ArticleAnalysisRecord, ArticleAnalysisRecord.article_id == ArticleRecord.id)
+        .where(ArticleRecord.id.in_([scan.article_id for scan in queued])))
+    scores = _topic_priorities(condition, documents)
+    # Preserve page fairness; keep one slot for the oldest pair even when its
+    # title shares no words with the topic. The authorization gate still runs.
+    ranked = sorted(queued, key=lambda scan: (scan.page_count, -scores.get(scan.article_id, 0)))
+    if queued[0] not in ranked[:cap]:
+        ranked.remove(queued[0])
+        ranked.insert(cap - 1, queued[0])
+    return ranked
+
+
 def preview(session: Session, username: str, condition: ConditionAST, *, limit=100):
     now = _now()
     rows = session.exec(select(ArticleRecord).where(
@@ -565,11 +606,12 @@ def preview(session: Session, username: str, condition: ConditionAST, *, limit=1
         ArticleRecord.publish_date < (now+dt.timedelta(days=1)).date().isoformat(),
     ).order_by(ArticleRecord.fetched_date.desc(),ArticleRecord.id).limit(min(limit, MAX_PAGE))).all()
     allowed = readable_source_ids(session, username, [a.source_id for a in rows])
-    result, candidates = [], []
+    result, candidates, documents = [], [], []
+    assets = evidence_assets(session, rows)
     for article in rows:
         if article.source_id not in allowed or not in_time_window(article.publish_date,start=now-dt.timedelta(days=7),end=now):
             continue
-        _, text, analysis = evidence_snapshot(session, article)
+        _, text, analysis = evidence_snapshot(session, article, assets=assets)
         outcome, evidence = evaluate(condition,article.title,text,usable=bool(text.strip()) and bool(analysis))
         if outcome in {'core','mention'}:
             result.append({'article_id':article.id,'title':article.title,'source_id':article.source_id,
@@ -577,6 +619,7 @@ def preview(session: Session, username: str, condition: ConditionAST, *, limit=1
         elif condition.match_mode == 'topic':
             # These are pending semantic inputs, never positive preview results.
             if text.strip() and analysis and not evidence.get('excluded'):
+                documents.append((article.id, article.title, analysis.summary))
                 candidates.append({'article_id':article.id,'title':article.title,'source_id':article.source_id,
                                    'outcome':'unknown','evidence':evidence})
         elif condition.semantic_intent is not None:
@@ -585,6 +628,9 @@ def preview(session: Session, username: str, condition: ConditionAST, *, limit=1
             if lexical in {'core','mention'}:
                 candidates.append({'article_id':article.id,'title':article.title,'source_id':article.source_id,
                                    'outcome':'unknown','evidence':evidence})
+    if documents:
+        scores = _topic_priorities(condition, documents)
+        candidates.sort(key=lambda candidate: -scores[candidate['article_id']])
     return {'items':result[:20], 'lexical_candidates':candidates[:20],
             'status':'semantic_verification_required' if condition.semantic_intent is not None else 'completed',
             'scanned':len(rows), 'scan_limit':min(limit,MAX_PAGE), 'matcher_version':MATCHER_VERSION}
@@ -1202,6 +1248,15 @@ def run_match_cycle(engine, *, limit=MAX_PAGE, now=None, semantic_verifier=None,
             if not exhausted:
                 query = query.where(Scan.page_count==0)
             queued = session.exec(query.order_by(Scan.page_count,Scan.updated_at,Scan.article_id).limit(MAX_PAGE)).all()
+            if ast.match_mode == 'topic' and candidate_pairs is None and scoped_batch is None and cap > 1:
+                # Include this newly discovered page even if an older backlog fills
+                # the queue. Discovery itself remains a monotonic keyset scan.
+                if len(queued) == MAX_PAGE and processed:
+                    known = {scan.id for scan in queued}
+                    fresh = session.exec(query.where(Scan.article_id.in_(processed))
+                        .order_by(Scan.page_count, Scan.updated_at, Scan.article_id).limit(MAX_PAGE))
+                    queued.extend(scan for scan in fresh if scan.id not in known)
+                queued = _prioritize_topic_scans(session, ast, queued, cap)
             scan_ids = [scan.id for scan in queued]
             session.commit()
         blocked_scans = []

@@ -73,6 +73,7 @@ def _tag_payload(tag: CmsTagRecord, **metadata: Any) -> dict[str, Any]:
 @router.get("/catalog")
 def catalog(
     q: str = "",
+    browse: bool = False,
     cursor: int = 0,
     limit: int = 100,
     auth: dict[str, Any] = Depends(deps.require_reader),
@@ -81,16 +82,20 @@ def catalog(
     personal_briefs._require_enabled(session)  # noqa: SLF001 - shared feature gate
     if len(q) > 100 or cursor < 0 or not 1 <= limit <= 200:
         raise HTTPException(status_code=422, detail="搜索参数超出范围")
-    if q.strip():
-        term = "%" + q.strip().casefold().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        alias = select(CmsTagAliasRecord.id).where(CmsTagAliasRecord.tag_id == CmsTagRecord.id,
-            func.lower(CmsTagAliasRecord.alias).like(term, escape="\\"))
-        rows = session.exec(select(CmsTagRecord).where(
+    if q.strip() or browse:
+        query = select(CmsTagRecord).where(
             CmsTagRecord.status == "active", CmsTagRecord.user_selectable.is_(True), CmsTagRecord.id > cursor,
-            or_(func.lower(CmsTagRecord.name_zh).like(term, escape="\\"),
+        )
+        if q.strip():
+            term = "%" + q.strip().casefold().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            alias = select(CmsTagAliasRecord.id).where(CmsTagAliasRecord.tag_id == CmsTagRecord.id,
+                func.lower(CmsTagAliasRecord.alias).like(term, escape="\\"))
+            query = query.where(or_(
+                func.lower(CmsTagRecord.name_zh).like(term, escape="\\"),
                 func.lower(CmsTagRecord.name_en).like(term, escape="\\"),
-                func.lower(CmsTagRecord.code).like(term, escape="\\"), exists(alias)),
-        ).order_by(CmsTagRecord.id).limit(limit + 1)).all()
+                func.lower(CmsTagRecord.code).like(term, escape="\\"), exists(alias),
+            ))
+        rows = session.exec(query.order_by(CmsTagRecord.id).limit(limit + 1)).all()
         items = [_tag_payload(row) for row in rows[:limit]]
         return {"items": items, "facets": {kind: [item for item in items if item["kind"] == kind]
             for kind in taxonomy_service.INTEREST_CATALOG_DEFAULT_LIMITS},
@@ -315,12 +320,28 @@ def preview_custom_interest(body: custom_service.ConditionInput,
     return custom_service.preview(session, _username(auth), body.condition)
 
 
+def _note_custom_preference_change(session, username):
+    # Same coalesced refresh as public interest edits. A saved preference must
+    # survive a failed auxiliary refresh; it never changes another user's edition.
+    try:
+        personal_briefs.note_preference_change(
+            session.get_bind(), username, DigestGenerationReason.INTEREST_CHANGED)
+    except Exception:
+        session.rollback()
+        logger.warning("自定义兴趣变更后的早报意向记录失败(username=%s)", username, exc_info=True)
+
+
 def _save_custom(body, auth, session, condition_id=None):
     personal_briefs._require_enabled(session)
     try:
-        row = custom_service.save_condition(session, _username(auth), body, condition_id)
+        username = _username(auth)
+        row = custom_service.save_condition(session, username, body, condition_id)
+        changed = condition_id is None or row.revision != body.expected_revision
+        response = {"item": custom_service.payload(row), "revision": custom_service.state_revision(session, username)}
         session.commit()
-        return {"item": custom_service.payload(row), "revision": custom_service.state_revision(session, _username(auth))}
+        if changed:
+            _note_custom_preference_change(session, username)
+        return response
     except custom_service.RevisionConflict as exc:
         session.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from None
@@ -351,6 +372,7 @@ def delete_custom_interest(condition_id: int, expected_revision: int = Query(ge=
     try:
         custom_service.delete_condition(session, _username(auth), condition_id, expected_revision)
         session.commit()
+        _note_custom_preference_change(session, _username(auth))
         return {"revision": custom_service.state_revision(session, _username(auth))}
     except custom_service.RevisionConflict as exc:
         session.rollback()

@@ -1,0 +1,238 @@
+{
+  "synthetic": true,
+  "usage": "仅供本地造数。以版面生成时刻为基准，选择适当的入库时间、事件、来源和状态。各条默认来自不同来源。",
+  "readers": [
+    {
+      "id": "reader_a",
+      "interest": "企业内网智能体落地",
+      "scope": "关注企业内网智能体的部署、权限、审计和真实工程实践。排除纯融资宣传、采购猜测与顺带提及。"
+    },
+    {
+      "id": "reader_b",
+      "interest": null
+    }
+  ],
+  "edition": {
+    "regular_slots": 10,
+    "interest_max_ratio": 0.3
+  },
+  "cases": [
+    "同一用户和候选池，分别关闭、开启兴趣",
+    "先入库再保存兴趣，再入库新文章",
+    "只保留少量常规新闻并改变来源分布",
+    "文章更新后删除命中段落。再修改或撤销兴趣",
+    "模拟核验超时、参数错误、无法连接和后续恢复"
+  ],
+  "articles": [
+    {
+      "id": "q01",
+      "source": "sample-q01",
+      "score": 9.5,
+      "title": "内网检索助手怎样隔离部门权限",
+      "content": "某企业给知识助手接上员工目录。每次检索都校验部门和项目权限，工具调用沿用发起人的身份，撤权后缓存同步失效。",
+      "scope": "subscribed",
+      "hours_before_edition": 5
+    },
+    {
+      "id": "q02",
+      "source": "sample-q02",
+      "score": 9.4,
+      "title": "语言模型量化的边界",
+      "content": "对同一组数学题做四种量化测试，比较显存、吞吐和正确率。",
+      "scope": "subscribed",
+      "hours_before_edition": 5
+    },
+    {
+      "id": "q03",
+      "source": "sample-q03",
+      "score": 9.3,
+      "title": "大规模图数据库压测",
+      "content": "比较不同图索引在多跳检索时的延迟，公布数据规模和冷热缓存结果。",
+      "scope": "subscribed",
+      "hours_before_edition": 5
+    },
+    {
+      "id": "q04",
+      "source": "sample-q04",
+      "score": 9.2,
+      "title": "材料模型预测晶体稳定性",
+      "content": "研究组训练图神经网络预测形成能，按化学组成划分测试集，再通过实验合成验证。",
+      "scope": "subscribed",
+      "hours_before_edition": 5
+    },
+    {
+      "id": "q05",
+      "source": "sample-q05",
+      "score": 9.1,
+      "title": "从多视图生成游戏道具",
+      "content": "美术团队用扩散网络生成纹理和三维网格，比较贴图接缝、拓扑与面数。",
+      "scope": "subscribed",
+      "hours_before_edition": 5
+    },
+    {
+      "id": "q06",
+      "source": "sample-q06",
+      "score": 9,
+      "title": "推理服务器功耗测量",
+      "content": "报告六类请求对服务器能耗的影响。文末顺带提到某公司也有一款内网 Agent。",
+      "scope": "subscribed",
+      "hours_before_edition": 5
+    },
+    {
+      "id": "q07",
+      "source": "sample-q07",
+      "score": 8.9,
+      "title": "内网 Agent 厂商宣布新一轮融资",
+      "content": "报道仅披露融资额、估值、投资人和市场计划，未披露产品如何落地。",
+      "scope": "subscribed",
+      "hours_before_edition": 5
+    },
+    {
+      "id": "q08",
+      "source": "sample-q08",
+      "score": 8.8,
+      "title": "浏览器渲染长列表实验",
+      "content": "测量不同行高的文章列表，比较首次布局、滚动和切页的开销。",
+      "scope": "subscribed",
+      "hours_before_edition": 5
+    },
+    {
+      "id": "q09",
+      "source": "sample-q09",
+      "score": 8.7,
+      "title": "训练集重复样本排查",
+      "content": "在固定测试集上量化去重阈值对结果的影响，给出失败案例。",
+      "scope": "subscribed",
+      "hours_before_edition": 5
+    },
+    {
+      "id": "q10",
+      "source": "sample-q10",
+      "score": 8.6,
+      "title": "从错误样本生成下一轮任务",
+      "content": "智能体自己挑选失败轨迹，改写训练任务，重训后用保留集筛掉退化版本，再进入下一轮。",
+      "scope": "subscribed",
+      "hours_before_edition": 5
+    },
+    {
+      "id": "a01",
+      "source": "sample-a01",
+      "score": 8.3,
+      "title": "企业知识库的离线部署复盘",
+      "content": "工程师在隔离网部署工具代理，替换公网依赖，记录本地推理、工具白名单和审计告警的接入过程。",
+      "scope": "public_unsubscribed",
+      "hours_before_edition": 1
+    },
+    {
+      "id": "a02",
+      "source": "sample-a02",
+      "score": 8.2,
+      "title": "办公助手撤权后的缓存治理",
+      "content": "公司内部的工单助手以员工身份访问业务系统，员工调岗时撤销旧权限，并检查异步任务和向量缓存。",
+      "scope": "subscribed",
+      "hours_before_edition": 2
+    },
+    {
+      "id": "a03",
+      "source": "sample-a03",
+      "score": 8.1,
+      "title": "内网助手如何安全操作生产工单",
+      "content": "团队将内网智能体接入审批服务，批量写入前需二次确认。文章给出回滚日志与复盘。",
+      "scope": "public_unsubscribed",
+      "hours_before_edition": 3
+    },
+    {
+      "id": "a04",
+      "source": "sample-a04",
+      "score": 8,
+      "title": "财务内网助手上线记录",
+      "content": "财务部门将智能体与报账系统打通。为防止跨部门读票据，团队将权限核验放在工具执行端。",
+      "scope": "subscribed",
+      "hours_before_edition": 7
+    },
+    {
+      "id": "p01",
+      "source": "sample-p01",
+      "score": 8.4,
+      "title": "访谈｜封闭网络里的运维助手",
+      "content": "已有逐字稿的访谈。",
+      "scope": "subscribed",
+      "hours_before_edition": 4,
+      "shape": "podcast",
+      "transcript": "主持人问，断网后如何维修。工程师说，我们在企业内网部署了运维智能体。它读取内部告警，通过只读网关查询故障设备，任何写入都需要值班员批准。"
+    },
+    {
+      "id": "x01",
+      "source": "sample-x01",
+      "score": 9.6,
+      "title": "另一位读者的内网助手复盘",
+      "content": "团队上线内网 Agent，记录了数据库权限校验方案。此材料仅供另一位读者。",
+      "scope": "private_reader_b",
+      "hours_before_edition": 2
+    },
+    {
+      "id": "x02",
+      "source": "sample-x02",
+      "score": 9.1,
+      "title": "私有化代码代理落地",
+      "content": "企业内部研发助手在专网内执行测试并审计访问，本文来自读者已隐藏的来源。",
+      "scope": "hidden_by_reader_a",
+      "hours_before_edition": 2
+    },
+    {
+      "id": "x03",
+      "source": "sample-x03",
+      "score": 5.1,
+      "title": "内网审批助手短讯",
+      "content": "内网智能体通过内部权限系统接入审批，暂无进一步披露。",
+      "scope": "public_unsubscribed",
+      "hours_before_edition": 5
+    },
+    {
+      "id": "x04",
+      "source": "sample-x04",
+      "score": 7.9,
+      "title": "争议｜需要部署内网 Agent 吗",
+      "content": "作者讨论采购和组织分工，没有实施案例或技术方案。",
+      "scope": "subscribed",
+      "hours_before_edition": 8
+    },
+    {
+      "id": "s01",
+      "source": "sample-s01",
+      "score": 8.35,
+      "title": "用神经网络预测电池退化",
+      "content": "研究组用时序神经网络预测电池寿命，按化学组成划分训练和测试集，并通过循环充放电实验验证预测误差。",
+      "scope": "public_unsubscribed",
+      "hours_before_edition": 2
+    },
+    {
+      "id": "s02",
+      "source": "sample-s02",
+      "score": 8.25,
+      "title": "蛋白质动力学的机器学习仿真",
+      "content": "团队训练图神经网络模拟蛋白质构象变化，使用独立实验测量验证预测的能量分布，给出误差与失效范围。",
+      "scope": "public_unsubscribed",
+      "hours_before_edition": 2
+    },
+    {
+      "id": "s03",
+      "source": "sample-s03",
+      "score": 8.15,
+      "title": "流体仿真的物理神经网络",
+      "content": "研究人员用物理约束神经网络求解流体偏微分方程，用风洞实验对照验证误差，并公布训练与评估流程。",
+      "scope": "public_unsubscribed",
+      "hours_before_edition": 2
+    },
+    {
+      "id": "s04",
+      "source": "sample-s04",
+      "score": 8.05,
+      "title": "材料性质预测的外推检验",
+      "content": "实验室用图神经网络预测材料强度，按组成留出测试集，进一步用合成实验验证误差和外推边界。",
+      "scope": "public_unsubscribed",
+      "hours_before_edition": 2
+    }
+  ],
+  "supplement": "s01-s04为本轮追加的科学建模合成正例，用于与企业内网兴趣对照；无真实模型结论。"
+}

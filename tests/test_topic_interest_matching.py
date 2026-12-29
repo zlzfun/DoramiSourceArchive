@@ -140,3 +140,38 @@ def test_current_read_rejects_legacy_or_section_only_core_without_rewriting_it(s
         s.refresh(row)
         assert row.evidence_json == saved
     assert records(store, Request) == before_requests
+
+
+def test_topic_cues_order_pending_items_without_proving_them_or_starving_older_pairs(store):
+    from models.db import ArticleAnalysisRecord
+    from services.custom_interests import ConditionAST
+
+    topic = copy.deepcopy(TOPIC)
+    topic["semantic_intent"]["requirement"] = "希望了解内网部署与审计。排除融资宣传。"
+    seed(store, condition_ast=topic, count=6, title="项目进展", body=BODY)
+    with Session(store.engine) as session:
+        for aid, summary in [("a01", "融资宣传和公司股价"), ("a03", "审计报告"), ("a05", "内网部署与审计")]:
+            analysis = session.get(ArticleAnalysisRecord, aid)
+            analysis.summary = summary
+            session.add(analysis)
+        session.commit()
+        preview = service.preview(session, "alice", ConditionAST.model_validate(topic))
+        assert preview["items"] == []
+        candidates = preview["lexical_candidates"]
+        assert [c["article_id"] for c in candidates[:2]] == ["a05", "a03"]
+        assert all(c["outcome"] == "unknown" for c in candidates)
+        assert not service.current_matches(session, "alice")
+
+    seen = []
+
+    def reject(**kwargs):
+        payload = kwargs["payload"]
+        seen.append(payload["article"]["id"])
+        return windows.validate_semantic_verdict(payload, answer(payload, "no_match"))
+
+    assert run(store, reject, semantic_limit=2)["semantic_calls"] == 2
+    assert seen == ["a05", "a00"]
+    with Session(store.engine) as session:
+        assert not service.current_matches(session, "alice")
+    run(store, reject, n=10)
+    assert set(seen) == {f"a{i:02}" for i in range(6)}
