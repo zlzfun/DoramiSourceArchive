@@ -264,7 +264,16 @@ class GenericRssFetcher(BaseFetcher):
                 raise RuntimeError(f"RSS/Atom 请求失败: {feed_url} ({getattr(self, 'last_request_error', 'unknown')})")
             feed_bytes = response.content
 
-        return feedparser.parse(feed_bytes)
+        return self._parse_feed(feed_bytes)
+
+    @staticmethod
+    def _parse_feed(feed_bytes: bytes):
+        parsed = feedparser.parse(feed_bytes)
+        # HTTP 200 challenge/login pages are not empty feeds. Reject malformed
+        # feeds as failures so a blocked source cannot silently look healthy.
+        if not parsed.version or (parsed.bozo and not parsed.entries):
+            raise ValueError("RSS/Atom 解析失败：响应不是有效 Feed")
+        return parsed
 
     async def _run(self, client: httpx.AsyncClient, **kwargs) -> AsyncGenerator[BaseContent, None]:
         feed_url = str(kwargs.get("feed_url", "")).strip()

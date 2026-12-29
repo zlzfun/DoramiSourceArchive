@@ -1114,3 +1114,25 @@ def test_articles_list_and_detail_endpoints_expose_same_podcast_projection(monke
     assert "provider usage capacity" not in json.dumps(
         reader_detail_item, ensure_ascii=False
     )
+
+
+@pytest.mark.parametrize("payload", [
+    b"<html><title>Access denied</title></html>",
+    b"<?xml version='1.0'?><html><body>Sign in</body></html>",
+    b"<rss version='2.0'><channel><title>broken",
+    b"<rss version='2.0'><channel><title>Empty</title></channel></rss>",
+])
+def test_podcast_rejects_non_feeds_but_allows_valid_empty_channels(payload, monkeypatch):
+    async def reply(*args, **kwargs):
+        return payload
+
+    async def collect():
+        fetcher = GenericPodcastRssFetcher()
+        monkeypatch.setattr(fetcher, "_fetch_feed_limited", reply)
+        return [item async for item in fetcher._run(None, feed_url="https://example.test/feed")]
+
+    if b"Empty" in payload:
+        assert asyncio.run(collect()) == []
+    else:
+        with pytest.raises(ValueError, match="解析失败"):
+            asyncio.run(collect())
