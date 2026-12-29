@@ -5,6 +5,10 @@
 > `docs/frontend/conventions.md` / `docs/sources/curation_policy.md` 等活跃文档。
 > 按「故事」分组索引;文内常含 ☐/☑ 进度符,均为当时状态。
 
+## 正文三处显示错误(2026-12,issue #375)
+
+- [issue-375-reader-text.md](./issue-375-reader-text.md) — 正文里金额的 `$` 被排成公式、英文链接断在词中间、阅读时长偏大:单个 `$` 的配对规则与语料对比(§1)、链接断行(§2)、时长口径(§3)、有意接受的边界(§4)、自测与两轮检视(§5 / §6)。
+
 ## 列表选中指示器错位(2026-12,issue #373)
 
 - [issue-373-list-indicator.md](./issue-373-list-indicator.md) — 从早报打开文章时中栏选中底偏下、切过标题:根因与逐像素对数(行带 `content-visibility: auto`,指示器在列表刚挂上时按占位高度量位,行真正排版既不改 DOM 也不改外壳尺寸;§1)、修法(盯各宿主直接子元素的尺寸,整批首次回报当场重摆、其余推到下一帧,卸载后不再补摆;§2)、同类盘点(九个宿主同一路径,listFlip 记 backlog;§3)、为什么分两种时机(WebKit 的 ResizeObserver loop 对照;§4)、有意接受的边界(§5)、自测与两轮检视(§6)。

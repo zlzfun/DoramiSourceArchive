@@ -1,6 +1,7 @@
 # 正文三处显示错误:金额被当公式、英文链接断在词中间、阅读时长偏大(issue #375)
 
-> 状态:进行中(2026-12-28 开工,实现与自测完成,待检视与用户目检)。
+> **归档于 2026-12-29(issue #375,开发版 3.72.0-alpha,纯前端;Codex 两轮检视)**:现状以 `frontend/src/utils/remarkMathPaired.js`、`frontend/src/utils/readingTime.js` 与 `frontend/src/index.css` 为准,文中路径与状态为当时记录。
+> 状态:已落地待发布(2026-12-28 开工,2026-12-29 用户目检通过)。
 > 实现方:Claude Code(Opus 5.6);检视方:Codex(gpt-6.3-astra,xhigh;见 §6)。分支 `feat/issue-375-reader-text`,开发版 3.72.0-alpha,纯前端。
 > 关联:[issue #375](https://github.com/zlzfun/DoramiSourceArchive/issues/375)。
 
