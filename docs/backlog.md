@@ -8,7 +8,7 @@
 
 ## 进行中
 
-- ☐ **阅读可用性与个人兴趣整合（2026-12-29，#196 / #82 / #373 / #352 / #298）**。本地开发与隔离测试完成，待整合版目检和独立检视。[本轮范围与验证](./plans/issue-298-interest-governance.md)涵盖列表、来源看护、导读容量、兴趣编辑和早报。上线后观察真实正文命中率、首次命中等待时间及低频源误报。外部来源恢复、历史音频补跑和容量调整都未执行。
+- ☐ **阅读可用性与个人兴趣整合（2026-12-29，#196 / #82 / #373 / #352 / #298）**。本地开发与隔离测试完成，进入 PR 检视。[本轮范围与验证](./plans/issue-298-interest-governance.md)涵盖列表、来源看护、导读容量、兴趣编辑和早报。上线后观察真实正文命中率、首次命中等待时间及低频源误报。外部来源恢复、历史音频补跑和容量调整都未执行。
 
 - ◇ **issue #368 MCP & Skill 真实 Agent 端到端实测调优**(2026-12-14 落地并归档,前置 #362,开发版 `3.72.0-alpha`,归档方案 [`archive/issue-368-mcp-eval-polish.md`](archive/issue-368-mcp-eval-polish.md)):落地 `list_favorites` 多词中英并集 `queries` + `total_unfiltered` + 可交付译文/AI 摘要覆盖(阻断 #41 全文布尔探测)、`query_interest_matches` 按自定义兴趣名兼容与 `pending_custom_interests` 待回填提示、以及 `get_my_preferences` / `get_personal_brief` / `SKILL.md` 边界收敛。**有意不做**:在 MCP 读工具内同步触发自定义兴趣 LLM 语义评估或早报编排(保持 100% 纯只读零付费副作用;触发 = 用户明确要求独立受配额门控的写/触发类 MCP 端点时另议)。
 - ◇ **issue #367 个人早报海报头条字重统一与慢网字体分片防跳**(2026-12-14 用户本地沙箱目检放行、方案归档,开发版 `3.72.0-alpha`,归档方案 [`archive/issue-367-brief-font-stability.md`](archive/issue-367-brief-font-stability.md)):海报头条 `.bp-title` 字重由 `900` 收敛为 `600` 并切互不重叠的 `dorami-serif-600.css`,配 `300ms` 整页字体就绪门控 + 超时锁定本屏 `.is-font-fallback` 回退栈零跳动 + 后台静默暖缓存,待随下个 tag 发版。**有意不做**:不裸改 `font-display: optional`(防跨日部分缓存混排异体字);本次不另切 `dorami-serif-v2/` 新二进制目录(复用现有 `v1` `600` 分片零增仓库体积,触发 = 未来换字体版本重切分片时再顺手精简 OpenType `layout_features` 闭包)。
